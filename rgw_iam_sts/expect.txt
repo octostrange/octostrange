@@ -1,0 +1,111 @@
+tcDelRoleVsPutMain        violated which has policies
+tcDelRoleVsPutAns         violated which its operation does not list
+tcDelRoleVsPutById        holds
+tcDelRoleVsPutNeedsRole   holds
+tcDelRoleVsAttachMain     violated which has policies
+tcDelRoleVsAttachById     holds
+tcDelRoleRecreateMain     violated which has policies
+tcDelRoleRecreateById     holds
+tcRoleUpdates             holds
+tcRoleRetriesOut          violated which its operation does not list
+tcRolesLimitMain          violated over its limit
+tcRolesLimitAtomic        holds
+tcSameRole                holds
+tcRoleCrash               violated
+tcUsersLimitMain          violated over its limit
+tcUsersLimitAtomic        holds
+tcSameUserMain            violated share the name
+tcSameUserIndex           violated
+tcSameUserAtomic          holds
+tcRenameSameMain          violated share the name
+tcRenameSameAtomic        holds
+tcKeys                    holds
+tcUserUpdates             holds
+tcUserCrash               violated
+tcDelUserInGroup          violated which is in group
+tcDelGroupVsAddMain       violated which has member
+tcDelGroupVsAddIndex      violated which is gone
+tcDelGroupVsAddGuarded    holds
+tcSameGroupMain           violated share the name
+tcSameGroupAtomic         holds
+tcGroupsLimitMain         violated over its limit
+tcGroupsLimitAtomic       holds
+tcRenameMemberMain        violated which does not list it
+tcRenameMemberMoves       holds
+tcStaleMemberMain         violated which has member
+tcStaleMemberGuarded      holds
+tcMemberships             holds
+tcAssumeVsTrust           holds
+tcAssumeNoRoleMain        violated which its operation does not list
+tcAssumeNoRoleDenied      holds
+tcSessionAfterDelete      holds
+tcFixDelRoleVsPut         holds
+tcFixDelRoleVsAttach      holds
+tcFixDelRoleRecreate      holds
+tcFixRoleUpdates          holds
+tcFixRolesLimit           holds
+tcFixSameRole             holds
+tcFixUsersLimit           holds
+tcFixSameUser             holds
+tcFixRenameSame           holds
+tcFixKeys                 holds
+tcFixUserUpdates          holds
+tcFixDelGroupVsAdd        holds
+tcFixSameGroup            holds
+tcFixGroupsLimit          holds
+tcFixStaleMember          holds
+tcFixMemberships          holds
+tcFixAssumeVsTrust        holds
+tcFixSessionAfterDelete   holds
+tcFixRenameMember         holds
+tcFixAssumeNoRole         holds
+tcFixDelUserInGroup       holds
+tcNoGroupsInGroup         holds
+tcFixDelUserVsAdd         holds
+tcFixNoGroupsInGroup      holds
+tcRoleHotOneRetry         violated which its operation does not list
+tcRoleHotTwoRetries       holds
+tcRoleHotUnlimited        holds
+tcRoleFailsAfterRetries   holds
+tcFixRoleHot              holds
+tcExistingDelRoleVsPut    holds
+tcExistingDelRoleVsAttach holds
+tcExistingDelRoleRecreate holds
+tcExistingRoleUpdates     holds
+tcExistingRolesLimit      holds
+tcExistingSameRole        holds
+tcExistingUsersLimit      holds
+tcExistingSameUser        holds
+tcExistingRenameSame      holds
+tcExistingKeys            holds
+tcExistingUserUpdates     holds
+tcExistingDelGroupVsAdd   holds
+tcExistingSameGroup       holds
+tcExistingGroupsLimit     holds
+tcExistingStaleMember     holds
+tcExistingMemberships     holds
+tcExistingAssumeVsTrust   holds
+tcExistingSessionAfterDelete holds
+tcExistingRenameMember    holds
+tcExistingAssumeNoRole    holds
+tcExistingDelUserInGroup  holds
+tcExistingDelUserVsAdd    holds
+tcC_75002_PolicyRollbackDup     violated share the name
+tcC_75002_PolicyRollbackFix     holds
+tcC_75002_GrpRenameFailDel      violated which is gone
+tcC_75002_GrpRenameFailFix      holds
+tcC_75001_DelGrpStaleLiveMain   violated which has member
+tcC_75001_DelGrpStaleLiveFix    holds
+tcC_75001_AddVsRemoveMain       violated group 30
+tcC_75001_AddVsRemoveFix        holds
+tcC_75001_72511_AddVsRenameMain violated which is not in the group
+tcC_75001_72511_AddVsRenameFix  holds
+tcC_72511_RenameVsDelGrpMain    violated which has member
+tcC_72511_RenameVsDelGrpFix     holds
+tcH_54333_Pre                   holds
+tcH_54333_Post                  violated which has member
+tcT_75569_Pre                   holds
+tcT_75569_Post                  violated crashed RGW
+tcT_75569_Fix                   holds
+tcT_73441_Post                  violated expected ExpiredToken
+tcT_73441_Fix                   holds

@@ -1,0 +1,30 @@
+# <test case> holds | violated <text the first failure message contains>
+# Sound Multi-RADOS Percolator protocol (2PC, TiKV Async Commit, 1PC, Failover, RGW workloads)
+tcPerc2pcClean                  holds
+tcPerc2pcCrashResolve           holds
+tcPercAsyncCommitClean          holds
+tcPercAsyncCommitCrash          holds
+tcPercAsyncCommitFailover       holds
+tcPerc1pcClean                  holds
+tcPercOverlappedRollbackFix     holds
+tcPercRgwCreateRoleCrash        holds
+tcPercRgwGroupDeleteRace        holds
+tcPercRgwOlhSuspendedRace       holds
+# Paired buggy variations (classic Percolator, TiKV Async Commit, Overlapped Rollback, Ceph PG failover)
+tcPercBugNoRollbackTombstone    violated Atomicity violation
+tcPercBugOverlappedRollback     violated OverlappedRollback violation
+tcPercBugReadNoMaxTs            violated AsyncCommit Linearizability/SI violation
+tcPercBugFailoverResetsMaxTs    violated AsyncCommit Linearizability/SI violation
+tcPercBugGcTrimsRollback        violated Atomicity violation
+tcPercBugAsyncSkipSecCheck      violated Atomicity violation
+tcPercBugAsyncNoMaxCommitTs     violated ExternalConsistency violation
+# CEGAR-refined real Ceph OSD max_ts & partial Async Commit fallback tests (M1-M5 + Atomicity)
+tcPercBugRestartStaleReader     violated DirectedMaxTs(mode=1) SI violation
+tcPercBugAbaFailoverStaleRam    violated DirectedMaxTs(mode=2) SI violation
+tcPercBugEnoentReadBypass       violated DirectedMaxTs(mode=4) SI violation
+tcPercBugPartialAsyncFallback   violated Atomicity violation
+tcPercBugBadFallbackRollback    violated Atomicity violation
+tcPercFixedRestartStaleReader   holds
+tcPercFixedAbaFailoverStaleRam  holds
+tcPercFixedEnoentReadBypass     holds
+tcPercFixedPartialAsyncFallback holds

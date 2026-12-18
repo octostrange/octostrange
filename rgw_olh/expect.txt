@@ -1,0 +1,66 @@
+# PR #74094: transition_obj & 3 sibling "null" -> "" RGWObjectCtx key-mismatch bugs
+tcOlhTransDelMain                  violated resurrected deleted null version
+tcOlhTransDelFix                   holds
+tcOlhTransSuspPutMain              violated overwrote suspended-bucket PUT
+tcOlhTransSuspPutFix               holds
+tcOlhCloudDelMain                  violated resurrected deleted null version
+tcOlhCloudDelFix                   holds
+tcOlhCloudSuspPutMain              violated overwrote suspended-bucket PUT
+tcOlhCloudSuspPutFix               holds
+tcOlhRestoreDelMain                violated resurrected deleted null version
+tcOlhRestoreDelFix                 holds
+tcOlhExpiryDelMain                 violated resurrected deleted null version
+tcOlhExpiryDelFix                  holds
+
+# PR #74758: stale OLH xattrs on head reset & 2 sibling bugs (rewrite_obj, copy_obj)
+tcOlhTransVsVerPutMain             violated stale OLH xattrs
+tcOlhTransVsVerPutFix              holds
+tcOlhTransVsVerDelMain             violated stale OLH xattrs
+tcOlhTransVsVerDelFix              holds
+tcOlhCloudVsVerPutMain             violated stale OLH xattrs
+tcOlhCloudVsVerPutFix              holds
+tcOlhRewriteVsVerPutMain           violated stale OLH xattrs
+tcOlhRewriteVsVerPutFix            holds
+tcOlhCopyToVerMain                 violated carries stale OLH xattrs
+tcOlhCopyToVerFix                  holds
+
+# Combined 3-way concurrency with all fixes enabled
+tcOlhAllFixedConcurrent            holds
+
+# Bug Scrub cluster: #72118 x #74065, #72101, #72945, #72102
+tcOlhB_72118_TwoCreatesVerMain     violated was deleted while version
+tcOlhB_72118_TwoCreatesVer74065    violated returned ERR_INTERNAL_ERROR
+tcOlhB_72118_TwoCreatesVerFix      holds
+tcOlhB_72118_PureOlhSuspMain       violated was deleted while null version references it
+tcOlhB_72118_PureOlhSuspFix        holds
+tcOlhB_72101_CopySelfSuspV1Main    violated failed with ERR_INTERNAL_ERROR
+tcOlhB_72101_CopySelfSuspV1Fix     holds
+tcOlhB_72945_OlhLogDelNullMain     violated suspended PUT data
+tcOlhB_72945_OlhLogDelNullFix      holds
+tcOlhB_72102_RelinkPureOlhMain     violated relink resurrected phantom null index entry
+tcOlhB_72102_RelinkPureOlhFix      holds
+
+# Historical pre-merge -> post-merge regression replay variations
+tcOlhH_72101_Pre                   holds
+tcOlhH_72101_Post                  violated failed with ERR_INTERNAL_ERROR
+tcOlhH_58133_Pre                   holds
+tcOlhH_58133_Post                  violated misbound log_data_change to null_verid
+tcOlhH_58133_Fix                   holds
+
+# Held-out closed Redmine tracker replay variations (#83201, #81668, #72667, #75408, #81669, #82181, #83208)
+tcOlhT_83201_Pre                   holds
+tcOlhT_83201_Post                  violated OLH mismatch at quiesce
+tcOlhT_83201_Fix                   holds
+tcOlhT_81668_Pre                   holds
+tcOlhT_81668_Post                  violated olh_cancel_modification changed null version mtime
+tcOlhT_81668_Fix                   holds
+tcOlhT_72667_Post                  violated carries stale OLH xattrs
+tcOlhT_72667_Fix                   holds
+tcOlhT_75408_Post                  violated instead of 405 MethodNotAllowed
+tcOlhT_75408_Fix                   holds
+tcOlhT_81669_Post                  violated reported OK/TRANSITIONED despite canceled head write
+tcOlhT_81669_Fix                   holds
+tcOlhT_82181_Post                  violated replayed version
+tcOlhT_82181_Fix                   holds
+tcOlhT_83208_Post                  violated replayed version
+tcOlhT_83208_Fix                   holds

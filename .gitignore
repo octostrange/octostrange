@@ -1,0 +1,11 @@
+# P compiler and checker output
+PGenerated/
+PGenerated.compile.log
+PCheckerOutput/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# OctoStrange CEGAR agent run directories & scratch worktrees
+.octostrange/

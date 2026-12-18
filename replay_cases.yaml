@@ -1,0 +1,604 @@
+# OctoStrange Historical Pre-Merge -> Post-Merge Regression Replay Benchmark
+#
+# Each case pairs an actual upstream ceph/ceph merge commit (M vs M^1) with
+# formal P model variations representing the pre-merge state (M^1), the
+# post-merge state (M), and (optionally) the subsequent fix.
+#
+# Run with:
+#   ./octostrange replay --ceph /path/to/ceph --schedules 5000
+
+cases:
+  - id: H1-pr72101-olh-copy-self
+    kind: regression
+    pr: 72101
+    commit: 77766ca18e761406f0bf9996231e148a877ce522
+    title: "rgw: a copy onto itself writes only over the head it copied"
+    model: rgw_olh
+    pre_test: tcOlhH_72101_Pre
+    post_test: tcOlhH_72101_Post
+    fix_test: tcOlhB_72101_CopySelfSuspV1Fix
+    fix_pr: 75156
+    summary: "Adding id_tag_guard to unresolved copy_itself makes suspended self-copy over non-null v1 fail with 500 InternalError"
+
+  - id: H2-pr70051-copy-self-tags
+    kind: regression
+    pr: 70051
+    commit: e82ccd0873677ffd0cac1d081ecdea512dbc05bd
+    title: "rgw: honor CopyObject tagging-directive"
+    model: rgw_overwrite
+    pre_test: tcH_70051_Pre
+    post_test: tcH_70051_Post
+    fix_test: tcB_72101_SelfCopyTagsFix
+    fix_pr: 75156
+    summary: "Pre-copying RGW_ATTR_TAGS into attrs before copy_obj() bakes stale tags into request_attrs, clobbering concurrent PutObjectTagging on self-copy retry"
+
+  - id: H3-pr63348-del-tag-race
+    kind: regression
+    pr: 63348
+    commit: 78502297afd074e51e0d2f99fac1b45fc3eaa0c2
+    title: "RGW | fix conditional Delete and MultiDelete"
+    model: rgw_overwrite
+    pre_test: tcH_63348_Pre
+    post_test: tcH_63348_Post
+    fix_test: tcB_72945_DelVsTagFix
+    fix_pr: 72945
+    summary: "Adding ID_TAG guard on delete without retrying on tag/attr updates lets concurrent PutObjectTagging silently drop an unconditional DeleteObject"
+
+  - id: H4-pr71588-cond-if-none-match
+    kind: regression
+    pr: 71588
+    commit: acfcfcce79496f31396c3af931268eb5fb9a06d7
+    title: "rgw: support If-Match and If-None-Match on the CopyObject destination"
+    model: rgw_overwrite
+    pre_test: tcH_71588_Pre
+    post_test: tcH_71588_Post
+    fix_test: tcB_72109_IfNoneMatchEtagFix
+    fix_pr: 72109
+    summary: "Conditional destination writes do not map non-* If-None-Match:<etag> -EEXIST/-ECANCELED races to 409 ConditionalRequestConflict"
+
+  - id: H5-pr58133-set-olh-null-verid
+    kind: regression
+    pr: 58133
+    commit: 45db16e654a002f4a0ff682d243700c309610e52
+    title: "rgw/multisite: add a flag to bilog_flags and use it to set/unset null version"
+    model: rgw_olh
+    pre_test: tcOlhH_58133_Pre
+    post_test: tcOlhH_58133_Post
+    fix_test: tcOlhH_58133_Fix
+    fix_pr: 72708
+    summary: "Inserting null_verid ahead of log_op in update_olh() silently bound set_olh()'s log_data_change to null_verid for 2.7 years (#81779)"
+
+  - id: H6-pr54333-iam-group-metadata
+    kind: regression
+    pr: 54333
+    commit: 47950f12a30f65c9e4dab3eef9382f77e3b3d82f
+    title: "rgw/sal: add backend interfaces for group metadata"
+    model: rgw_iam_sts
+    pre_test: tcH_54333_Pre
+    post_test: tcH_54333_Post
+    fix_test: tcC_75001_DelGrpStaleLiveFix
+    fix_pr: 75001
+    summary: "Unguarded AddUserToGroup vs DeleteGroup and max_items=1 membership check allow DeleteGroup to delete a group with live members"
+
+  - id: C1-pr72708-fix-null-verid
+    kind: fix
+    pr: 72708
+    commit: fa3cb18bc567df15819b0d0dea2111bd0d8f39de
+    title: "rgw: pass null_verid explicitly in set_olh's update_olh calls"
+    model: rgw_olh
+    pre_test: tcOlhH_58133_Post
+    post_test: tcOlhH_58133_Fix
+    summary: "Clean-fix control: explicitly passes false /* null_verid */ in set_olh(), flipping violated -> holds with zero regressions"
+
+  # --- Held-out closed Redmine tracker defects (discovered via tracker.ceph.com API) ---
+
+  - id: T1-tr75999-pr40594-mpu-replay-etag
+    kind: regression
+    pr: 40594
+    commit: a46f84d32e44768e13ac2222ab50980dc8df17bc
+    title: "rgw: return OK on consecutive complete-multipart reqs (tracker #75999)"
+    model: rgw_overwrite
+    pre_test: tcSameCompletes
+    post_test: tcBugReplayNoEtag
+    fix_test: tcSameCompletes
+    fix_pr: 68364
+    summary: "Caught OUT-OF-THE-BOX by existing CompletionEtag monitor: idempotent CompleteMultipartUpload replay returned 200 OK without ETag for 5 years (#75999)"
+
+  - id: T2-tr83201-pr59311-restore-promote
+    kind: regression
+    pr: 59311
+    commit: d53ffb11de9ab3ddae8a64ce6a6d51a745745340
+    title: "rgw/cloudtier: Restore object from cloud endpoint (tracker #83201)"
+    model: rgw_olh
+    pre_test: tcOlhT_83201_Pre
+    post_test: tcOlhT_83201_Post
+    fix_test: tcOlhT_83201_Fix
+    fix_pr: 73916
+    summary: "Failed restore of noncurrent version calls write_cloud_tier(olh_epoch=0), promoting the noncurrent version to current for 2 years (#83201)"
+
+  - id: T3-tr81668-pr51700-olh-cancel-mtime
+    kind: regression
+    pr: 51700
+    commit: 21ad52551d325ba83705d2c18247dddb177a798e
+    title: "rgw: cancel olh modification by removing pending xattrs (tracker #81668)"
+    model: rgw_olh
+    pre_test: tcOlhT_81668_Pre
+    post_test: tcOlhT_81668_Post
+    fix_test: tcOlhT_81668_Fix
+    fix_pr: 72605
+    summary: "olh_cancel_modification() removes pending xattr without pinning mtime2, mutating null version Last-Modified for 3.5 years (#81668)"
+
+  - id: T4-tr72667-pr55486-copy-olh-unver
+    kind: incomplete_fix
+    pr: 55486
+    commit: 3366f5fd5e0e3a562db5c5ad8de83307a1fc1c08
+    title: "rgw: do not copy olh attributes in versioning suspended bucket (tracker #72667)"
+    model: rgw_olh
+    pre_test: tcOlhT_72667_Post
+    post_test: tcOlhT_72667_Post
+    fix_test: tcOlhT_72667_Fix
+    fix_pr: 65158
+    summary: "Incomplete fix checked BUCKET_VERSIONS_SUSPENDED instead of !versioning_enabled(), copying OLH xattrs into non-versioned buckets for 1.5 years (#72667)"
+
+  - id: T5-tr81980-pr56275-set-attrs-mtime
+    kind: regression
+    pr: 56275
+    commit: 3394d1bbd4a653a92107b32da59890d10f286646
+    title: "rgw/multisite: allow modified object acls to be replicated (tracker #81980)"
+    model: rgw_overwrite
+    pre_test: tcT_81980_Pre
+    post_test: tcT_81980_Post
+    fix_test: tcT_81980_Fix
+    fix_pr: 72993
+    summary: "RadosObject::set_obj_attrs() passes unloaded state.mtime+1ns (0+1ns), resetting DeleteObjectTagging Last-Modified to 1970 epoch for 2.6 years (#81980)"
+
+  - id: T6-tr75569-pr23504-sts-null-role
+    kind: regression
+    pr: 23504
+    commit: f873c5957f9f84a4a4bc04859afe6b17b93b8e71
+    title: "rgw: Adding manager, handler etc for STS (tracker #75569)"
+    model: rgw_iam_sts
+    pre_test: tcT_75569_Pre
+    post_test: tcT_75569_Post
+    fix_test: tcT_75569_Fix
+    fix_pr: 67863
+    summary: "Admin AssumeRole on nonexistent role overrides permission failure and dereferences null role->get_id(), crashing radosgw for 8 years (#75569)"
+
+  - id: T7-tr82952-pr28421-gc-fifo-drop
+    kind: incomplete_fix
+    pr: 28421
+    commit: 604db96bbb33c781889390feee6ef431293aced5
+    title: "cls/rgw_gc: GC queue list skips unexpired head and trims by count (tracker #82952)"
+    model: rgw_overwrite
+    pre_test: tcT_82952_Post
+    post_test: tcT_82952_Post
+    fix_test: tcT_82952_Fix
+    fix_pr: 73687
+    summary: "cls_rgw_gc_queue_list_entries skips an unexpired head entry and remove_entries trims it by count, permanently leaking tail objects for 7.1 years (#82952)"
+
+  - id: T8-tr75375-pr16732-mpu-lock-lapse
+    kind: incomplete_fix
+    pr: 16732
+    commit: 05cec0a2134409c9947006e155e65c64878a3266
+    title: "rgw: CompleteMultipartUpload fixed lock lapses and retry GCs own parts (tracker #75375)"
+    model: rgw_overwrite
+    post_test: tcBugNoLockRenewal
+    fix_test: tcSameCompletes
+    fix_pr: 67696
+    summary: "Caught out-of-the-box by existing tcBugNoLockRenewal: fixed-duration cls_lock on MPU meta lapses, allowing retry to overwrite head and GC live parts for 8.6 years (#75375)"
+
+  - id: T9-tr75534-pr16732-mpu-enoent-500
+    kind: regression
+    pr: 16732
+    commit: 05cec0a2134409c9947006e155e65c64878a3266
+    title: "rgw: CompleteMultipartUpload returns 500 instead of 404 on missing upload (tracker #75534)"
+    model: rgw_overwrite
+    pre_test: tcT_75534_Pre
+    post_test: tcT_75534_Post
+    fix_test: tcT_75534_Fix
+    fix_pr: 68186
+    summary: "try_lock assert_exists mapped -ENOENT on nonexistent/aborted MPU to 500 InternalError instead of 404 NoSuchUpload for 8.7 years (#75534)"
+
+  - id: T10-tr72517-pr63348-del-skips-gc
+    kind: regression
+    pr: 63348
+    commit: 78502297afd074e51e0d2f99fac1b45fc3eaa0c2
+    title: "rgw: delete_obj leaves target->manifest null and breaks GC (tracker #72517)"
+    model: rgw_overwrite
+    pre_test: tcT_72517_Pre
+    post_test: tcT_72517_Post
+    fix_test: tcT_72517_Fix
+    fix_pr: 64997
+    summary: "Removing prepare_atomic_modification() in delete_obj() left target->manifest==nullptr so complete_atomic_modification() skipped GC on every delete (#72517)"
+
+  - id: T11-tr73076-pr3160-mpu-drops-cond
+    kind: initial_bug
+    pr: 3160
+    commit: d8600c066412cbdc36ec57dc47cde7886c3a726d
+    title: "rgw: CompleteMultipartUpload ignores conditional If-Match/If-None-Match (tracker #73076)"
+    model: rgw_overwrite
+    post_test: tcT_73076_Post
+    fix_test: tcT_73076_Fix
+    fix_pr: 64830
+    summary: "CompleteMultipartUpload dropped HTTP_IF_MATCH/HTTP_IF_NONE_MATCH preconditions, unconditionally overwriting existing objects for 10.8 years (#73076)"
+
+  - id: T12-tr68183-pr3160-cond-missing-412
+    kind: initial_bug
+    pr: 3160
+    commit: d8600c066412cbdc36ec57dc47cde7886c3a726d
+    title: "rgw: conditional PUT preconditions mishandle missing objects (tracker #68183)"
+    model: rgw_overwrite
+    post_test: tcT_68183_Post
+    fix_test: tcT_68183_Fix
+    fix_pr: 63348
+    summary: "Conditional PutObject rejected If-None-Match:<etag> on missing objects with 412 instead of succeeding for 10.6 years (#68183)"
+
+  - id: T13-tr73348-pr8679-bypass-gc-refcount
+    kind: initial_bug
+    pr: 8679
+    commit: 0328fd8b703192d5ab6a119ffad069e2d1e6ceb6
+    title: "rgw: remove_bypass_gc ignores cls_refcount and corrupts copied objects (tracker #73348)"
+    model: rgw_overwrite
+    post_test: tcT_73348_Post
+    fix_test: tcT_73348_Fix
+    fix_pr: 65772
+    summary: "remove_bypass_gc() deleted shared tail objects via cls_rgw_remove_obj() instead of cls_refcount_put(), corrupting server-side CopyObject targets for 9.4 years (#73348)"
+
+  - id: T14-tr76729-pr439-lost-race-mtime
+    kind: regression
+    pr: 439
+    commit: c449a8b3257e6be2916d229f91cb10910f01d854
+    title: "rgw: _do_write_meta lost-race-as-success leaves mtime=0 (tracker #76729)"
+    model: rgw_overwrite
+    pre_test: tcT_76729_Pre
+    post_test: tcT_76729_Post
+    fix_test: tcT_76729_Fix
+    fix_pr: 69033
+    summary: "Unconditional _do_write_meta done_cancel returned 0 without setting *meta.mtime, emitting epoch-zero mtime for 12.9 years (#76729)"
+
+  - id: T15-tr74060-pr50148-part-read-etag
+    kind: initial_bug
+    pr: 50148
+    commit: e342927ec907b54ad572a0791929f83ee58cb6a4
+    title: "rgw: GetObject?partNumber returns part ETag instead of multipart object ETag (tracker #74060)"
+    model: rgw_overwrite
+    post_test: tcT_74060_Post
+    fix_test: tcT_74060_Fix
+    fix_pr: 65194
+    summary: "RGWRados::Object::Read::prepare redirected astate to part head without preserving multipart RGW_ATTR_ETAG for 2.0 years (#74060)"
+
+  - id: T16-tr81780-pr50148-part-tail-pool
+    kind: initial_bug
+    pr: 50148
+    commit: e342927ec907b54ad572a0791929f83ee58cb6a4
+    title: "rgw: GET/HEAD ?partNumber looks up parts in default pool instead of tail placement (tracker #81780)"
+    model: rgw_overwrite
+    post_test: tcT_81780_Post
+    fix_test: tcT_81780_Fix
+    fix_pr: 72710
+    summary: "get_part_obj_state() queried bucket default placement instead of manifest tail_placement, returning 400 InvalidPart on non-default storage classes for 2.9 years (#81780)"
+
+  - id: T17-tr74144-pr25142-guard-reshard-enoent
+    kind: regression
+    pr: 25142
+    commit: eec7ad2dbb6639936740d8e522eb49959477ed35
+    title: "rgw: guard_reshard does not retry -ENOENT after reshard deletes old shards (tracker #74144)"
+    model: rgw_overwrite
+    pre_test: tcT_74144_Pre
+    post_test: tcT_74144_Post
+    fix_test: tcT_74144_Fix
+    fix_pr: 66553
+    summary: "Deleting old index shards on reshard commit caused in-flight index ops to fail with -ENOENT without retrying on the new generation for 7.2 years (#74144)"
+
+  - id: T18-tr82183-pr15493-suggest-unguarded
+    kind: initial_bug
+    pr: 15493
+    commit: ef65defe717908982df101c543359a0cdea40f8e
+    title: "rgw: cls_rgw_suggest_changes unguarded during reshard recreates deleted shards (tracker #82183)"
+    model: rgw_overwrite
+    post_test: tcT_82183_Post
+    fix_test: tcT_82183_Fix
+    fix_pr: 59609
+    summary: "Dir-suggest repairs omitted assert_exists and cls_rgw_guard_bucket_resharding, mutating source shards during reshard and recreating deleted old shards for 7.3 years (#82183)"
+
+  - id: T19-tr74207-pr42404-bi-list-backwards
+    kind: incomplete_fix
+    pr: 42404
+    commit: 00dc0b91b3bbb84fc3ce83c492650414b029ce0c
+    title: "rgw: bi_list cursor jumps backwards from PlainEntriesRegion::High to Instance/OLH (tracker #74207)"
+    model: rgw_overwrite
+    post_test: tcT_74207_Post
+    fix_test: tcT_74207_Fix
+    fix_pr: 66623
+    summary: "bi_entry_gt() ranked all Plain entries below Instance/OLH even for PlainEntriesRegion::High (>0x80), causing bi_list to jump backwards and loop for 4.5 years (#74207)"
+
+  - id: T20-tr75408-pr64272-dm-versionid-405
+    kind: incomplete_fix
+    pr: 64272
+    commit: 3968e962591ee98e3a4c4e0f0bebbbc503bf944f
+    title: "rgw: GET/HEAD ?versionId=<delete-marker> returns 404 instead of 405 (tracker #75408)"
+    model: rgw_olh
+    post_test: tcOlhT_75408_Post
+    fix_test: tcOlhT_75408_Fix
+    fix_pr: 73672
+    summary: "get_obj_state_impl() did not check bucket index for explicit delete-marker versionIds, answering 404/is_dm=false instead of 405 MethodNotAllowed + x-amz-delete-marker:true for 1.4 years (#75408)"
+
+  - id: T21-tr81669-pr25774-transition-canceled
+    kind: initial_bug
+    pr: 25774
+    commit: d4c4082ccaa742600e93243d6e025b4ed0148cc2
+    title: "rgw/lc: transition_obj reports TRANSITIONED even when canceled by concurrent write (tracker #81669)"
+    model: rgw_olh
+    post_test: tcOlhT_81669_Post
+    fix_test: tcOlhT_81669_Fix
+    fix_pr: 72609
+    summary: "copy_obj_data() passed nullptr for pcanceled, so transition_obj() returned 0/TRANSITIONED even when a concurrent overwrite canceled the head write for 7.8 years (#81669)"
+
+  - id: T22-tr82181-pr13385-lc-null-pagination
+    kind: initial_bug
+    pr: 13385
+    commit: acd633c1050d7ffb868b2acced6ae237240f113b
+    title: "rgw/lc: versioned LC pagination replays null version / skips after null DM (tracker #82181)"
+    model: rgw_olh
+    post_test: tcOlhT_82181_Post
+    fix_test: tcOlhT_82181_Fix
+    fix_pr: 73165
+    summary: "Versioned LC listing resumed with empty null instance (replaying versions) and cls_rgw 'null' marker missed null delete markers for 9.7 years (#82181)"
+
+  - id: T23-tr83208-pr3526-list-null-replay
+    kind: initial_bug
+    pr: 3526
+    commit: 7e5e1ea1a51637de1c9a37039f21d88aee43ee83
+    title: "rgw: bucket listings replay versions when a page ends on a null version (tracker #83208)"
+    model: rgw_olh
+    post_test: tcOlhT_83208_Post
+    fix_test: tcOlhT_83208_Fix
+    fix_pr: 73935
+    summary: "Ordered/unordered versioned bucket listings copied empty instance='' as resume marker on null versions, seeking before all versions of the key for 11.8 years (#83208)"
+
+  - id: T24-tr73441-pr23504-sts-expired-400
+    kind: initial_bug
+    pr: 23504
+    commit: f873c5957f9f84a4a4bc04859afe6b17b93b8e71
+    title: "rgw/sts: expired STS session token returns 403 AccessDenied instead of 400 ExpiredToken (tracker #73441)"
+    model: rgw_iam_sts
+    post_test: tcT_73441_Post
+    fix_test: tcT_73441_Fix
+    fix_pr: 65847
+    summary: "STSEngine::authenticate rejected expired STS tokens with -EPERM (403 AccessDenied) instead of -ERR_EXPIRED_TOKEN (400 ExpiredToken) for 7.5 years (#73441)"
+
+  # --- Clean-fix controls (zero false alarms across all 3 models) ---
+  - id: C2-pr73916-fix-restore-promote
+    kind: fix
+    pr: 73916
+    commit: 08bbca94d210cdd2af860077ebe829c904f9f1cb
+    title: "rgw/restore: don't promote a version when its restore fails (tracker #83201)"
+    model: rgw_olh
+    pre_test: tcOlhT_83201_Post
+    post_test: tcOlhT_83201_Fix
+    summary: "Clean-fix control: passing std::nullopt when versioned_epoch==0 flips violated -> holds with zero regressions"
+
+  - id: C3-pr73687-fix-gc-fifo
+    kind: fix
+    pr: 73687
+    commit: 426db9f82b11df0877fdeb1a34b3b8988225eeba
+    title: "cls/rgw_gc: stop listing expired entries at the first unexpired one (tracker #82952)"
+    model: rgw_overwrite
+    pre_test: tcT_82952_Post
+    post_test: tcT_82952_Fix
+    summary: "Clean-fix control (verifies cls_rgw_gc coverage): stops GC listing at first unexpired entry, flipping violated -> holds"
+
+  - id: C4-pr67696-fix-mpu-lock-renewal
+    kind: fix
+    pr: 67696
+    commit: c1f7de9e4e6e92622aaff0d2173c65f83bb56e2e
+    title: "rgw: renew MPU completion lock and verify lock ownership (tracker #75375)"
+    model: rgw_overwrite
+    pre_test: tcBugNoLockRenewal
+    post_test: tcSameCompletes
+    summary: "Clean-fix control: background lock renewal + is_locked() flips violated -> holds with zero regressions"
+
+  - id: C5-pr65847-fix-sts-expired-400
+    kind: fix
+    pr: 65847
+    commit: f3653926aea4f497355d6fb6a4bf627c1d8072df
+    title: "rgw/sts: return 400 ExpiredToken for expired STS credentials (tracker #73441)"
+    model: rgw_iam_sts
+    pre_test: tcT_73441_Post
+    post_test: tcT_73441_Fix
+    summary: "Clean-fix control (rgw_iam_sts): returning -ERR_EXPIRED_TOKEN flips violated -> holds with zero regressions"
+
+  - id: C6-pr72609-fix-transition-canceled
+    kind: fix
+    pr: 72609
+    commit: a370867f5aa6e3b75627522c2e1184b2b402be29
+    title: "rgw/lc: propagate canceled head write in transition_obj (tracker #81669)"
+    model: rgw_olh
+    pre_test: tcOlhT_81669_Post
+    post_test: tcOlhT_81669_Fix
+    summary: "Clean-fix control (rgw_olh): propagating pcanceled flips violated -> holds with zero regressions"
+
+  - id: C7-pr66553-fix-guard-reshard-enoent
+    kind: fix
+    pr: 66553
+    commit: bc119378344a327e63d44e7ce013743a9fd647c4
+    title: "rgw: retry -ENOENT in guard_reshard on deleted old index shard (tracker #74144)"
+    model: rgw_overwrite
+    pre_test: tcT_74144_Post
+    post_test: tcT_74144_Fix
+    summary: "Clean-fix control (rgw_overwrite): retrying ENOENT in guard_reshard flips violated -> holds with zero regressions"
+
+  - id: C8-pr65772-fix-bypass-gc-refcount
+    kind: fix
+    pr: 65772
+    commit: 3e25d8c3d703b138034d1ffa45cf10f9085c2964
+    title: "rgw: use cls_refcount_put in remove_bypass_gc tail deletion (tracker #73348)"
+    model: rgw_overwrite
+    pre_test: tcT_73348_Post
+    post_test: tcT_73348_Fix
+    summary: "Clean-fix control (rgw_overwrite): respecting cls_refcount in remove_bypass_gc flips violated -> holds with zero regressions"
+
+  # --- New C3 multisite_sync model replay cases (T25-T30 + C9-C10) ---
+  - id: T25-tr68466-pr3526-ms-olh-seq-epoch
+    kind: initial_bug
+    pr: 3526
+    commit: 7e5e1ea1a51637de1c9a37039f21d88aee43ee83
+    title: "rgw/multisite: sequential OLH epochs diverge under active-active writes (tracker #68466)"
+    model: rgw_multisite_sync
+    post_test: tcMs68466Post
+    fix_test: tcMs68466Fix
+    fix_pr: 62469
+    summary: "Per-zone sequential OLH epochs collide/invert chronological order under active-active multisite writes; timestamp epochs (#62469) restore convergence (#68466)"
+
+  - id: T26-tr75340-pr62469-ms-unlink-zero-epoch
+    kind: regression
+    pr: 62469
+    commit: 297f7e572294ece5bfcdcc4356bece68950cd13c
+    title: "rgw/multisite: unlink_instance with olh_epoch=0 bumps olh.epoch and rejects remote sync (tracker #75340)"
+    model: rgw_multisite_sync
+    pre_test: tcMs75340Pre
+    post_test: tcMs75340Post
+    fix_test: tcMs75340Fix
+    fix_pr: 67661
+    summary: "PR #62469 bumped olh.epoch=now on non-head unlink with olh_epoch=0, rejecting older remote timestamp epochs and diverging Zone A / Zone B (#75340)"
+
+  - id: T27-tr73540-pr7709-ms-susp-del-sync
+    kind: initial_bug
+    pr: 7709
+    commit: 0f45d58903272703f8cddb5ef9ecdd6fd6b064be
+    title: "rgw/multisite: delete marker sync on suspended bucket drops BUCKET_VERSIONS_SUSPENDED (tracker #73540)"
+    model: rgw_multisite_sync
+    post_test: tcMs73540Post
+    fix_test: tcMs73540Fix
+    fix_pr: 65948
+    summary: "RGWAsyncRemoveObj set BUCKET_VERSIONED without ORing BUCKET_VERSIONS_SUSPENDED, creating random version IDs instead of null delete markers (#73540)"
+
+  - id: T28-tr64431-pr34275-ms-oidc-mdsync
+    kind: initial_bug
+    pr: 34275
+    commit: 64aa8e7b87570ce10806a61e45a867a5db77130c
+    title: "rgw/multisite: OpenIDConnectProvider lacks metadata sync and master forwarding (tracker #64431)"
+    model: rgw_multisite_sync
+    post_test: tcMs64431Post
+    fix_test: tcMs64431Fix
+    fix_pr: 67536
+    summary: "CreateOpenIDConnectProvider omitted RGWMetadataHandler/mdlog and master forwarding, leaving OIDC metadata diverged across zones (#64431)"
+
+  - id: T29-tr71112-pr23504-ms-sts-forward-auth
+    kind: initial_bug
+    pr: 23504
+    commit: f873c5957f9f84a4a4bc04859afe6b17b93b8e71
+    title: "rgw/multisite: STSEngine rejects forwarded system-signed requests after AssumeRole (tracker #71112)"
+    model: rgw_multisite_sync
+    post_test: tcMs71112Post
+    fix_test: tcMs71112Fix
+    fix_pr: 56576
+    summary: "Secondary zone re-signing forwarded STS requests with system user key was rejected 403 by STSEngine::authenticate (#71112)"
+
+  - id: T30-tr71098-pr415-ms-forward-err-body
+    kind: initial_bug
+    pr: 415
+    commit: aa7448cd1794858896f3c26606362827f267b11c
+    title: "rgw/multisite: forwarded IAM/S3 error responses lose XML error code (tracker #71098)"
+    model: rgw_multisite_sync
+    post_test: tcMs71098Post
+    fix_test: tcMs71098Fix
+    fix_pr: 62993
+    summary: "Mapping forwarded master HTTP errors through raw POSIX errnos corrupted 409 DeleteConflict into BucketNotEmpty (#71098)"
+
+  - id: C9-pr67661-fix-ms-unlink-epoch
+    kind: fix
+    pr: 67661
+    commit: ea612be2289b5e68410fc7d228321d612c89cb8f
+    title: "rgw/multisite: preserve olh.epoch on non-head unlink with olh_epoch=0 (tracker #75340)"
+    model: rgw_multisite_sync
+    pre_test: tcMs75340Post
+    post_test: tcMs75340Fix
+    summary: "Clean-fix control (rgw_multisite_sync): preserving olh.epoch on non-head unlink flips violated -> holds with zero regressions"
+
+  - id: C10-pr65948-fix-ms-susp-del-sync
+    kind: fix
+    pr: 65948
+    commit: ba63fd529e2d062faba7bceb862e92a0ceca4e67
+    title: "rgw/multisite: OR bucket versioning_status in RGWAsyncRemoveObj (tracker #73540)"
+    model: rgw_multisite_sync
+    pre_test: tcMs73540Post
+    post_test: tcMs73540Fix
+    summary: "Clean-fix control (rgw_multisite_sync): preserving BUCKET_VERSIONS_SUSPENDED during delete sync flips violated -> holds"
+
+  # --- OSD Peering Statechart Redmine census replay cases (T31-T35 + C11-C12) ---
+  - id: T31-tr76751-pr69048-osd-rep-bf-toofull
+    kind: initial_bug
+    pr: 69048
+    commit: ecfd49b5f9d24fff72400ac7dd3cb5ec99421044
+    title: "osd/PeeringState: unhandled BackfillTooFull in ReplicaActive/RepWaitBackfillReserved (tracker #76751)"
+    model: pg_statechart
+    post_test: tcPgT_76751_Pre
+    fix_test: tcPgT_76751_Fix
+    fix_pr: 69048
+    summary: "ReplicaActive and RepWaitBackfillReserved lacked BackfillTooFull reactions, aborting replica OSD when K_SCAN arrived after preemption on a full OSD (#76751)"
+
+  - id: T32-tr71493-pr67122-osd-revoke-bf-wait
+    kind: initial_bug
+    pr: 67122
+    commit: 96ad47845575ccdc0cb6743532a7b10e05aef93e
+    title: "osd/PeeringState: Backfilling::react(RemoteReservationRevoked) leaves backfill_wait set on clean PG (tracker #71493)"
+    model: pg_statechart
+    post_test: tcPgT_71493_Pre
+    fix_test: tcPgT_71493_Fix
+    fix_pr: 67122
+    summary: "RemoteReservationRevoked set PG_STATE_BACKFILL_WAIT before checking needs_backfill(), sticking clean PGs in active+clean+backfill_wait (#71493)"
+
+  - id: T33-tr71010-pr60185-osd-defer-bf-wait
+    kind: regression
+    pr: 60185
+    commit: d9cf7a02cfaac5073341aa02c99ca4adfd36a40b
+    title: "osd/PeeringState: Backfilling::react(DeferBackfill) leaves backfill_wait set on clean PG (tracker #71010)"
+    model: pg_statechart
+    pre_test: tcPgT_71010_Fix
+    post_test: tcPgT_71010_Pre
+    fix_test: tcPgT_71010_Fix
+    fix_pr: 63572
+    summary: "PR #60185 set backfill_wait unconditionally in Backfilling::react(DeferBackfill) before checking needs_backfill(), leaving clean PGs stuck with backfill_wait (#71010)"
+
+  - id: T34-tr44248-pr33525-osd-waitlocal-rbr
+    kind: initial_bug
+    pr: 33525
+    commit: 9c940e78b37ffdf8e8c74b437b3b52dea6734ae5
+    title: "osd/PeeringState: unhandled stale RemoteBackfillReserved in WaitLocalBackfillReserved (tracker #44248)"
+    model: pg_statechart
+    post_test: tcPgT_44248_Pre
+    fix_test: tcPgT_44248_Fix
+    fix_pr: 33525
+    summary: "WaitLocalBackfillReserved omitted RemoteBackfillReserved discard reaction, aborting OSD on stale reservation grants across retries (#44248)"
+
+  - id: T35-tr41255-pr29857-osd-revoke-toofull
+    kind: initial_bug
+    pr: 29857
+    commit: 94b883911eb2aaee6fa43e1d6e892916588f36ec
+    title: "osd/PeeringState: WaitRemoteBackfillReserved::retry sets spurious backfill_toofull on non-full revoke (tracker #41255)"
+    model: pg_statechart
+    post_test: tcPgT_41255_Pre
+    fix_test: tcPgT_41255_Fix
+    fix_pr: 29857
+    summary: "WaitRemoteBackfillReserved::retry unconditionally marked PG_STATE_BACKFILL_TOOFULL even on non-toofull preemptions (#41255)"
+
+  - id: C11-pr63572-fix-osd-defer-bf-wait
+    kind: fix
+    pr: 63572
+    commit: ee5571530a4b69c79572ce2948933ef32dbd3b01
+    title: "osd/PeeringState: guard DeferBackfill backfill_wait with needs_backfill() (tracker #71010)"
+    model: pg_statechart
+    pre_test: tcPgT_71010_Pre
+    post_test: tcPgT_71010_Fix
+    summary: "Clean-fix control (pg_statechart): checking needs_backfill() before setting backfill_wait flips violated -> holds"
+
+  - id: C12-pr69048-fix-osd-rep-bf-toofull
+    kind: fix
+    pr: 69048
+    commit: ecfd49b5f9d24fff72400ac7dd3cb5ec99421044
+    title: "osd/PeeringState: handle BackfillTooFull in ReplicaActive/RepWaitBackfillReserved (tracker #76751)"
+    model: pg_statechart
+    pre_test: tcPgT_76751_Pre
+    post_test: tcPgT_76751_Fix
+    summary: "Clean-fix control (pg_statechart): adding BackfillTooFull discard/transition reactions flips violated -> holds"

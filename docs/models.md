@@ -1,0 +1,134 @@
+# Formal P Models
+
+OctoStrange maintains **10 formal [P](https://p-org.github.io/P/) 3.1.0 models** (**37,926 P LOC** including `common/`, **956 verified scenarios**, and **194 `@ceph-anchor` bindings**) covering Ceph RGW, CephFS, Classic OSD peering/statechart, Multi-RADOS Percolator transactions, and Crimson OSD / SeaStore RBM.
+
+Each model faithfully encodes Ceph's implementation **as it is** behind configuration flags (`tCfg`), alongside toggleable mechanisms and proposed fixes. Every bug scenario is paired: a `violated` configuration proves the model can observe the failure, and a `holds` configuration verifies the fix under thousands of concurrent schedules.
+
+## Model Catalog
+
+| Model | Subsystem | P LOC | Scenarios (`holds` / `violated`) | `@ceph-anchor`s | Synced `ceph/ceph` SHA |
+|---|---|---:|---:|---:|---|
+| [`rgw_overwrite`](../rgw_overwrite/README.md) | RGW | 8,042 | 604 (`422` / `182`) | 22 | `e8673cb1f8` |
+| [`rgw_olh`](../rgw_olh/README.md) | RGW | 3,378 | 55 (`29` / `26`) | 17 | `e8673cb1f8` |
+| [`rgw_iam_sts`](../rgw_iam_sts/README.md) | RGW | 2,714 | 111 (`81` / `30`) | 10 | `e8673cb1f8` |
+| [`rgw_multisite_sync`](../rgw_multisite_sync/README.md) | RGW | 2,670 | 18 (`10` / `8`) | 12 | `e8673cb1f8` |
+| [`cephfs_rados_fsync`](../cephfs_rados_fsync/README.md) | CephFS | 1,225 | 20 (`10` / `10`) | 15 | `e8673cb1f8` |
+| [`pg_peering`](../pg_peering/README.md) | Classic OSD | 2,874 | 15 (`10` / `5`) | 16 | `86c0b88b68` |
+| [`pg_statechart`](../pg_statechart/README.md) | Classic OSD | 8,437 | 55 (`36` / `19`) | 18 | `86c0b88b68` |
+| [`rados_percolator`](../rados_percolator/README.md) | RADOS Txn | 2,374 | 26 (`14` / `12`) | 2 | `e8673cb1f8` |
+| [`crimson_seastore_rbm`](../crimson_seastore_rbm/README.md) | Crimson | 3,719 | 19 (`10` / `9`) | 47 | `270313dc21` |
+| [`crimson_osd_pipeline`](../crimson_osd_pipeline/README.md) | Crimson | 2,304 | 33 (`21` / `12`) | 35 | `270313dc21` |
+| [`common/`](../common/) | Shared | 189 | — | — | — |
+| **Total** | — | **37,926** | **956 (`643` / `313`)** | **194** | — |
+
+Per-model upstream watermarks, promoted PRs, and tracked regressions live in [`baseline.yaml`](../baseline.yaml).
+
+---
+
+## RGW Models
+
+### [`rgw_overwrite`](../rgw_overwrite/README.md)
+Models concurrent writes, deletes, copies, multipart uploads, dedup, listings, resharding, and conditional requests against bucket keys and their RADOS heads, tails (`cls_refcount`), bucket index shards, and GC queues.
+
+- **Scope:** `PutObject`, `DeleteObject`, `CopyObject` (including copy onto itself), `PutObjectTagging` / `set_attrs`, `UploadPart`, `CompleteMultipartUpload`, `AbortMultipartUpload`, lifecycle multipart expiration, background dedup, bucket listing repair (`rgw_dir_suggest_changes`), sharded hashed/ordered resharding (`logrecord`), multi-RGW clock skew, pre-head timeouts, and conditional writes/deletes (`If-Match`, `If-None-Match`). Also covers the multipart completion recovery PR cluster (`#72098`, `#74065`, `#72103`, `#75026`), older-head retries (`#74317`), and historical Redmine replay cases (`T1`, `T5`, `T7`–`T19`).
+- **Key properties:** `HeadIntact`, `IndexMatchesHead`, `BucketStats`, `NoOrphans`, `CompletionEtag`, `AllAnswered`, `CondSemantics`, `S3Answers` (checked against AWS's Smithy S3 API model), `AttrsKept`, `PutNotDroppedByTag`, `DelNotDroppedByTag`, `MtimePreserved`, `PartReadSpec`, `BiListMonotonic`.
+
+### [`rgw_olh`](../rgw_olh/README.md)
+Models versioned and versioning-suspended keys where the null version's RADOS head (`""`) also carries Object Logical Head (`RGW_ATTR_OLH_*`) xattrs alongside separate versioned instance heads.
+
+- **Scope:** `RGWObjectCtx` `"null"` vs `""` cache-key duality (`#74094`), `RGW_ATTR_OLH_*` preservation across head resets (`#74758`), sibling callers (`transition_obj`, `write_cloud_tier`, `restore_obj_from_cloud`, `handle_obj_expiry`, `rewrite_obj`, `copy_obj`), conditional `If-None-Match: *` versioned/suspended creates (`#72118 × #74065`), suspended self-copy over non-null versions (`#72101`), OLH log null-delete races (`#72945`), pure-OLH index relink (`#72102`), and historical replay cases (`T2`–`T4`, `T20`–`T23`).
+- **Key properties:** `HeadIntact`, `NoResurrectedNull`, `NoClobberedNull`, `OlhMatchesLatest`, `NoOlhOnInstance`, `NoOrphans`, `ValidCondAndCopyStatus`, `NullIndexMatchesData`.
+
+### [`rgw_iam_sts`](../rgw_iam_sts/README.md)
+Models RGW's IAM front end for one account and the STS operations that mint and validate temporary credentials, one RADOS operation at a time, with gateway crashes between ops.
+
+- **Scope:** Roles, users, access keys, groups, group memberships, inline and managed policies, `AssumeRole`, `GetSessionToken`, and S3 requests signed with long-term or session credentials. Covers `rgw_put_system_obj` / `rgw_delete_system_obj` under `RGWObjVersionTracker`, `cls_user` account resource omaps, cross-PR IAM clusters (`#75000`–`#75002`, `#72468`, `#72501`, `#72511`), and replay cases (`H6`, `T6`, `T24`).
+- **Key properties:** `DeleteNeedsEmpty`, `DeleteUserNeedsNoGroups`, `DeletesTakeEffect`, `IndexesMatch`, `LimitsHold`, `NamesUnique`, `NoLostUpdate`, `KeysHonored`, `TrustHonored`, `SessionsDieWithRole`, `IamAnswers` (checked against AWS's Smithy IAM and STS models), `NoCrash`.
+
+### [`rgw_multisite_sync`](../rgw_multisite_sync/README.md)
+Models a 2-zone active-active Ceph RGW multisite cluster (`Zone A` metadata master, `Zone B` secondary zone) under asynchronous network reordering, sync stalls, and concurrent active-active writes.
+
+- **Scope:** Per-zone RADOS OLH heads and versioned bucket indices (`BIOLHEntry`, `pending_log`), bidirectional `DataSyncWorker` replication of `PutObject` / delete markers / `unlink_instance`, `mdlog` metadata sync (`MetaSyncWorker` for Roles, OIDC providers, Buckets), and secondary-to-master forwarded IAM/STS REST requests (`forward_iam_request_to_master`, `rgw_forward_request_to_master`, `STSEngine::authenticate`). Covers 6 closed multisite Redmine defects (`#68466`, `#75340`, `#73540`, `#64431`, `#71112`, `#71098`).
+- **Key properties:** `OlhZonesConverge`, `MetadataZonesConverge`, `ForwardedS3IamContract`.
+
+---
+
+## CephFS Models
+
+### [`cephfs_rados_fsync`](../cephfs_rados_fsync/README.md)
+Models CephFS `Client`, `ObjectCacher`, `Filer`, `MDS Locker`, `RecoveryQueue`, and RADOS OSDs for "RADOS fsync" ([PR `#70356`](https://github.com/ceph/ceph/pull/70356) — `fsync()` without MDS participation).
+
+- **Scope:** `change_attr` (`stx_version`), `mtime`, and `size` durability across client crashes, `ObjectCacher::Object::merge_left` / `split`, out-of-order `FwFx` writeback, `Locker::check_inode_max_size`, `Client::_do_setattr` / `check_caps` / `_fsync` flush ordering for `AUTH_EXCL` (`chmod`/`chown`), runtime config updates (`client_fsync_to_rados`), and mixed-version multi-MDS feature negotiation.
+- **Key properties:** `CattrDurableAndMonotonic`, `MtimeAndSizeDurable`, `AuthMetadataDurable`, `NoClientCrash`.
+
+---
+
+## Classic OSD Models
+
+### [`pg_peering`](../pg_peering/README.md)
+Models one replicated PG's peering protocol (`src/osd/PeeringState.cc`, `OSDMonitor`, `Objecter`) under OSD crashes, restarts, false mark-downs, `out`/`in` remapping, `min_size` changes, and `osd lost`.
+
+- **Scope:** `AdvMap`/`ActMap` batching, `Reset`, `Stray`, `ReplicaActive`, `GetInfo`/`GetLog`/`GetMissing`, `WaitUpThru`, `Down`, `Incomplete`, `WaitActingChange`, `Active`, `PastIntervals` (`maybe_went_rw`, `up_thru`/`up_from`), `PriorSet`, `find_best_info`, `merge_log`, `old_peering_msg`, and `MOSDAlive`/`MOSDPGTemp`.
+- **Key properties:** `AckedWritesSurvive`, `PgGoesActive` (liveness), `WritesComplete` (liveness), `MapsSettle`.
+
+### [`pg_statechart`](../pg_statechart/README.md)
+A complete machine-checked translation of `PeeringState`'s `boost::statechart` (all **35 states** and **184 reactions**), generated directly from `src/osd/PeeringState.h` and `src/osd/PGPeeringEvent.h` via [`pg_statechart/chartgen.py`](../pg_statechart/chartgen.py).
+
+- **Scope:** Everything after peering activation: client writes/repops/log trimming, log-based recovery (`MissingLoc`, pull/push, unfound objects), backfill (scan, digest, `BackfillTooFull`), local/remote `AsyncReserver` with preemption, PG deletion (`ToDelete`/`Deleting`), `mgr` fast commands (`force-recovery`, `scrub`), `osd_max_pg_per_osd_hard_ratio` withheld PG creation, cluster network link failures and heartbeats, plus 5 historical Redmine peering regressions (`#76751`, `#71493`, `#71010`, `#44248`, `#41255`).
+- **Key properties:** Zero `Crashed` state transitions (`ceph_abort`) and zero failed `ceph_assert`s, `AckedWritesDurable`, `PgGoesActive`, `PgGoesClean`, `WritesComplete`, `ReservationsReleased`, `MapsSettle`, `Slots`.
+
+---
+
+## Multi-RADOS Transactions
+
+### [`rados_percolator`](../rados_percolator/README.md)
+Models a TiKV-inspired **Percolator + Async Commit + 1PC** multi-RADOS object transaction layer (`cls_percolator` + Mon/Mgr Timestamp Oracle) designed to eliminate multi-object RGW metadata/index races by construction.
+
+- **Scope:** Per-object RADOS `Lock`/`Write`/`Data` records, Concurrency Manager `max_ts`, TSO `max_commit_ts` bounds, Overlapped Rollback, MVCC GC, Ceph PG primary failover (`A -> B -> A` stale RAM, stale reader / 2PC commit poisoning, RADOS `-ENOENT` read bypass, non-blocking interval-checked `sync_max_ts`), partial Async Commit fallback (`ST_NON_ASYNC_LOCK -> fallback_2pc`), and RGW multi-object composition (`CreateRole`, `AddUserToGroup` vs `DeleteGroup`, OLH/null head). Refined via CEGAR from live 3-OSD directed failover tests (`M1`–`M5`) alongside a live Ceph `cls_percolator` + RGW prototype ([PR `#75316`](https://github.com/ceph/ceph/pull/75316), [PR `#75344`](https://github.com/ceph/ceph/pull/75344), [PRs `#75465`–`#75469`](https://github.com/ceph/ceph/pulls?q=is%3Apr+author%3Ammgaggle+Percolator)).
+- **Key properties:** `SnapshotIsolation`, `Atomicity`, `WriteWriteConflictFreedom`, `ExternalConsistency`, `NoLostCommittedWrite`, `RgwMultiObjSafety`.
+
+---
+
+## Crimson & SeaStore Models
+
+### [`crimson_seastore_rbm`](../crimson_seastore_rbm/README.md)
+Models Crimson SeaStore's default single-device RandomBlockManager (`BlockRBManager`, `RBMCleaner`, `RandomBlockOolWriter`, `CircularBoundedJournal`, `CircularJournalSpace`, `RecordSubmitter`, `RecordScanner`, `Cache`, `TransactionManager`, `JournalTrimmerImpl`, and `KernelNVMeIODriver` / `SPDKNVMeIODriver`) over a powerloss-capable async NVMe `BlockDevice`.
+
+- **Scope:** Out-of-order NVMe IO settlement, volatile write cache (VWC) reordering and missing FUA/flush, single-block CBJ header tears, RAM vs disk `dirty_tail` ordering, `MUTATE`/`DELETE` stale journal tail aborts, no-op `CircularBoundedJournal::flush()`, multi-tier `alloc_tail` wrap-around, and delta-based inplace overwrite races (`seastore_data_delta_based_overwrite > 0`).
+- **Key properties (`SeastoreRbmSafety`):** Post-powerloss durability and byte integrity (`eSpecPostCrashExt`), live read integrity (`eSpecReadResult`), crash/abort freedom & mountability (`eSpecAbort`), and journal space integrity (`eSpecAllocTailOverwritten`).
+
+### [`crimson_osd_pipeline`](../crimson_osd_pipeline/README.md)
+Models Crimson OSD's Seastar-native per-PG / per-OBC pipeline (`ClientRequest`, `ReplicatedBackend`, `ObjectContextLoader` / `obc_registry`, `SnapTrimObjSubEvent`, `ReplicatedRecoveryBackend`, `PG::handle_rep_op`, `LogMissingRequestReply`, `PGPCTRequest`, and peering interval changes).
+
+- **Scope:** Empty `MOSDRepOp` clone handling, replica reads (`BALANCE_READS`/`LOCALIZE_READS`) vs repops, clone RW-lock downgrade, `pg_committed_to` and `last_complete_ondisk` watermarks, `request_committed` iterator bounds, multi-chunk OMAP recovery cursors & empty-string `""` keys, interval-change requeue `indata`/`outdata` handling, unloaded OBC `lock_excl_sync()` aborts, recovery delete cache eviction, `recovering` map leaks, and stale-epoch replica replies.
+- **Key properties (`CrimsonOsdSafety`):** Failover durability (`eOsdSpecDataLoss`), OBC cache coherency (`eOsdSpecObcStale`), OBC lock mutual exclusion (`eOsdSpecLockViolation`), PGLog watermark monotonicity (`eOsdSpecWatermarkViolation`), crash/abort freedom (`eOsdSpecAbort`), and recovery liveness & requeue idempotence (`eOsdSpecRecoveryViolation`, `eOsdSpecReplyViolation`).
+
+---
+
+## Shared Components (`common/`)
+
+P has no generics, so shared files define structural contracts (types and machines) that each including model implements in its own `.pproj`:
+
+- [`common/Common.p`](../common/Common.p) — Shared by all four RGW models (`rgw_overwrite`, `rgw_olh`, `rgw_iam_sts`, `rgw_multisite_sync`). Defines RGW return codes (`tRc`), the phased concurrent `Driver` machine (with inter-phase output-to-input `slots`, e.g., passing STS credentials from phase 1 to phase 2), and scenario script helpers (`One`, `Two`, `Three`).
+- [`common/Rados.p`](../common/Rados.p) — Shared pure-function RADOS semantics used by `rgw_iam_sts`: metadata objects under `RGWObjVersionTracker` or exclusive creates (`SysPutRc`, `SysRmRc`) and `cls_user` account resource omaps (`OmapAdd`, `OmapRm`).
+
+## Risk Domain Routing (`classifier.yaml`)
+
+[`classifier.yaml`](../classifier.yaml) maps Ceph source paths and C++ symbols across **14 risk domains** (plus **11 static sibling-site / lifetime rules**) to the corresponding P model slices and fault-injection hooks:
+
+| Domain | Risk | Mapped Model(s) |
+|---|---|---|
+| `rgw_write_meta` | Critical | `rgw_overwrite` |
+| `rgw_multipart_complete` | Critical | `rgw_overwrite` |
+| `rgw_olh_null_version` | Critical | `rgw_olh`, `rgw_overwrite` |
+| `rgw_attr_and_copy` | High | `rgw_overwrite` |
+| `rgw_reshard` | High | `rgw_overwrite` |
+| `rgw_dedup` | High | `rgw_overwrite` |
+| `rgw_iam_sts` | High | `rgw_iam_sts` |
+| `rgw_s3_dispatch` | Medium | *(static sibling checks)* |
+| `rgw_multisite_sync` | Critical | `rgw_multisite_sync` |
+| `cephfs_rados_fsync` | Critical | `cephfs_rados_fsync` |
+| `osd_peering` | Critical | `pg_peering`, `pg_statechart` |
+| `rados_percolator` | Critical | `rados_percolator` |
+| `crimson_seastore_rbm` | Critical | `crimson_seastore_rbm` |
+| `crimson_osd_pipeline` | Critical | `crimson_osd_pipeline` |

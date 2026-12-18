@@ -1,0 +1,84 @@
+name: OctoStrange Post-Merge Model Sync
+
+on:
+  schedule:
+    # Check upstream ceph/ceph main every 6 hours for merged commits touching modeled domains
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Upstream Ceph git ref to sync against"
+        default: "origin/main"
+        required: false
+      fast_forward_only:
+        description: "Only fast-forward irrelevant commits (no agent invocation)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  check-and-sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout OctoStrange
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install PyYAML
+        run: pip install pyyaml
+
+      - name: Shallow-fetch upstream ceph/ceph main history
+        run: |
+          git clone --filter=blob:none --no-checkout --depth=250 \
+            https://github.com/ceph/ceph.git /tmp/ceph-upstream
+
+      - name: Verify P model names & unit tests
+        run: |
+          ./octostrange check-names
+          python3 -m unittest discover -s tests -v
+
+      - name: Check baseline freshness and fast-forward irrelevant merges
+        id: sync
+        run: |
+          set +e
+          ./octostrange baseline-check --ceph /tmp/ceph-upstream --ref "${{ inputs.ref || 'origin/main' }}" > baseline_report.md
+          cat baseline_report.md
+          ./octostrange sync \
+            --ceph /tmp/ceph-upstream \
+            --ref "${{ inputs.ref || 'origin/main' }}" \
+            --fast-forward-only \
+            --fail-on-drift
+          rc=$?
+          echo "sync_rc=$rc" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Upload drift report when relevant merges need agentic sync
+        if: steps.sync.outputs.sync_rc == '2'
+        uses: actions/upload-artifact@v4
+        with:
+          name: octostrange-baseline-drift
+          path: baseline_report.md
+
+      - name: Open fast-forward watermark PR if baseline.yaml advanced
+        if: steps.sync.outputs.sync_rc == '0'
+        run: |
+          if ! git diff --quiet baseline.yaml; then
+            sha=$(grep -m1 "synced_commit:" baseline.yaml | awk '{print $2}' | cut -c1-10)
+            branch="sync/watermark-${sha}"
+            git config user.name "octostrange-bot"
+            git config user.email "octostrange-bot@users.noreply.github.com"
+            git checkout -b "$branch"
+            git add baseline.yaml
+            git commit -s -m "baseline: fast-forward synced_commit watermarks to ${sha}"
+            git push -u origin "$branch"
+            gh pr create --fill --title "baseline: fast-forward watermarks to ${sha}"
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

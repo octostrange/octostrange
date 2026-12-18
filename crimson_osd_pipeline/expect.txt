@@ -1,0 +1,39 @@
+# Expected results for crimson_osd_pipeline (CEGAR-refined against live cluster on ceph/ceph main @ 270313dc217)
+# 12/16 Main scenarios confirmed live (violated); 4/16 CEGAR-falsified/mitigated on main (holds).
+tcOsdEmptyRepopCloneMain           violated Primary failover data loss
+tcOsdEmptyRepopCloneFix            holds
+tcOsdReplicaReadMain               violated Replica
+tcOsdReplicaReadFix                holds
+tcOsdCloneLockMain                 violated load_and_lock_clone downgraded RWWRITE to RWREAD
+tcOsdCloneLockFix                  holds
+tcOsdCommittedToMain               violated pg_committed_to
+tcOsdCommittedToFix                holds
+tcOsdReqCommittedMain              violated request_committed OOB iterator
+tcOsdReqCommittedFix               holds
+tcOsdOmapRecovMain                 violated read_omap_for_push_op infinite loop
+tcOsdOmapRecovFix                  holds
+tcOsdOmapEmptyKeyMain              violated read_omap_for_push_op silently dropped empty-string OMAP key
+tcOsdOmapEmptyKeyFix               holds
+# CEGAR-falsified: Transaction::write takes const bufferlist& (no && overload); std::move copies ref
+tcOsdRequeueAppendMain             holds
+tcOsdRequeueAppendFix              holds
+tcOsdRequeueOutdataMain            violated duplicated osd_op.outdata
+tcOsdRequeueOutdataFix             holds
+# CEGAR-falsified: clone-only caller; all clone insertions set loading_started=true synchronously
+tcOsdUnloadedLockMain              holds
+tcOsdUnloadedLockFix               holds
+# CEGAR-mitigated: local_missing / is_recovering / is_clean guards block concurrent readers
+tcOsdPushLockMain                  holds
+tcOsdPushLockFix                   holds
+# CEGAR-mitigated: PG::on_change -> invalidate_on_interval_change() evicts stale OBC before reads
+tcOsdRecovDelObcMain               holds
+tcOsdRecovDelObcFix                holds
+tcOsdRecovLeakMain                 violated recover_object leaked oid
+tcOsdRecovLeakFix                  holds
+tcOsdStaleLogMissMain              violated do_update_log_missing_reply ceph_abort_msg
+tcOsdStaleLogMissFix               holds
+tcOsdStalePctMain                  violated PGPCTRequest accepted stale-epoch MOSDPGPCT
+tcOsdStalePctFix                   holds
+tcOsdPrematureLcodMain             violated handle_rep_op advanced last_complete_ondisk
+tcOsdPrematureLcodFix              holds
+tcOsdAllFixedStress                holds

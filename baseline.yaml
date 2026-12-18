@@ -1,0 +1,106 @@
+# OctoStrange Post-Merge Baseline Watermark
+#
+# Tracks the upstream Ceph commit each formal P model is synchronized against,
+# which merged PRs have already been promoted into the model baseline, and any
+# known open regressions on upstream main pending follow-up PRs.
+#
+# Updated automatically by `./octostrange sync`.
+
+repo: ceph/ceph
+branch: main
+
+models:
+  rgw_overwrite:
+    synced_commit: e8673cb1f89a431508932477aa41b2995cd66a39
+    synced_at: "2026-12-10T22:55:00Z"
+    promoted_prs:
+      - 63348
+      - 70051
+      - 71588
+      - 72101
+      - 72314
+    known_regressions:
+      - id: pr72101-retry-stale-tags
+        introduced_by_pr: 72101
+        introduced_commit: 77766ca18e761406f0bf9996231e148a877ce522
+        tracker: https://tracker.ceph.com/issues/80900
+        followup_pr: 75156
+        test_case: tcB_CopySelfPreCopiedTagsMain
+        spec: AttrsKept
+        summary: "Self-copy retry clobbers concurrent PutObjectTagging when initial object has tags"
+
+  rgw_olh:
+    synced_commit: e8673cb1f89a431508932477aa41b2995cd66a39
+    synced_at: "2026-12-10T22:55:00Z"
+    promoted_prs:
+      - 58133
+      - 63348
+      - 71588
+      - 72101
+      - 72605
+      - 72708
+    known_regressions:
+      - id: pr72101-suspended-copy-self-500
+        introduced_by_pr: 72101
+        introduced_commit: 77766ca18e761406f0bf9996231e148a877ce522
+        tracker: https://tracker.ceph.com/issues/80900
+        followup_pr: 75156
+        test_case: tcOlhB_72101_CopySelfSuspV1Main
+        spec: S3Answers
+        summary: "Versioning-suspended copy onto itself over non-null v1 fails 500 InternalError"
+
+  rgw_iam_sts:
+    synced_commit: e8673cb1f89a431508932477aa41b2995cd66a39
+    synced_at: "2026-12-10T22:55:00Z"
+    promoted_prs:
+      - 54333
+      - 54777
+    known_regressions: []
+
+  rgw_multisite_sync:
+    synced_commit: e8673cb1f89a431508932477aa41b2995cd66a39
+    synced_at: "2026-12-11T06:16:00Z"
+    promoted_prs:
+      - 56576
+      - 62469
+      - 62993
+      - 65948
+      - 67536
+      - 67661
+    known_regressions: []
+
+  cephfs_rados_fsync:
+    synced_commit: e8673cb1f89a431508932477aa41b2995cd66a39
+    synced_at: "2026-12-11T06:16:00Z"
+    promoted_prs: []
+    known_regressions: []
+
+  pg_peering:
+    synced_commit: 86c0b88b685225074d38441539c0b842cb38cf8e
+    synced_at: "2026-12-11T07:00:00Z"
+    promoted_prs: []
+    known_regressions: []
+
+  pg_statechart:
+    synced_commit: 86c0b88b685225074d38441539c0b842cb38cf8e
+    synced_at: "2026-12-11T07:00:00Z"
+    promoted_prs: []
+    known_regressions: []
+
+  rados_percolator:
+    synced_commit: e8673cb1f89a431508932477aa41b2995cd66a39
+    synced_at: "2026-12-11T08:44:00Z"
+    promoted_prs: []
+    known_regressions: []
+
+  crimson_seastore_rbm:
+    synced_commit: 270313dc217a6254bfa06d68d50513edf42cf472
+    synced_at: "2026-12-17T20:55:00Z"
+    promoted_prs: []
+    known_regressions: []
+
+  crimson_osd_pipeline:
+    synced_commit: 270313dc217a6254bfa06d68d50513edf42cf472
+    synced_at: "2026-12-17T20:55:00Z"
+    promoted_prs: []
+    known_regressions: []

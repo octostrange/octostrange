@@ -1,0 +1,13 @@
+<Project>
+  <ProjectName>RadosPercolator</ProjectName>
+  <InputFiles>
+    <PFile>./PSrc/Types.p</PFile>
+    <PFile>./PSrc/Tso.p</PFile>
+    <PFile>./PSrc/OsdShard.p</PFile>
+    <PFile>./PSrc/TxnClient.p</PFile>
+    <PFile>./PSpec/Monitors.p</PFile>
+    <PFile>./PTst/TestDriver.p</PFile>
+    <PFile>./PTst/TestCases.p</PFile>
+  </InputFiles>
+  <OutputDir>./PGenerated/</OutputDir>
+</Project>

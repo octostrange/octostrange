@@ -1,0 +1,52 @@
+// Test cases for Crimson SeaStore RBM + CBJ powerloss & concurrency model
+// Every test name is strictly non-prefix of every other test name.
+
+module System = { BlockDevice, SeaStoreRbm, Driver, SeqFiber, FiberDriver };
+
+test tcRbmHdrOrderMain [main=TestRbmHdrOrderMain]:
+  assert SeastoreRbmSafety in (union System, { TestRbmHdrOrderMain });
+test tcRbmHdrOrderFix [main=TestRbmHdrOrderFix]:
+  assert SeastoreRbmSafety in (union System, { TestRbmHdrOrderFix });
+
+test tcRbmHdrTearMain [main=TestRbmHdrTearMain]:
+  assert SeastoreRbmSafety in (union System, { TestRbmHdrTearMain });
+test tcRbmHdrTearFix [main=TestRbmHdrTearFix]:
+  assert SeastoreRbmSafety in (union System, { TestRbmHdrTearFix });
+
+test tcRbmMutateStaleTailMain [main=TestRbmMutateStaleTailMain]:
+  assert SeastoreRbmSafety in (union System, { TestRbmMutateStaleTailMain });
+test tcRbmMutateStaleTailFix [main=TestRbmMutateStaleTailFix]:
+  assert SeastoreRbmSafety in (union System, { TestRbmMutateStaleTailFix });
+
+test tcRbmFlushNoopMain [main=TestRbmFlushNoopMain]:
+  assert SeastoreRbmSafety in (union System, { TestRbmFlushNoopMain });
+test tcRbmFlushNoopFix [main=TestRbmFlushNoopFix]:
+  assert SeastoreRbmSafety in (union System, { TestRbmFlushNoopFix });
+
+test tcRbmAllocTailWrapMain [main=TestRbmAllocTailWrapMain]:
+  assert SeastoreRbmSafety in (union System, { TestRbmAllocTailWrapMain });
+test tcRbmAllocTailWrapFix [main=TestRbmAllocTailWrapFix]:
+  assert SeastoreRbmSafety in (union System, { TestRbmAllocTailWrapFix });
+
+test tcRbmVwcReorderMain [main=TestRbmVwcReorderMain]:
+  assert SeastoreRbmSafety in (union System, { TestRbmVwcReorderMain });
+test tcRbmVwcReorderFix [main=TestRbmVwcReorderFix]:
+  assert SeastoreRbmSafety in (union System, { TestRbmVwcReorderFix });
+
+test tcRbmInplaceDelRaceMain [main=TestRbmInplaceDelRaceMain]:
+  assert SeastoreRbmSafety in (union System, { TestRbmInplaceDelRaceMain });
+test tcRbmInplaceDelRaceFix [main=TestRbmInplaceDelRaceFix]:
+  assert SeastoreRbmSafety in (union System, { TestRbmInplaceDelRaceFix });
+
+test tcRbmInplaceMutRaceMain [main=TestRbmInplaceMutRaceMain]:
+  assert SeastoreRbmSafety in (union System, { TestRbmInplaceMutRaceMain });
+test tcRbmInplaceMutRaceFix [main=TestRbmInplaceMutRaceFix]:
+  assert SeastoreRbmSafety in (union System, { TestRbmInplaceMutRaceFix });
+
+test tcRbmInplaceTearMain [main=TestRbmInplaceTearMain]:
+  assert SeastoreRbmSafety in (union System, { TestRbmInplaceTearMain });
+test tcRbmInplaceTearFix [main=TestRbmInplaceTearFix]:
+  assert SeastoreRbmSafety in (union System, { TestRbmInplaceTearFix });
+
+test tcRbmAllFixedStress [main=TestRbmAllFixedStress]:
+  assert SeastoreRbmSafety in (union System, { TestRbmAllFixedStress });

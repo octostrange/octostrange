@@ -1,0 +1,546 @@
+# OctoStrange risk classification, model mapping, and sibling-site rules
+# Maps Ceph RGW files and C++ symbols to P formal models, fault-injection hooks,
+# cross-PR conflict domains, and static sibling-site invariant checks.
+
+repo: ceph/ceph
+
+domains:
+  rgw_write_meta:
+    risk: critical
+    description: "Atomic head write, ID/TAIL tag guards, lost-race cancellation, index prepare/complete/cancel"
+    files:
+      - "src/rgw/driver/rados/rgw_rados.cc"
+      - "src/rgw/driver/rados/rgw_rados.h"
+      - "src/rgw/rgw_rados.cc"
+      - "src/rgw/rgw_rados.h"
+      - "src/rgw/driver/rados/rgw_putobj_processor.cc"
+      - "src/rgw/driver/rados/rgw_putobj_processor.h"
+      - "src/rgw/rgw_putobj_processor.cc"
+      - "src/rgw/rgw_putobj_processor.h"
+      - "src/cls/rgw/cls_rgw.cc"
+      - "src/cls/rgw_gc/cls_rgw_gc.cc"
+      - "src/rgw/driver/rados/rgw_gc.cc"
+      - "src/rgw/rgw_gc.cc"
+    symbols:
+      - "_do_write_meta"
+      - "write_meta"
+      - "put_obj_meta_impl"
+      - "prepare_atomic_modification"
+      - "prepare_atomic_for_write_impl"
+      - "complete_atomic_modification"
+      - "AtomicObjectProcessor::complete"
+      - "done_cancel:"
+      - "copy_obj"
+      - "delete_obj"
+      - "set_attrs"
+      - "head_written"
+      - "meta\\.canceled"
+      - "cancel_prepared"
+      - "cls_rgw_gc_queue_list_entries"
+      - "cls_rgw_gc_queue_remove_entries"
+      - "RGW_ATTR_ID_TAG"
+      - "RGW_ATTR_TAIL_TAG"
+    models:
+      - name: rgw_overwrite
+        prefixes: ["tcPuts", "tcFixed", "tcC_74065_", "tcR_", "tcB_"]
+    injection_hooks:
+      - "rgw_debug_inject_index_complete_err"
+      - "rgw_debug_inject_set_olh_err"
+      - "rgw_debug_inject_delay_before_gc_sec"
+      - "rgw_inject_delay_pattern=delay_write_meta_guarded_head_write"
+    sibling_rules:
+      - write_meta_cancel_prepared_timeout
+      - rados_object_optional_return
+
+  rgw_multipart_complete:
+    risk: critical
+    description: "Multipart upload completion, abort, part re-upload history, completion tag recovery"
+    files:
+      - "src/rgw/driver/rados/rgw_sal_rados.cc"
+      - "src/rgw/driver/rados/rgw_sal_rados.h"
+      - "src/rgw/driver/rados/rgw_rados.cc"
+      - "src/rgw/rgw_rados.cc"
+      - "src/rgw/rgw_op.cc"
+      - "src/rgw/rgw_multi.cc"
+      - "src/cls/rgw/cls_rgw.cc"
+    symbols:
+      - "RadosMultipartUpload::complete"
+      - "RadosMultipartUpload::abort"
+      - "RadosMultipartUpload::check_completed"
+      - "RadosMultipartUpload::check_deleted"
+      - "RGWPutObjProcessor_Multipart"
+      - "get_part_obj_state"
+      - "cleanup_orphaned_parts"
+      - "cleanup_part_history"
+      - "get_manifest_prefixes"
+      - "RGWCompleteMultipart::execute"
+      - "check_previously_completed"
+      - "RGW_ATTR_MP_COMPLETION_TAG"
+      - "RGW_ATTR_MP_COMPLETION_INSTANCE"
+      - "cls_rgw_mp_upload_part_info_update"
+    models:
+      - name: rgw_overwrite
+        prefixes: ["tcCompletes", "tcReupload", "tcAbort", "tcMark", "tcC_"]
+    injection_hooks:
+      - "rgw_debug_inject_mp_meta_delete_err"
+      - "rgw_debug_inject_index_complete_err"
+      - "rgw_debug_inject_set_olh_err"
+      - "rgw_debug_inject_delay_before_gc_sec"
+    sibling_rules:
+      - mp_completion_tag_clear_guard
+      - mp_check_completed_tail_tag_and_lifetime
+      - mp_cleanup_part_history_order
+      - rados_object_optional_return
+
+  rgw_olh_null_version:
+    risk: critical
+    description: "OLH xattrs, versioned/suspended null-version head duality, LC/cloud/restore/rewrite head resets"
+    files:
+      - "src/rgw/driver/rados/rgw_rados.cc"
+      - "src/rgw/driver/rados/rgw_rados.h"
+      - "src/rgw/rgw_rados.cc"
+      - "src/rgw/rgw_rados.h"
+      - "src/rgw/driver/rados/rgw_sal_rados.cc"
+      - "src/rgw/driver/rados/rgw_sal_rados.h"
+      - "src/rgw/rgw_lc.cc"
+      - "src/rgw/rgw_lc_tier.cc"
+      - "src/cls/rgw/cls_rgw.cc"
+    symbols:
+      - "transition_obj"
+      - "write_cloud_tier"
+      - "restore_obj_from_cloud"
+      - "handle_obj_expiry"
+      - "remove_expired_obj"
+      - "rewrite_obj"
+      - "set_olh"
+      - "update_olh"
+      - "apply_olh_log"
+      - "follow_olh"
+      - "get_obj_state_impl"
+      - "unlink_obj_instance"
+      - "erase_olh_attrs"
+      - "encode_list_index_key"
+      - "list_resume_marker"
+      - "rgw_list_resume_marker"
+      - "is_versioned_instance_listable"
+      - "LCObjsLister"
+      - "RGW_ATTR_OLH_"
+      - 'instance == "null"'
+      - "is_olh"
+    models:
+      - name: rgw_olh
+        prefixes: ["tcOlh"]
+      - name: rgw_overwrite
+        prefixes: ["tcC_74065_Olh", "tcC_74065_72103_Olh", "tcC_75026_VerOlh"]
+    injection_hooks:
+      - "rgw_inject_delay_pattern=delay_copy_obj_data_complete"
+      - "rgw_inject_delay_pattern=delay_olh_cancel_modification"
+      - "rgw_debug_inject_set_olh_err"
+    sibling_rules:
+      - null_instance_ctx_copy
+      - olh_attrs_head_rewrite
+
+  rgw_attr_and_copy:
+    risk: high
+    description: "CopyObject, copy onto itself, PutObjectTagging/ACL (set_attrs), cls_refcount tail sharing"
+    files:
+      - "src/rgw/driver/rados/rgw_rados.cc"
+      - "src/rgw/rgw_rados.cc"
+      - "src/rgw/driver/rados/rgw_sal_rados.cc"
+      - "src/rgw/driver/rados/rgw_bucket.cc"
+      - "src/rgw/rgw_bucket.cc"
+      - "src/rgw/rgw_op.cc"
+      - "src/cls/refcount/cls_refcount.cc"
+      - "src/cls/refcount/cls_refcount_client.cc"
+    symbols:
+      - "copy_obj"
+      - "copy_itself"
+      - "set_attrs"
+      - "set_obj_attrs"
+      - "remove_bypass_gc"
+      - "rgw_remove_bucket_bypass_gc"
+      - "delete_raw_obj_aio"
+      - "delete_tail_obj_aio"
+      - "append_atomic_test"
+      - "cls_refcount_"
+    models:
+      - name: rgw_overwrite
+        prefixes: ["tcCopy", "tcAttr", "tcC_75026_Tag", "tcC_75026_CopySelf", "tcC_Krunal"]
+    injection_hooks:
+      - "rgw_inject_delay_pattern=delay_write_meta_guarded_head_write"
+      - "rgw_inject_delay_pattern=delay_copy_obj_data_complete"
+    sibling_rules:
+      - olh_attrs_head_rewrite
+
+  rgw_reshard:
+    risk: high
+    description: "Dynamic bucket index resharding, logrecord, shard transitions, index listing repair"
+    files:
+      - "src/rgw/driver/rados/rgw_reshard.cc"
+      - "src/rgw/driver/rados/rgw_reshard.h"
+      - "src/rgw/rgw_reshard.cc"
+      - "src/rgw/rgw_reshard.h"
+      - "src/rgw/driver/rados/rgw_rados.cc"
+      - "src/rgw/rgw_rados.cc"
+      - "src/cls/rgw/cls_rgw.cc"
+      - "src/cls/rgw/cls_rgw_client.cc"
+    symbols:
+      - "do_reshard"
+      - "RGWBucketReshard"
+      - "ERR_BUSY_RESHARDING"
+      - "guard_reshard"
+      - "cls_rgw_guard_bucket_resharding"
+      - "cls_rgw_suggest_changes"
+      - "rgw_dir_suggest_changes"
+      - "rgw_set_bucket_resharding"
+      - "rgw_reshard_add"
+      - "CLSRGWIssueBucketIndexClean"
+      - "rgw_bi_list_op"
+      - "list_instance_entries"
+      - "list_olh_entries"
+      - "list_plain_entries"
+      - "check_disk_state"
+    models:
+      - name: rgw_overwrite
+        prefixes: ["tcReshard", "tcSh", "tcList", "tcStall", "tcRelink"]
+    injection_hooks: []
+    sibling_rules: []
+
+  rgw_dedup:
+    risk: high
+    description: "Background object deduplication sharing tails and rewriting manifests"
+    files:
+      - "src/rgw/driver/rados/rgw_dedup*.cc"
+      - "src/rgw/driver/rados/rgw_dedup*.h"
+    symbols:
+      - "dedup_object"
+      - "RGW_ATTR_SHARE_MANIFEST"
+    models:
+      - name: rgw_overwrite
+        prefixes: ["tcDedup", "tcB_72579_"]
+    injection_hooks: []
+    sibling_rules: []
+
+  rgw_iam_sts:
+    risk: high
+    description: "IAM roles/users/groups/access-keys/policies, STS AssumeRole/GetSessionToken, and IAM/STS HTTP error tables"
+    files:
+      - "src/rgw/rgw_rest_iam*.cc"
+      - "src/rgw/rgw_rest_role.cc"
+      - "src/rgw/rgw_rest_sts.cc"
+      - "src/rgw/rgw_rest_user_policy.cc"
+      - "src/rgw/rgw_rest_pubsub.cc"
+      - "src/rgw/rgw_sts.cc"
+      - "src/rgw/rgw_role.cc"
+      - "src/rgw/rgw_iam_policy*.cc"
+      - "src/rgw/rgw_common.cc"
+      - "src/rgw/driver/rados/rgw_sal_rados.cc"
+      - "src/rgw/driver/rados/role.cc"
+      - "src/rgw/driver/rados/group.cc"
+      - "src/rgw/services/svc_user_rados.cc"
+      - "src/cls/user/cls_user.cc"
+    symbols:
+      - "RGWAssumeRole"
+      - "RGWGetSessionToken"
+      - "RGWDeleteRole"
+      - "RGWDeleteUser"
+      - "RGWDeleteGroup"
+      - "RGWAddUserToGroup"
+      - "RGWPutUserPolicy"
+      - "PutOperation"
+      - "link_account_exclusive"
+      - "add_group_user"
+      - "remove_group_user"
+      - "list_group_users"
+      - "rgwrados::role::"
+      - "rgwrados::group::"
+      - "rgwrados::users::"
+      - "cls_user_account_resource"
+      - "rgw_http_sts_errors"
+      - "rgw_http_iam_errors"
+    models:
+      - name: rgw_iam_sts
+        prefixes: [""]
+    injection_hooks: []
+    sibling_rules:
+      - iam_delete_group_single_item_check
+      - iam_link_account_unconditional_rollback
+      - iam_group_write_name_deletes_info
+
+  rgw_s3_dispatch:
+    risk: medium
+    description: "S3 REST query/sub-resource dispatch, ETag matching, CopyObject/ListParts error mapping"
+    files:
+      - "src/rgw/rgw_rest_s3.cc"
+      - "src/rgw/rgw_rest_s3.h"
+      - "src/rgw/rgw_op.cc"
+      - "src/rgw/driver/d4n/rgw_sal_d4n.cc"
+      - "src/rgw/driver/posix/rgw_sal_posix.cc"
+      - "src/rgw/driver/dbstore/common/dbstore.cc"
+    symbols:
+      - "has_unknown_query_param"
+      - "is_common_query_param"
+      - "rgw_etag_matches"
+      - "RGWCopyObj::execute"
+      - "read_obj_policy"
+      - "RGWListMultipart"
+    models: []
+    injection_hooks: []
+    sibling_rules:
+      - etag_prefix_compare_drivers
+
+  osd_peering:
+    risk: critical
+    description: "OSD PG peering, Boost.Statechart PeeringState reactions, reservations, backfill/recovery/deletion, PG creation limits, and OSDMonitor pg_temp/up_thru"
+    files:
+      - "src/osd/OSD.cc"
+      - "src/osd/OSD.h"
+      - "src/osd/PG.cc"
+      - "src/osd/PG.h"
+      - "src/osd/PGLog.cc"
+      - "src/osd/PGLog.h"
+      - "src/osd/PrimaryLogPG.cc"
+      - "src/osd/PeeringState.cc"
+      - "src/osd/PeeringState.h"
+      - "src/osd/PGPeeringEvent.h"
+      - "src/osd/OSDMap.cc"
+      - "src/mon/OSDMonitor.cc"
+    symbols:
+      - "resume_creating_pg"
+      - "maybe_wait_for_max_pg"
+      - "pending_creates_from_osd"
+      - "consume_map"
+      - "proc_replica_notify"
+      - "peer_info_requested"
+      - "find_best_info"
+      - "choose_acting"
+      - "calc_replicated_acting"
+      - "select_replicated_primary"
+      - "start_peering_interval"
+      - "merge_log"
+      - "old_peering_msg"
+      - "queue_want_up_thru"
+      - "queue_want_pg_temp"
+      - "clean_temps"
+      - "handle_fast_force_recovery"
+      - "handle_fast_scrub"
+      - "WaitRemoteBackfillReserved"
+      - "WaitLocalBackfillReserved"
+      - "WaitLocalRecoveryReserved"
+      - "WaitRemoteRecoveryReserved"
+      - "ToDelete"
+      - "DeleteReserved"
+      - "AsyncReserver"
+      - "PGLog::trim"
+      - "prepare_pgtemp"
+      - "prepare_alive"
+    models:
+      - name: pg_peering
+        prefixes: [""]
+      - name: pg_statechart
+        prefixes: [""]
+    injection_hooks: []
+    sibling_rules: []
+
+  rgw_multisite_sync:
+    risk: critical
+    description: "Active-active multisite OLH epoch convergence, suspended delete-marker sync, OIDC metadata sync, and secondary-to-master forwarded IAM/STS requests"
+    files:
+      - "src/cls/rgw/cls_rgw.cc"
+      - "src/rgw/driver/rados/rgw_rados.cc"
+      - "src/rgw/rgw_rados.cc"
+      - "src/rgw/driver/rados/rgw_cr_rados.cc"
+      - "src/rgw/rgw_cr_rados.cc"
+      - "src/rgw/driver/rados/rgw_data_sync.cc"
+      - "src/rgw/driver/rados/rgw_sync.cc"
+      - "src/rgw/driver/rados/oidc.cc"
+      - "src/rgw/rgw_rest_oidc_provider.cc"
+      - "src/rgw/rgw_rest_conn.cc"
+      - "src/rgw/rgw_rest_iam.cc"
+      - "src/rgw/rgw_rest_s3.cc"
+      - "src/rgw/rgw_auth.cc"
+      - "src/rgw/rgw_op.cc"
+    symbols:
+      - "rgw_bucket_link_olh"
+      - "rgw_bucket_unlink_instance"
+      - "rgw_bucket_read_olh_log"
+      - "apply_olh_log"
+      - "RGWAsyncRemoveObj"
+      - "RGWCreateOIDCProvider"
+      - "rgwrados::oidc::"
+      - "forward_iam_request"
+      - "rgw_forward_request_to_master"
+      - "forward_request"
+      - "STSEngine::authenticate"
+      - "RoleApplier"
+      - "is_system_request"
+    models:
+      - name: rgw_multisite_sync
+        prefixes: [""]
+    injection_hooks: []
+    sibling_rules: []
+
+  cephfs_rados_fsync:
+    risk: critical
+    description: "CephFS RADOS fsync metadata durability (change_attr/mtime/size), ObjectCacher BH merge/split, MDS Locker::check_inode_max_size, RecoveryQueue Filer::probe, and cap flush ordering (PR #70356)"
+    files:
+      - "src/client/Client.cc"
+      - "src/client/Client.h"
+      - "src/client/Inode.h"
+      - "src/client/ObjecterWriteback.h"
+      - "src/mds/Locker.cc"
+      - "src/mds/Locker.h"
+      - "src/mds/RecoveryQueue.cc"
+      - "src/mds/RecoveryQueue.h"
+      - "src/mds/cephfs_features.h"
+      - "src/osdc/Filer.cc"
+      - "src/osdc/Filer.h"
+      - "src/osdc/ObjectCacher.cc"
+      - "src/osdc/ObjectCacher.h"
+      - "src/osdc/Objecter.h"
+    symbols:
+      - "client_fsync_to_rados"
+      - "CEPHFS_FEATURE_RADOS_FSYNC"
+      - "CHANGE_ATTR_NAME"
+      - "dirty_setattr"
+      - "unflushed_setattr_tid"
+      - "check_inode_max_size"
+      - "RecoveryQueue::_recovered"
+      - "RecoveryQueue::_start"
+      - "Filer::_probed"
+      - "Filer::probe"
+      - "ObjectCacher::Object::merge_left"
+      - "ObjectCacher::Object::split"
+      - "Client::_fsync"
+      - "Client::_write_success"
+      - "C_nonblocking_fsync_state"
+    models:
+      - name: cephfs_rados_fsync
+        prefixes: [""]
+    injection_hooks: []
+    sibling_rules: []
+
+  rados_percolator:
+    risk: critical
+    description: "Multi-RADOS object transactions via Percolator (cls_percolator Lock/Write/Data, Mon/Mgr TSO, TiKV Async Commit min_commit_ts/max_ts, 1PC, PG primary failover max_ts sync, and RGW multi-object transactional mutations)"
+    files:
+      - "src/cls/percolator/cls_percolator.cc"
+      - "src/cls/percolator/cls_percolator_client.cc"
+      - "src/cls/percolator/cls_percolator_types.h"
+      - "src/osd/PeeringState.cc"
+      - "src/rgw/driver/rados/role.cc"
+      - "src/rgw/services/svc_user_rados.cc"
+    symbols:
+      - "cls_percolator"
+      - "percolator_prewrite"
+      - "percolator_commit"
+      - "percolator_check_txn_status"
+      - "percolator_resolve_lock"
+      - "min_commit_ts"
+      - "max_commit_ts"
+      - "overlapped_rollback"
+    models:
+      - name: rados_percolator
+        prefixes: ["tcPerc"]
+    injection_hooks: []
+    sibling_rules: []
+
+  crimson_seastore_rbm:
+    risk: critical
+    description: "Crimson SeaStore RandomBlockManager (RBM) & CircularBoundedJournal (CBJ) powerloss safety, header persistence, OOL/inplace rewrite concurrency, and NVMe/SPDK FUA durability"
+    files:
+      - "src/crimson/os/seastore/journal/circular_bounded_journal.cc"
+      - "src/crimson/os/seastore/journal/circular_bounded_journal.h"
+      - "src/crimson/os/seastore/journal/circular_journal_space.cc"
+      - "src/crimson/os/seastore/journal/circular_journal_space.h"
+      - "src/crimson/os/seastore/journal/record_submitter.cc"
+      - "src/crimson/os/seastore/journal.cc"
+      - "src/crimson/os/seastore/extent_placement_manager.cc"
+      - "src/crimson/os/seastore/cache.cc"
+      - "src/crimson/os/seastore/transaction_manager.cc"
+      - "src/crimson/os/seastore/object_data_handler.h"
+      - "src/crimson/os/seastore/random_block_manager/nvme_io_driver.cc"
+      - "src/crimson/os/seastore/random_block_manager/spdk_nvme_io_driver.cc"
+      - "src/crimson/os/seastore/random_block_manager/nvme_block_device.cc"
+    symbols:
+      - "CircularBoundedJournal"
+      - "CircularJournalSpace"
+      - "RandomBlockOolWriter"
+      - "update_journal_tail"
+      - "can_inplace_rewrite"
+      - "mark_transaction_conflicted"
+      - "SPDKNVMeIODriver"
+      - "KernelNVMeIODriver"
+    models:
+      - name: crimson_seastore_rbm
+        prefixes: ["tcRbm"]
+    injection_hooks: []
+    sibling_rules: []
+
+  crimson_osd_pipeline:
+    risk: critical
+    description: "Crimson OSD Seastar pipeline, ObjectContextLoader/obc_registry locking, ReplicatedBackend watermarks, replica reads, SnapTrim, ReplicatedRecoveryBackend, and peering interval changes"
+    files:
+      - "src/crimson/osd/pg.cc"
+      - "src/crimson/osd/pg.h"
+      - "src/crimson/osd/replicated_backend.cc"
+      - "src/crimson/osd/replicated_recovery_backend.cc"
+      - "src/crimson/osd/recovery_backend.cc"
+      - "src/crimson/osd/object_context_loader.cc"
+      - "src/crimson/osd/object_context_loader.h"
+      - "src/crimson/osd/pg_backend.cc"
+      - "src/crimson/osd/osd_operations/client_request.cc"
+      - "src/crimson/osd/osd_operations/replicated_request.cc"
+      - "src/crimson/osd/osd_operations/logmissing_request_reply.cc"
+      - "src/crimson/osd/osd_operations/pgpct_request.cc"
+      - "src/crimson/osd/osd_operations/snaptrim_event.cc"
+    symbols:
+      - "handle_rep_op"
+      - "log_operation"
+      - "load_and_lock_clone"
+      - "complete_write"
+      - "request_committed"
+      - "read_omap_for_push_op"
+      - "try_lock_cached_obc_for_read"
+      - "lock_excl_sync"
+      - "do_update_log_missing_reply"
+    models:
+      - name: crimson_osd_pipeline
+        prefixes: ["tcOsd"]
+    injection_hooks: []
+    sibling_rules: []
+
+sibling_rules:
+  null_instance_ctx_copy:
+    severity: high
+    description: "Converting obj.key.instance == \"null\" to \"\" without copying cached RGWObjectCtx state causes write_meta() to miss the cache and guard against the live head instead of the head that was read (PR #74094 class)."
+  olh_attrs_head_rewrite:
+    severity: high
+    description: "Head-rewriting callers must strip all RGW_ATTR_OLH_PREFIX xattrs (via erase_olh_attrs()) before writing so stale OLH xattrs cannot undo concurrent versioned PUT/DELETE updates (PR #74758 class)."
+  mp_completion_tag_clear_guard:
+    severity: critical
+    description: "Clearing RGW_ATTR_MP_COMPLETION_TAG after write_meta() fails must check !obj_op.meta.head_written (not just ret != -ETIMEDOUT), because PR #74065 returns -ERR_INTERNAL_ERROR after writing the head."
+  mp_check_completed_tail_tag_and_lifetime:
+    severity: critical
+    description: "check_completed() must compare RGW_ATTR_TAIL_TAG (invariant across set_attrs/copy_itself) and return std::unique_ptr<RadosObject> (returning std::optional<RadosObject> triggers RadosObject's shallow copy ctor and frees rados_ctx/manifest -> heap UAF)."
+  mp_cleanup_part_history_order:
+    severity: high
+    description: "cleanup_part_history() must not run before check_completed() and write_meta() succeed, or a retried CompleteMultipartUpload after a part re-upload will GC live parts moved to past_prefixes."
+  write_meta_cancel_prepared_timeout:
+    severity: medium
+    description: "Pre-head-write cancellation paths (cancel_prepared) should map -ETIMEDOUT to -EIO unconditionally so callers do not mistake a pre-head get_state() timeout for an ambiguous head write."
+  rados_object_optional_return:
+    severity: critical
+    description: "Returning std::optional<RadosObject> by value invokes RadosObject's shallow copy ctor (rados_ctx_owned=false) and frees rados_ctx/manifest on return (heap UAF)."
+  iam_delete_group_single_item_check:
+    severity: high
+    description: "RGWDeleteGroup_IAM::check_empty() lists max_items=1 without looping on next_marker, letting a stale member hide a live member (#81351)."
+  iam_link_account_unconditional_rollback:
+    severity: critical
+    description: "PutOperation::link_account_exclusive() pre-linking/rolling back when !exclusive && !old_info unlinks a live user from IX_USERS on any raced user-policy op (#75002)."
+  iam_group_write_name_deletes_info:
+    severity: critical
+    description: "rgwrados::group::write() deleting group_obj on write_name failure when old_info != nullptr destroys a live group during UpdateGroup rename (#75002 / #72468)."
+  etag_prefix_compare_drivers:
+    severity: medium
+    description: "Driver ReadOp::prepare() using .compare(0, etag.length(), ...) instead of rgw_etag_matches() allows prefix matches and may miss '*' wildcard handling (#72117 / #73201)."

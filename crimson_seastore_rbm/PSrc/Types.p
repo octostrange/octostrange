@@ -1,0 +1,252 @@
+// Types, configuration flags, and events for Crimson SeaStore RBM + CBJ powerloss model
+// Synchronized against upstream ceph/ceph main @ 270313dc217a6254bfa06d68d50513edf42cf472
+//
+// @ceph-anchor src/crimson/os/seastore/journal/circular_bounded_journal.{h,cc}
+// @ceph-anchor src/crimson/os/seastore/journal/circular_journal_space.{h,cc}
+// @ceph-anchor src/crimson/os/seastore/journal/record_submitter.cc
+// @ceph-anchor src/crimson/os/seastore/record_scanner.cc
+// @ceph-anchor src/crimson/os/seastore/journal.cc
+// @ceph-anchor src/crimson/os/seastore/cache.cc
+// @ceph-anchor src/crimson/os/seastore/transaction_manager.cc
+// @ceph-anchor src/crimson/os/seastore/extent_placement_manager.{h,cc}
+// @ceph-anchor src/crimson/os/seastore/object_data_handler.{h,cc}
+// @ceph-anchor src/crimson/os/seastore/random_block_manager/{nvme_io_driver,spdk_nvme_io_driver,nvme_block_device}.cc
+
+// Journal ring has 4 usable record slots (offsets 0..3; sentinel/header modeled separately)
+// Physical RBM data pool has 4 extent slots (paddrs 0..3), each extent has 2 blocks (blk0, blk1).
+// Logical address space has 2 extents (extId 0..1), each 2 blocks (blk0, blk1).
+
+enum tTxSrc {
+  TX_MUTATE,
+  TX_TRIM_DIRTY,
+  TX_TRIM_ALLOC,
+  TX_DELETE
+}
+
+enum tOpKind {
+  OP_CREATE_EXT,        // Allocate fresh OOL extent (extId, v0, v1) and commit
+  OP_DELTA_OVERWRITE,   // Delta-based partial overwrite on extId (blk 0 or 1 -> val)
+  OP_REMAP_OVERWRITE,   // Remap overwrite (retire old paddr, allocate new paddr, write OOL, commit)
+  OP_DELETE_EXT,        // Retire extId (free paddr in complete_commit)
+  OP_TRIM_DIRTY,        // Background TRIM_DIRTY (inplace rewrite if deltaOverwriteEnabled, else remap)
+  OP_TRIM_ALLOC,        // Background TRIM_ALLOC (advance alloc_tail)
+  OP_FLUSH,             // SeaStore::Shard::flush -> TransactionManager::flush -> CBJ::flush
+  OP_READ_VERIFY,       // Read extId from disk (simulating cache eviction + cold read)
+  OP_POWERLOSS_MOUNT    // Sudden power loss + cold mount + CircularBoundedJournal::replay()
+}
+
+type tSeq = (
+  seg: int,  // segment_seq (-1 = JOURNAL_SEQ_NULL)
+  off: int   // slot offset 0..3
+);
+
+type tCbjHeader = (
+  dirtyTail: tSeq,
+  allocTail: tSeq,
+  magic: int,
+  crcOk: bool,
+  hdrGen: int // monotonic header write generation (for A/B double-buffered fix)
+);
+
+// Physical 2-block extent stored on RBM data device
+type tDataExtent = (
+  blk0: int,
+  blk1: int,
+  torn0: bool, // sub-block / multi-block powerloss tear on blk0
+  torn1: bool  // sub-block / multi-block powerloss tear on blk1
+);
+
+// One record group stored in a CBJ journal slot
+type tJRecord = (
+  present: bool,
+  torn: bool,
+  magic: int,
+  committedTo: tSeq,
+  txId: int,
+  txSrc: tTxSrc,
+  extId: int,
+  paddr: int,
+  isInplaceType: bool,  // ObjectDataBlock (can_inplace_rewrite) vs metadata extent
+  hasDelta: bool,
+  deltaBlk: int,        // 0 = blk0 only, 1 = blk1 only, 2 = both
+  deltaVal0: int,
+  deltaVal1: int,
+  pversion: int,
+  prevCrc: int,
+  finalCrc: int,
+  hasCreate: bool,      // creates/maps extId -> paddr (OOL fresh extent)
+  hasRetire: bool,      // ALLOC_INFO(CLEAR) for retirePaddr
+  retirePaddr: int,
+  retireExtId: int,
+  hasTailDelta: bool,   // JOURNAL_TAIL delta
+  tailDirty: tSeq,
+  tailAlloc: tSeq
+);
+
+// Configuration toggles: false = upstream Ceph main @ 270313dc217, true = fixed
+type tCfg = (
+  // Bug 1: circular_bounded_journal.cc:132,136-140 + circular_journal_space.h:240-250
+  // Persisting write_header() BEFORE updating in-memory header.dirty_tail & trimmer tails
+  fixHeaderUpdateOrder: bool,
+
+  // Bug 2: circular_journal_space.cc:178-237 + circular_bounded_journal.cc:337-342
+  // Double-buffered A/B CBJ header + checked read_header() fallback instead of single in-place + *p UB
+  fixDoubleBufferedHeader: bool,
+
+  // Bug 3: circular_bounded_journal.cc:289-325 + record_submitter.cc:240-296
+  // Drain in-flight journal IOs on roll_segment() (or bound scan at dirty_tail) so replay never
+  // wraps around and replays gen-g records twice under io_depth > 1
+  fixRollReplayOverlap: bool,
+
+  // Bug 4: circular_bounded_journal.cc:136 + transaction_manager.cc:915 + circular_journal_space.cc:57-58
+  // Update CBJ header when MUTATE/DELETE advances trimmer.dirty_tail, not only on is_trim_transaction()
+  fixMutateUpdatesCjsTail: bool,
+
+  // Bug 5: circular_bounded_journal.h:89-94
+  // Implement CBJ::flush() to flush pending RecordSubmitter batches and await in-flight IOs
+  fixCbjFlush: bool,
+
+  // Bug 6: circular_journal_space.h:180-210
+  // Account min(dirty_tail, alloc_tail) in get_records_used_size() when tail_include_alloc is true
+  fixCjsTracksAllocTail: bool,
+
+  // Bug 7: spdk_nvme_io_driver.cc:45,120-138 + nvme_io_driver.cc:219-240
+  // Enforce NVMe FUA / Flush barrier on drives with volatile write cache (SPDK & Kernel PI paths)
+  fixNvmeFuaFlush: bool,
+
+  // Bug 8a: cache.cc:1211-1230,1942-1961 + extent_placement_manager.cc:1296-1319
+  // Guard pre_inplace_rewrite_list with io_wait / deferred free against conflicted TRIM_DIRTY NVMe races
+  fixInplaceConflictGuard: bool,
+
+  // Bug 8b/8c: extent_placement_manager.cc:1350-1385 + object_data_handler.h:285-291 + nvme_block_device.cc:72
+  // Merge uses bp (not ex->get_bptr()), never overwrites unjournaled unmodified blocks in-place
+  fixInplaceSafeWrites: bool,
+
+  // Environment / SeaStore runtime configuration:
+  hasVwc: bool,                 // Drive has volatile write cache (SPDK / Kernel PI without O_DSYNC)
+  allowHeaderTear: bool,        // Powerloss may tear a single in-place header write
+  allowMultiBlockTear: bool,    // Powerloss may tear a multi-block / gap-spanning in-place write
+  tailIncludeAlloc: bool,       // Multi-tier mode where alloc_tail lags behind dirty_tail
+  deltaOverwriteEnabled: bool,  // seastore_data_delta_based_overwrite > 0
+  batchPendingBeforeFlush: bool,// RecordSubmitter holds record in pending batch until flush/next submit
+  ioDepthLimit: int             // seastore_journal_iodepth_limit (default 5 in Ceph; 2 in model)
+);
+
+type tOpReq = (
+  kind: tOpKind,
+  extId: int,
+  blk: int,      // 0 = blk0, 1 = blk1, 2 = both
+  val0: int,
+  val1: int,
+  mergeAdjacent: bool // simulate adjacent write merge in RandomBlockOolWriter::do_write (line 1378)
+);
+
+// Helper functions for journal_seq_t ordering and extent CRC modeling
+fun SeqNull(): tSeq {
+  return (seg = -1, off = 0);
+}
+
+fun SeqEq(a: tSeq, b: tSeq): bool {
+  return a.seg == b.seg && a.off == b.off;
+}
+
+fun SeqLt(a: tSeq, b: tSeq): bool {
+  if (a.seg < b.seg) { return true; }
+  if (a.seg > b.seg) { return false; }
+  return a.off < b.off;
+}
+
+fun SeqLe(a: tSeq, b: tSeq): bool {
+  return SeqLt(a, b) || SeqEq(a, b);
+}
+
+fun SeqGt(a: tSeq, b: tSeq): bool {
+  return SeqLt(b, a);
+}
+
+fun SeqMin(a: tSeq, b: tSeq): tSeq {
+  if (SeqLe(a, b)) { return a; }
+  return b;
+}
+
+fun SeqMax(a: tSeq, b: tSeq): tSeq {
+  if (SeqLe(a, b)) { return b; }
+  return a;
+}
+
+// Deterministic collision-free CRC model over (blk0, blk1, torn0, torn1)
+fun CalcExtentCrc(blk0: int, blk1: int, torn0: bool, torn1: bool): int {
+  if (torn0 || torn1) {
+    return -999; // Torn block never matches any valid CRC
+  }
+  return blk0 * 1009 + blk1 * 37 + 7;
+}
+
+// Events between SeaStore and BlockDevice
+event eDevWriteData: (
+  reply: machine,
+  ioId: int,
+  paddr: int,
+  writeBlk0: bool,
+  writeBlk1: bool,
+  val0: int,
+  val1: int,
+  isInplace: bool,
+  touchesUnjournaled: bool, // true if writing unmodified block in-place (gap/merge bug)
+  fua: bool
+);
+event eDevWriteDataDone: (ioId: int, ok: bool);
+
+event eDevWriteJournal: (
+  reply: machine,
+  ioId: int,
+  slot: int,
+  rec: tJRecord,
+  fua: bool
+);
+event eDevWriteJournalDone: (ioId: int, ok: bool);
+
+event eDevWriteHeader: (
+  reply: machine,
+  ioId: int,
+  hdr: tCbjHeader,
+  doubleBuffered: bool,
+  fua: bool
+);
+event eDevWriteHeaderDone: (ioId: int, ok: bool);
+
+event eDevFlush: (reply: machine, ioId: int);
+event eDevFlushDone: int;
+
+// Synchronous read & powerloss control between SeaStore and BlockDevice
+event eDevReadAll: machine;
+event eDevSnapshot: (
+  hdrA: tCbjHeader,
+  hdrB: tCbjHeader,
+  journal: seq[tJRecord],
+  extents: seq[tDataExtent]
+);
+
+event eDevPowerLoss: machine;
+event eDevPowerLossDone: (
+  hdrA: tCbjHeader,
+  hdrB: tCbjHeader,
+  journal: seq[tJRecord],
+  extents: seq[tDataExtent]
+);
+
+// Driver <-> SeaStore events
+event eRunOp: (reply: machine, opId: int, req: tOpReq);
+event eOpDone: (opId: int, ok: bool);
+
+// Internal worker completion to SeaStore
+event eWorkerDone: int;
+
+// Spec monitor events
+event eSpecQueueExt: (extId: int, present: bool, blk0: int, blk1: int);
+event eSpecCommitExt: (extId: int, present: bool, blk0: int, blk1: int);
+event eSpecFlushDone: bool;
+event eSpecReadResult: (extId: int, present: bool, blk0: int, blk1: int, torn: bool);
+event eSpecPostCrashExt: (extId: int, present: bool, blk0: int, blk1: int, torn: bool);
+event eSpecAbort: string;
+event eSpecAllocTailOverwritten: string;

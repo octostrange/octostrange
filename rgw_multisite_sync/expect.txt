@@ -1,0 +1,31 @@
+# Combined end-to-end & active-active stress tests (all fixes enabled)
+tcMsAllFixed                       holds
+tcMsActiveActiveStress             holds
+
+# #68466 (PR #3526 -> PR #62469): active-active OLH epoch collisions
+tcMs68466Post                      violated Zone A and Zone B head targets diverged
+tcMs68466Fix                       holds
+
+# #75340 (PR #62469 -> PR #67661): local unlink_instance(olh_epoch=0) bumps olh.epoch
+tcMs75340Pre                       holds
+tcMs75340Post                      violated Zone A and Zone B head targets diverged
+tcMs75340Fix                       holds
+tcMs75340HeadPost                  violated Zone A and Zone B head targets diverged
+tcMs75340HeadFix                   holds
+
+# #73540 (PR #7709 -> PR #65948): RGWAsyncRemoveObj drops BUCKET_VERSIONS_SUSPENDED
+tcMs73540Post                      violated suspended bucket null delete marker diverged
+tcMs73540Fix                       holds
+
+# #64431 (PR #34275 -> PR #67536): OIDC provider lacks mdlog handler & sec->master forwarding
+tcMs64431Post                      violated OIDC provider metadata diverged
+tcMs64431SecPost                   violated OIDC provider metadata diverged
+tcMs64431Fix                       holds
+
+# #71112 (PR #23504 -> PR #56576): STSEngine rejects forwarded system-user-signed S3 writes
+tcMs71112Post                      violated falsely rejected with HTTP 403
+tcMs71112Fix                       holds
+
+# #71098 (PR #415 -> PR #62993): forward_iam_request_to_master discards XML <Error> code
+tcMs71098Post                      violated forwarded IAM/S3 error corrupted
+tcMs71098Fix                       holds

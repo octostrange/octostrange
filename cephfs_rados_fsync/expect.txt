@@ -1,0 +1,21 @@
+# Expected results for cephfs_rados_fsync (PR #70356: RADOS fsync)
+tcRfOffByOnePr70356                violated change_attr regressed after crash recovery
+tcRfOffByOneFix                    holds
+tcRfOcMergePr70356                 violated change_attr regressed after crash recovery
+tcRfOcMergeFix                     holds
+tcRfOcSplitPr70356                 violated regressed after crash recovery
+tcRfOcSplitFix                     holds
+tcRfOooWritePr70356                violated regressed after crash recovery
+tcRfOooWriteFix                    holds
+tcRfLockerCattrPr70356             violated change_attr regressed after crash recovery
+tcRfLockerCattrFix                 holds
+tcRfAuthFlushPr70356               violated chmod/chown mode lost after fsync + crash
+tcRfAuthFlushFix                   holds
+tcRfCleanFlushPr70356              violated file size regressed after crash recovery
+tcRfCleanFlushFix                  holds
+tcRfConfCrashPr70356               violated mds_sessions.at(0)
+tcRfConfCrashFix                   holds
+tcRfMixedMdsPr70356                violated change_attr regressed after crash recovery
+tcRfMixedMdsFix                    holds
+tcRfFullPr70356                    violated
+tcRfAllFixedStress                 holds

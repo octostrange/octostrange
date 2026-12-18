@@ -1,0 +1,57 @@
+# OctoStrange Risk-Gated Merge Queue Gate
+#
+# Enforces that any high/critical-risk PR touching modeled Ceph domains:
+#   1. Serializes FIFO behind overlapping PRs sharing a domain or P model.
+#   2. Never merges on a stale review after `main` advances (even if previously
+#      approved cleanly).
+#   3. Passes a fresh front-of-queue CLEAN verification pinned to the exact
+#      current `main` SHA and synced `baseline.yaml` watermarks.
+name: OctoStrange High-Risk Merge Queue Gate
+
+on:
+  merge_group:
+    types: [checks_requested]
+  pull_request:
+    types: [opened, synchronize, labeled]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  merge-queue-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout OctoStrange
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies
+        run: pip install pyyaml
+
+      - name: Checkout Ceph main (shallow history for drift check)
+        uses: actions/checkout@v4
+        with:
+          repository: ceph/ceph
+          ref: main
+          fetch-depth: 50
+          path: ceph-upstream
+
+      - name: Enforce front-of-queue freshness gate
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ -z "${PR_NUMBER}" ]; then
+            echo "Running in merge_group context — checking queue status:"
+            ./octostrange queue status --ceph ./ceph-upstream --ref HEAD
+            exit 0
+          fi
+          ./octostrange queue check "${PR_NUMBER}" \
+            --ceph ./ceph-upstream \
+            --ref HEAD \
+            --head-sha "${PR_HEAD_SHA}"

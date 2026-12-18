@@ -1,0 +1,20 @@
+# Expected results for crimson_seastore_rbm (upstream ceph/ceph main @ 270313dc217)
+tcRbmHdrOrderMain                  violated Post-powerloss
+tcRbmHdrOrderFix                   holds
+tcRbmHdrTearMain                   violated read_header returned nullopt
+tcRbmHdrTearFix                    holds
+tcRbmMutateStaleTailMain           violated should be impossible with EPM
+tcRbmMutateStaleTailFix            holds
+tcRbmFlushNoopMain                 violated Post-powerloss
+tcRbmFlushNoopFix                  holds
+tcRbmAllocTailWrapMain             violated overwrote live alloc_tail slot
+tcRbmAllocTailWrapFix              holds
+tcRbmVwcReorderMain                violated
+tcRbmVwcReorderFix                 holds
+tcRbmInplaceDelRaceMain            violated Live data corruption
+tcRbmInplaceDelRaceFix             holds
+tcRbmInplaceMutRaceMain            violated Live data corruption
+tcRbmInplaceMutRaceFix             holds
+tcRbmInplaceTearMain               violated inplace-rewrite final_crc
+tcRbmInplaceTearFix                holds
+tcRbmAllFixedStress                holds
