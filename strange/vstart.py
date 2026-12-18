@@ -37,6 +37,24 @@ VSTART_REQUIRED_BINS: tuple[str, ...] = (
     "radosgw-admin",
 )
 
+CRIMSON_BASE_TARGETS: tuple[str, ...] = (
+    "crimson-osd",
+    "ceph-mon",
+    "ceph-mgr",
+    "rados",
+    "monmaptool",
+    "osdmaptool",
+    "crushtool",
+    "ceph-authtool",
+)
+
+CRIMSON_REQUIRED_BINS: tuple[str, ...] = (
+    "ceph-mon",
+    "crimson-osd",
+    "ceph-mgr",
+    "rados",
+)
+
 # Exit-code conventions for standalone reproducer scripts when no verdict JSON is written
 EXIT_REPRODUCED = 0
 EXIT_HELD_SPURIOUS = 10
@@ -53,6 +71,13 @@ class VstartConfig:
     base_ref: str = ""
     build_targets: tuple[str, ...] = ("radosgw", "radosgw-admin")
     cmake_extra_args: list[str] = field(default_factory=list)
+    crimson: bool = False
+    objectstore: str = ""
+    num_osds: int | None = None
+    num_rgws: int | None = None
+    crimson_smp: int = 1
+    reactor_backend: str = "epoll"
+    seastore_device_size: int = 8589934592
 
     def resolved_worktree(self) -> Path:
         if self.worktree_dir is not None:
@@ -64,6 +89,30 @@ class VstartConfig:
         if self.build_dir is not None:
             return self.build_dir.resolve()
         return self.resolved_worktree() / "build"
+
+    def resolved_objectstore(self) -> str:
+        if self.objectstore:
+            return self.objectstore
+        return "seastore" if self.crimson else "bluestore"
+
+    def resolved_num_osds(self) -> int:
+        if self.num_osds is not None:
+            return self.num_osds
+        return 3 if self.crimson else 1
+
+    def resolved_num_rgws(self) -> int:
+        if self.num_rgws is not None:
+            return self.num_rgws
+        return 0 if self.crimson else 1
+
+    def resolved_build_targets(self) -> tuple[str, ...]:
+        if not self.crimson:
+            return self.build_targets
+        if self.build_targets != ("radosgw", "radosgw-admin"):
+            return self.build_targets
+        if self.resolved_num_rgws() > 0:
+            return ("crimson-osd", "radosgw", "radosgw-admin")
+        return ("crimson-osd",)
 
 
 @dataclass
@@ -308,15 +357,28 @@ def infer_incremental_targets(
     build_dir: Path,
     base_ref: str,
     default_targets: tuple[str, ...] = ("radosgw", "radosgw-admin"),
+    *,
+    crimson: bool = False,
+    num_rgws: int = 1,
 ) -> list[str]:
     """Select minimal ninja targets covering both missing vstart bins and modified components."""
     targets: list[str] = list(default_targets)
 
     # Check if core vstart daemons already exist in build_dir/bin
     bin_dir = build_dir / "bin"
-    missing_core = [b for b in VSTART_REQUIRED_BINS if not (bin_dir / b).is_file()]
+    if crimson:
+        req_bins = list(CRIMSON_REQUIRED_BINS)
+        base_targets = list(CRIMSON_BASE_TARGETS)
+        if num_rgws > 0:
+            req_bins += ["radosgw", "radosgw-admin"]
+            base_targets += ["radosgw", "radosgw-admin"]
+    else:
+        req_bins = list(VSTART_REQUIRED_BINS)
+        base_targets = list(VSTART_BASE_TARGETS)
+
+    missing_core = [b for b in req_bins if not (bin_dir / b).is_file()]
     if missing_core:
-        for t in VSTART_BASE_TARGETS:
+        for t in base_targets:
             if t not in targets:
                 targets.insert(0, t)
 
@@ -330,8 +392,12 @@ def infer_incremental_targets(
             targets.append("cls_refcount")
         if any(f.startswith("src/cls/version/") for f in changed) and "cls_version" not in targets:
             targets.append("cls_version")
-        if any(f.startswith("src/osd/") for f in changed) and "ceph-osd" not in targets:
-            targets.append("ceph-osd")
+        if crimson:
+            if any(f.startswith(("src/crimson/", "src/osd/")) for f in changed) and "crimson-osd" not in targets:
+                targets.append("crimson-osd")
+        else:
+            if any(f.startswith("src/osd/") for f in changed) and "ceph-osd" not in targets:
+                targets.append("ceph-osd")
 
     return targets
 
@@ -355,6 +421,8 @@ def configure_build(cfg: VstartConfig, *, log_path: Path | None = None) -> Build
         "-DWITH_KRBD=OFF",
         "-DWITH_MANPAGE=OFF",
     ]
+    if cfg.crimson and not any("WITH_SEASTAR" in a for a in cfg.cmake_extra_args):
+        args.append("-DWITH_SEASTAR=ON")
     if shutil.which("ccache"):
         args.append("-DWITH_CCACHE=ON")
     args.extend(cfg.cmake_extra_args)
@@ -402,7 +470,14 @@ def build_targets(
     wt = cfg.resolved_worktree()
     bdir = cfg.resolved_build_dir()
     base = resolve_base_ref(cfg.ceph_repo.resolve(), cfg.base_ref)
-    build_list = targets or infer_incremental_targets(wt, bdir, base, cfg.build_targets)
+    build_list = targets or infer_incremental_targets(
+        wt,
+        bdir,
+        base,
+        cfg.resolved_build_targets(),
+        crimson=cfg.crimson,
+        num_rgws=cfg.resolved_num_rgws(),
+    )
 
     if (bdir / "build.ninja").is_file() and shutil.which("ninja"):
         cmd = ["ninja", "-C", str(bdir), "-j", str(cfg.jobs), *build_list]
@@ -432,7 +507,39 @@ def stop_vstart(cfg: VstartConfig) -> None:
     bdir = cfg.resolved_build_dir()
     stop_sh = wt / "src" / "stop.sh"
     if bdir.is_dir() and stop_sh.is_file():
-        _run([str(stop_sh)], cwd=bdir, timeout=120)
+        cmd = [str(stop_sh), "--crimson"] if cfg.crimson else [str(stop_sh)]
+        _run(cmd, cwd=bdir, timeout=120)
+
+
+def _wait_for_osds_up(build_dir: Path, want_osds: int, timeout_sec: int = 120) -> bool:
+    """Wait until at least `want_osds` OSDs are reported up & in by `ceph osd stat`."""
+    if want_osds <= 0:
+        return True
+    ceph_bin = build_dir / "bin" / "ceph"
+    conf = build_dir / "ceph.conf"
+    if not ceph_bin.is_file():
+        return False
+    env = os.environ.copy()
+    env["CEPH_CONF"] = str(conf)
+    lib_dir = str(build_dir / "lib")
+    env["LD_LIBRARY_PATH"] = f"{lib_dir}:{env['LD_LIBRARY_PATH']}" if env.get("LD_LIBRARY_PATH") else lib_dir
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        proc = _run(
+            [str(ceph_bin), "-c", str(conf), "osd", "stat", "-f", "json"],
+            cwd=build_dir,
+            env=env,
+            timeout=15,
+        )
+        if proc.returncode == 0:
+            try:
+                doc = json.loads(proc.stdout)
+                if int(doc.get("num_up_osds", 0)) >= want_osds and int(doc.get("num_in_osds", 0)) >= want_osds:
+                    return True
+            except Exception:
+                pass
+        time.sleep(0.5)
+    return False
 
 
 def _wait_for_rgw(port: int, timeout_sec: int = 90) -> bool:
@@ -512,8 +619,13 @@ def start_vstart(
     log_path: Path | None = None,
     sync_plan: Path | None = None,
     sync_trace: Path | None = None,
+    sync_dir: Path | None = None,
 ) -> tuple[str, str, str]:
-    """Boot a 1-RGW vstart cluster and return `(endpoint, access_key, secret_key)`."""
+    """Boot a classic RGW or Crimson/SeaStore vstart cluster.
+
+    Returns `(endpoint, access_key, secret_key)` when RGW is enabled, or
+    `("", "", "")` for OSD-only Crimson/SeaStore runs (`num_rgws == 0`).
+    """
     wt = cfg.resolved_worktree()
     bdir = cfg.resolved_build_dir()
     vstart_sh = wt / "src" / "vstart.sh"
@@ -522,30 +634,54 @@ def start_vstart(
 
     stop_vstart(cfg)
 
+    store = cfg.resolved_objectstore()
+    n_osds = cfg.resolved_num_osds()
+    n_rgws = cfg.resolved_num_rgws()
+
     cmd = [
         str(vstart_sh),
         "-d",
         "--localhost",
         "--nolockdep",
         "--without-dashboard",
-        "-o",
-        f"rgw_frontends = beast port={cfg.rgw_port}",
-        "-o",
-        "rgw_gc_processor_period = 2",
-        "-o",
-        "rgw_gc_obj_min_wait = 2",
-        "-o",
-        "rgw_gc_max_objs = 2",
     ]
+    if cfg.crimson:
+        cmd += ["--crimson", f"--{store}", "--crimson-smp", str(cfg.crimson_smp)]
+        if cfg.reactor_backend:
+            cmd += ["--reactor-backend", cfg.reactor_backend]
+        if store == "seastore" and cfg.seastore_device_size > 0:
+            cmd += ["--seastore-device-size", str(cfg.seastore_device_size)]
+        cmd += [
+            "-o",
+            "osd_pool_default_crimson = true",
+            "-o",
+            "debug osd = 20",
+            "-o",
+            "debug crimson = 20",
+        ]
+    elif store != "bluestore":
+        cmd.append(f"--{store}")
+
+    if n_rgws > 0:
+        cmd += [
+            "-o",
+            f"rgw_frontends = beast port={cfg.rgw_port}",
+            "-o",
+            "rgw_gc_processor_period = 2",
+            "-o",
+            "rgw_gc_obj_min_wait = 2",
+            "-o",
+            "rgw_gc_max_objs = 2",
+        ]
     if fresh:
         cmd.insert(1, "-n")
     for opt in rgw_conf_extra or []:
         cmd += ["-o", opt]
 
     env = os.environ.copy()
-    env["RGW"] = "1"
+    env["RGW"] = str(n_rgws)
     env["MON"] = "1"
-    env["OSD"] = "1"
+    env["OSD"] = str(n_osds)
     env["MDS"] = "0"
     env["MGR"] = "1"
     if sync_plan is not None:
@@ -555,6 +691,11 @@ def start_vstart(
         if sync_trace.exists():
             sync_trace.unlink()
         env["OCTOSTRANGE_SYNC_TRACE"] = str(sync_trace.resolve())
+    if sync_dir is not None:
+        sync_dir.mkdir(parents=True, exist_ok=True)
+        for old in sync_dir.glob("sig_*"):
+            old.unlink()
+        env["OCTOSTRANGE_SYNC_DIR"] = str(sync_dir.resolve())
 
     proc = _run(cmd, cwd=bdir, env=env, timeout=300)
     combined = proc.stdout + "\n" + proc.stderr
@@ -565,18 +706,23 @@ def start_vstart(
         tail = "\n".join(combined.splitlines()[-40:])
         raise RuntimeError(f"vstart.sh failed (rc={proc.returncode}):\n{tail}")
 
-    if not _wait_for_rgw(cfg.rgw_port, timeout_sec=90):
-        raise RuntimeError(f"RGW did not become ready on http://127.0.0.1:{cfg.rgw_port}/ within 90s")
+    if cfg.crimson and not _wait_for_osds_up(bdir, n_osds, timeout_sec=120):
+        raise RuntimeError(f"Crimson ({store}) OSDs did not reach {n_osds}/{n_osds} up+in within 120s")
 
-    access_key, secret_key = ensure_s3_user(cfg)
-    return f"http://127.0.0.1:{cfg.rgw_port}", access_key, secret_key
+    if n_rgws > 0:
+        if not _wait_for_rgw(cfg.rgw_port, timeout_sec=90):
+            raise RuntimeError(f"RGW did not become ready on http://127.0.0.1:{cfg.rgw_port}/ within 90s")
+        access_key, secret_key = ensure_s3_user(cfg)
+        return f"http://127.0.0.1:{cfg.rgw_port}", access_key, secret_key
+
+    return "", "", ""
 
 
 def _tail_rgw_log(build_dir: Path, lines: int = 80) -> str:
     out_dir = build_dir / "out"
     if not out_dir.is_dir():
         return ""
-    logs = sorted(out_dir.glob("client.rgw*.log"))
+    logs = sorted(out_dir.glob("client.rgw*.log")) or sorted(out_dir.glob("osd.*.log"))
     if not logs:
         return ""
     content = logs[0].read_text(encoding="utf-8", errors="replace").splitlines()
@@ -628,6 +774,7 @@ def run_repro_script(
     keep_running: bool = False,
     log_dir: Path | None = None,
     sync_plan: Path | None = None,
+    sync_dir: Path | None = None,
 ) -> ReproResult:
     """Boot vstart, run a reproducer script with standardized env, collect verdict, and tear down."""
     bdir = cfg.resolved_build_dir()
@@ -636,8 +783,11 @@ def run_repro_script(
     repro_log = (log_dir / "repro.log") if log_dir else None
     verdict_file = (log_dir / "repro_verdict.json") if log_dir else None
     sync_trace: Path | None = None
+    eff_sync_dir: Path | None = sync_dir
     if sync_plan is not None:
         sync_trace = (log_dir / "witness.jsonl") if log_dir else (sync_plan.parent / f"{sync_plan.stem}.witness.jsonl")
+        if eff_sync_dir is None:
+            eff_sync_dir = (log_dir / "sync_dir") if log_dir else (sync_plan.parent / f"{sync_plan.stem}.sync_dir")
     if verdict_file and verdict_file.exists():
         verdict_file.unlink()
 
@@ -650,6 +800,7 @@ def run_repro_script(
             log_path=vstart_log,
             sync_plan=sync_plan,
             sync_trace=sync_trace,
+            sync_dir=eff_sync_dir,
         )
     except Exception as exc:
         return ReproResult(
@@ -663,6 +814,8 @@ def run_repro_script(
 
     try:
         env = os.environ.copy()
+        lib_dir = str(bdir / "lib")
+        env["LD_LIBRARY_PATH"] = f"{lib_dir}:{env['LD_LIBRARY_PATH']}" if env.get("LD_LIBRARY_PATH") else lib_dir
         env.update(
             {
                 "RGW_ENDPOINT": endpoint,
@@ -671,8 +824,12 @@ def run_repro_script(
                 "CEPH_CONF": str(bdir / "ceph.conf"),
                 "CEPH_WORKTREE": str(wt),
                 "CEPH_BUILD_DIR": str(bdir),
+                "CEPH_BIN": str(bdir / "bin" / "ceph"),
                 "RADOSGW_ADMIN": str(bdir / "bin" / "radosgw-admin"),
                 "RADOS_BIN": str(bdir / "bin" / "rados"),
+                "CRIMSON_OSD_BIN": str(bdir / "bin" / "crimson-osd"),
+                "OCTOSTRANGE_CRIMSON": "1" if cfg.crimson else "0",
+                "OCTOSTRANGE_OBJECTSTORE": cfg.resolved_objectstore(),
             }
         )
         if verdict_file:
@@ -681,6 +838,8 @@ def run_repro_script(
             env["OCTOSTRANGE_SYNC_CONFIG"] = str(sync_plan.resolve())
         if sync_trace is not None:
             env["OCTOSTRANGE_SYNC_TRACE"] = str(sync_trace.resolve())
+        if eff_sync_dir is not None:
+            env["OCTOSTRANGE_SYNC_DIR"] = str(eff_sync_dir.resolve())
         if env_extra:
             env.update(env_extra)
 

@@ -35,7 +35,7 @@ futures before code lands.
 | **[Methodology & Techniques](docs/methodology.md)** | Paired regression witnesses, Smithy/statechart specs, CEGAR loop, deterministic `SyncPoint` soundness gate, post-merge co-evolution, risk-gated merge queue, and empirical replay/blinded results |
 | **[Found Issues](docs/found-issues.md)** | Upstream Ceph bugs, PR-review findings, and protocol defects surfaced across all models, with dedicated **Tracker** and **PR** columns |
 
-Additional references: [`AGENT_PLAYBOOK.md`](AGENT_PLAYBOOK.md) (CEGAR phase contract & P 3.1.0 rules) · [`injectors/README.md`](injectors/README.md) (`octostrange_sync_point.h` hook catalog).
+Additional references: [`AGENT_PLAYBOOK.md`](AGENT_PLAYBOOK.md) (CEGAR phase contract & P 3.1.0 rules) · [`injectors/README.md`](injectors/README.md) (RGW & Crimson/Seastar SyncPoint hook catalogs).
 
 ## Quick Start
 

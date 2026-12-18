@@ -199,6 +199,13 @@ def _make_vstart_cfg(args: argparse.Namespace) -> VstartConfig:
         rgw_port=getattr(args, "port", 8000),
         jobs=getattr(args, "jobs", 8),
         base_ref=getattr(args, "base_ref", "") or "",
+        crimson=bool(getattr(args, "crimson", False)),
+        objectstore=getattr(args, "store", "") or "",
+        num_osds=getattr(args, "osds", None),
+        num_rgws=getattr(args, "rgw", None),
+        crimson_smp=getattr(args, "crimson_smp", 1),
+        reactor_backend=getattr(args, "reactor_backend", "epoll"),
+        seastore_device_size=getattr(args, "seastore_device_size", 8589934592),
     )
 
 
@@ -253,6 +260,7 @@ def cmd_vstart(args: argparse.Namespace) -> int:
             keep_running=args.keep_running,
             log_dir=Path(args.log_dir).resolve() if args.log_dir else None,
             sync_plan=Path(args.sync_plan).resolve() if args.sync_plan else None,
+            sync_dir=Path(args.sync_dir).resolve() if getattr(args, "sync_dir", None) else None,
         )
         if args.json:
             print(json.dumps(rres.to_dict(), indent=2))
@@ -609,6 +617,26 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--build-dir", help="Persistent build directory (default: <worktree>/build)")
         sp.add_argument("--jobs", type=int, default=8, help="Parallel build jobs (default: 8)")
         sp.add_argument("--base-ref", help="Base git ref (default: origin/main -> main -> HEAD)")
+        sp.add_argument("--crimson", action="store_true", help="Use crimson-osd (Seastar) instead of classic ceph-osd")
+        sp.add_argument(
+            "--store",
+            choices=["seastore", "cyanstore", "bluestore"],
+            help="OSD objectstore backend (default: seastore with --crimson, bluestore otherwise)",
+        )
+        sp.add_argument("--osds", type=int, help="Number of OSDs (default: 3 with --crimson, 1 otherwise)")
+        sp.add_argument("--rgw", type=int, help="Number of RGW daemons (default: 0 with --crimson, 1 otherwise)")
+        sp.add_argument("--crimson-smp", type=int, default=1, help="Seastar cores per crimson-osd (default: 1)")
+        sp.add_argument(
+            "--reactor-backend",
+            default="epoll",
+            help="Seastar reactor backend for --crimson (default: epoll)",
+        )
+        sp.add_argument(
+            "--seastore-device-size",
+            type=int,
+            default=8589934592,
+            help="Sparse SeaStore device size in bytes (default: 8 GiB)",
+        )
 
     pvp = vsub.add_parser("prep", help="Create/reset persistent Ceph worktree and apply PR patch(es)")
     _add_vstart_common(pvp)
@@ -630,13 +658,14 @@ def build_parser() -> argparse.ArgumentParser:
     _add_vstart_common(pvr)
     pvr.add_argument("--script", required=True, help="Reproducer script (.py or executable)")
     pvr.add_argument("--port", type=int, default=8000, help="RGW beast port (default: 8000)")
-    pvr.add_argument("--rgw-conf", action="append", help="Extra vstart -o 'key = val' option(s)")
+    pvr.add_argument("--rgw-conf", "--extra-conf", dest="rgw_conf", action="append", help="Extra vstart -o 'key = val' option(s)")
     pvr.add_argument("--build", action="store_true", help="Run incremental build before starting vstart")
     pvr.add_argument("--configure", action="store_true", help="Run ./do_cmake.sh if CMakeCache.txt is missing")
     pvr.add_argument("--timeout", type=int, default=300, help="Repro script timeout in seconds (default: 300)")
     pvr.add_argument("--keep-running", action="store_true", help="Leave vstart running after script exits")
     pvr.add_argument("--log-dir", help="Directory for vstart/repro logs and verdict JSON")
     pvr.add_argument("--sync-plan", help="Deterministic SyncPoint latch/fault plan file (enables witness soundness gate)")
+    pvr.add_argument("--sync-dir", help="Shared directory for cross-process / cross-OSD SyncPoint signals")
     pvr.add_argument("--json", action="store_true", help="Emit JSON")
     pvr.set_defaults(func=cmd_vstart)
 

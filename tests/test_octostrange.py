@@ -23,9 +23,11 @@ from strange.runner import (
     find_prefix_collisions,
 )
 from strange.syncpoint import (
+    SEASTAR_SYNC_HEADER_SRC,
     SYNC_HEADER_SRC,
     SyncPlan,
     check_cegar_soundness,
+    install_sync_header,
     render_witness_markdown,
     verify_witness,
 )
@@ -33,9 +35,12 @@ from strange.trace import parse_trace_file, render_trace_markdown
 from strange.vstart import (
     VstartConfig,
     check_build_dir_compat,
+    configure_build,
     ensure_worktree,
     infer_incremental_targets,
     parse_repro_verdict,
+    start_vstart,
+    stop_vstart,
 )
 
 
@@ -266,6 +271,125 @@ class VstartTests(unittest.TestCase):
             'OCTOSTRANGE_VERDICT: {"verdict": "REPRODUCED", "summary": "orphaned tail"}',
         )
         self.assertEqual((v, msg), ("REPRODUCED", "orphaned tail"))
+
+    def test_crimson_vstart_config_targets_start_and_stop(self) -> None:
+        from strange import cli as cli_mod
+        from strange import vstart as vstart_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            repo = base / "ceph"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            (repo / "src" / "rgw").mkdir(parents=True)
+            (repo / "src" / "rgw" / "rgw_op.cc").write_text("// rgw\n", encoding="utf-8")
+            (repo / "src" / "crimson" / "osd").mkdir(parents=True)
+            (repo / "src" / "crimson" / "osd" / "pg.cc").write_text("// pg\n", encoding="utf-8")
+            (repo / "do_cmake.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            (repo / "src" / "vstart.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            (repo / "src" / "stop.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+            ext_build = base / "crimson-build"
+            cfg = VstartConfig(ceph_repo=repo, build_dir=ext_build, crimson=True)
+            self.assertEqual(cfg.resolved_objectstore(), "seastore")
+            self.assertEqual(cfg.resolved_num_osds(), 3)
+            self.assertEqual(cfg.resolved_num_rgws(), 0)
+            self.assertEqual(cfg.resolved_build_targets(), ("crimson-osd",))
+
+            wt = ensure_worktree(cfg, "octostrange/crimson-test")
+            self.assertTrue((wt / "src" / "rgw" / "octostrange_sync_point.h").is_file())
+            self.assertTrue((wt / "src" / "crimson" / "osd" / "octostrange_seastar_sync_point.h").is_file())
+            self.assertTrue(SEASTAR_SYNC_HEADER_SRC.is_file())
+
+            # Missing core bins -> includes Crimson base targets, not classic ceph-osd/vstart-base
+            t_missing = infer_incremental_targets(
+                wt, ext_build, "main", cfg.resolved_build_targets(), crimson=True, num_rgws=0
+            )
+            self.assertIn("crimson-osd", t_missing)
+            self.assertIn("ceph-mon", t_missing)
+            self.assertNotIn("vstart-base", t_missing)
+            self.assertNotIn("radosgw", t_missing)
+
+            # Once core bins exist, editing src/crimson/osd/pg.cc targets crimson-osd only
+            (ext_build / "bin").mkdir(parents=True, exist_ok=True)
+            for b in ("ceph-mon", "crimson-osd", "ceph-mgr", "rados"):
+                (ext_build / "bin" / b).write_text("", encoding="utf-8")
+            (wt / "src" / "crimson" / "osd" / "pg.cc").write_text("// edited\n", encoding="utf-8")
+            t_inc = infer_incremental_targets(
+                wt, ext_build, "main", cfg.resolved_build_targets(), crimson=True, num_rgws=0
+            )
+            self.assertEqual(t_inc, ["crimson-osd"])
+
+            # configure_build passes -DWITH_SEASTAR=ON for Crimson
+            seen_cmds: list[tuple[list[str], dict | None]] = []
+
+            def fake_run(cmd, *, cwd=None, env=None, timeout=None, input_text=None):
+                seen_cmds.append((list(cmd), dict(env) if env else None))
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with mock.patch.object(vstart_mod, "_run", side_effect=fake_run):
+                bres = configure_build(cfg)
+                self.assertTrue(bres.ok)
+                self.assertIn("-DWITH_SEASTAR=ON", seen_cmds[-1][0])
+
+                # start_vstart boots --crimson --seastore with OSD=3, RGW=0 and waits for OSDs (not RGW)
+                seen_cmds.clear()
+                plan = base / "crimson.plan"
+                plan.write_text("timeout_ms 8000\ndelay repop_in_do_txn@obj 5000\n", encoding="utf-8")
+                sdir = base / "sync_dir"
+                with (
+                    mock.patch.object(vstart_mod, "_wait_for_osds_up", return_value=True) as wait_osds,
+                    mock.patch.object(vstart_mod, "_wait_for_rgw") as wait_rgw,
+                ):
+                    ep, ak, sk = start_vstart(cfg, sync_plan=plan, sync_dir=sdir)
+                self.assertEqual((ep, ak, sk), ("", "", ""))
+                wait_osds.assert_called_once_with(ext_build.resolve(), 3, timeout_sec=120)
+                wait_rgw.assert_not_called()
+                # First call is stop.sh --crimson; second is vstart.sh --crimson --seastore ...
+                self.assertEqual(seen_cmds[0][0][-1], "--crimson")
+                vcmd, venv = seen_cmds[1]
+                self.assertIn("--crimson", vcmd)
+                self.assertIn("--seastore", vcmd)
+                self.assertIn("--crimson-smp", vcmd)
+                self.assertIn("--reactor-backend", vcmd)
+                self.assertEqual(venv["OSD"], "3")
+                self.assertEqual(venv["RGW"], "0")
+                self.assertEqual(venv["OCTOSTRANGE_SYNC_DIR"], str(sdir.resolve()))
+
+                seen_cmds.clear()
+                stop_vstart(cfg)
+                self.assertIn("--crimson", seen_cmds[0][0])
+
+            # CLI parser accepts --crimson / --store / --osds / --sync-dir cleanly
+            parser = cli_mod.build_parser()
+            ns = parser.parse_args(
+                [
+                    "vstart",
+                    "run",
+                    "--ceph",
+                    str(repo),
+                    "--crimson",
+                    "--store",
+                    "seastore",
+                    "--osds",
+                    "3",
+                    "--script",
+                    str(base / "repro.py"),
+                    "--sync-plan",
+                    str(plan),
+                    "--sync-dir",
+                    str(sdir),
+                ]
+            )
+            parsed_cfg = cli_mod._make_vstart_cfg(ns)
+            self.assertTrue(parsed_cfg.crimson)
+            self.assertEqual(parsed_cfg.resolved_objectstore(), "seastore")
+            self.assertEqual(parsed_cfg.resolved_num_osds(), 3)
+            self.assertEqual(parsed_cfg.resolved_num_rgws(), 0)
 
 
 class CegarAgentLoopTests(unittest.TestCase):
@@ -884,6 +1008,86 @@ int main() {{
             eff_un, note_un = check_cegar_soundness("HELD_MODEL_SPURIOUS", rep_un)
             self.assertEqual(eff_un, "INJECTOR_GAP")
             self.assertIn("BLOCKED", note_un)
+
+    def test_seastar_syncpoint_delays_and_actions_witness(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            plan_path = base / "crimson.plan"
+            plan = SyncPlan(
+                timeout_ms=10000,
+                deps=[("repop_after_clear_obc#1@obj_rr", "cr_after_can_serve_read#1@obj_rr")],
+                delays=[("repop_in_do_txn@obj_slow", 5000)],
+                actions=[("drop_conn", "cr_before_send_reply@obj_err")],
+            )
+            plan.write(plan_path)
+            self.assertEqual(SyncPlan.load(plan_path), plan)
+
+            # 1) All dep + delay + action fired -> ENFORCED
+            wit_ok = base / "crimson_ok.jsonl"
+            wit_ok.write_text(
+                "\n".join(
+                    json.dumps(ev)
+                    for ev in [
+                        {"action": "entered", "point": "repop_after_clear_obc", "key": "obj_rr", "hit": 1},
+                        {
+                            "action": "signaled",
+                            "point": "repop_after_clear_obc",
+                            "key": "obj_rr",
+                            "hit": 1,
+                            "edge": "repop_after_clear_obc#1@obj_rr->cr_after_can_serve_read#1@obj_rr",
+                        },
+                        {"action": "entered", "point": "cr_after_can_serve_read", "key": "obj_rr", "hit": 1},
+                        {
+                            "action": "resumed",
+                            "point": "cr_after_can_serve_read",
+                            "key": "obj_rr",
+                            "hit": 1,
+                            "edge": "repop_after_clear_obc#1@obj_rr->cr_after_can_serve_read#1@obj_rr",
+                            "waited_ms": 12,
+                        },
+                        {"action": "entered", "point": "repop_in_do_txn", "key": "obj_slow", "hit": 1},
+                        {
+                            "action": "delayed",
+                            "point": "repop_in_do_txn",
+                            "key": "obj_slow",
+                            "hit": 1,
+                            "edge": "repop_in_do_txn@obj_slow",
+                            "waited_ms": 5002,
+                        },
+                        {
+                            "action": "action_fired",
+                            "point": "cr_before_send_reply",
+                            "key": "obj_err",
+                            "hit": 1,
+                            "edge": "drop_conn:cr_before_send_reply@obj_err",
+                        },
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            rep_ok = verify_witness(plan_path, wit_ok)
+            self.assertEqual(rep_ok.soundness_verdict, "ENFORCED")
+            self.assertEqual(len(rep_ok.edges_satisfied), 1)
+            self.assertEqual(len(rep_ok.delays_triggered), 1)
+            self.assertEqual(rep_ok.delays_triggered[0]["waited_ms"], 5002)
+            self.assertEqual(len(rep_ok.actions_triggered), 1)
+            md = render_witness_markdown(rep_ok)
+            self.assertIn("Delays Triggered", md)
+            self.assertIn("Actions Triggered", md)
+            self.assertIn("drop_conn:cr_before_send_reply@obj_err", md)
+
+            # 2) Missing delay or action -> UNREACHED (blocks unsound HELD_MODEL_SPURIOUS)
+            wit_miss = base / "crimson_miss.jsonl"
+            wit_miss.write_text(
+                json.dumps({"action": "entered", "point": "repop_in_do_txn", "key": "obj_slow", "hit": 1}) + "\n",
+                encoding="utf-8",
+            )
+            rep_miss = verify_witness(plan_path, wit_miss)
+            self.assertEqual(rep_miss.soundness_verdict, "UNREACHED")
+            self.assertEqual(rep_miss.delays_missed, ["repop_in_do_txn@obj_slow"])
+            self.assertEqual(rep_miss.actions_missed, ["drop_conn:cr_before_send_reply@obj_err"])
+            self.assertEqual(check_cegar_soundness("HELD_MODEL_SPURIOUS", rep_miss)[0], "INJECTOR_GAP")
 
 
 class PostMergeSyncAndReplayTests(unittest.TestCase):

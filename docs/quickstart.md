@@ -134,7 +134,7 @@ Agent mode **never** pushes commits or posts GitHub comments automatically. Ever
 
 ## Persistent `vstart` Worktree & SyncPoint Witnesses
 
-OctoStrange manages a persistent Ceph git worktree (`<ceph>-octostrange` by default) so `CMAKE_HOME_DIRECTORY` stays stable and incremental `ninja radosgw` rebuilds complete in ~10–20 seconds. `vstart prep` automatically copies [`injectors/octostrange_sync_point.h`](../injectors/octostrange_sync_point.h) into `<worktree>/src/rgw/`.
+OctoStrange manages a persistent Ceph git worktree (`<ceph>-octostrange` by default) so `CMAKE_HOME_DIRECTORY` stays stable and incremental `ninja radosgw` / `ninja crimson-osd` rebuilds complete quickly. `vstart prep` automatically installs [`injectors/octostrange_sync_point.h`](../injectors/octostrange_sync_point.h) into `<worktree>/src/rgw/` and [`injectors/octostrange_seastar_sync_point.h`](../injectors/octostrange_seastar_sync_point.h) into `<worktree>/src/crimson/osd/`.
 
 ```bash
 # 1. Create/reset persistent worktree and stack PR + cluster PR patches
@@ -150,14 +150,21 @@ OctoStrange manages a persistent Ceph git worktree (`<ceph>-octostrange` by defa
   --sync-plan ./sync.plan \
   --log-dir ./logs
 
+# Crimson OSD + SeaStore (3× crimson-osd, Seastar cooperative SyncPoint latches):
+./octostrange vstart prep  --ceph /path/to/ceph --crimson
+./octostrange vstart build --ceph /path/to/ceph --crimson --configure
+./octostrange vstart run   --ceph /path/to/ceph --crimson --store seastore --osds 3 \
+  --script ./repro_crimson.py --sync-plan ./crimson.plan --log-dir ./logs
+
 # 4. Mechanically verify the emitted JSONL witness trace against the plan
 ./octostrange witness ./sync.plan ./logs/witness.jsonl
 
 # Stop daemons manually if run with --keep-running
-./octostrange vstart stop --ceph /path/to/ceph
+./octostrange vstart stop --ceph /path/to/ceph          # classic RGW/OSD
+./octostrange vstart stop --ceph /path/to/ceph --crimson # Crimson OSD
 ```
 
-See [`injectors/README.md`](../injectors/README.md) for the drop-in C++ macros, plan syntax (`dep`, `barrier`, `fail`, `crash`), and canonical RGW hook catalog.
+See [`injectors/README.md`](../injectors/README.md) for both the RGW (`OCTO_SYNC_*`) and Seastar/Crimson (`OCTO_CR_*`) drop-in C++ macros, plan syntax (`dep`, `barrier`, `delay`, `fail`, `action`, `crash`), and canonical RGW & Crimson OSD hook catalogs.
 
 ---
 
