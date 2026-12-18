@@ -4,7 +4,7 @@ Models Crimson OSD's Seastar-native per-PG / per-OBC pipeline (`ClientRequest`, 
 
 ## Verification Summary (`./run.sh crimson_osd_pipeline 20000 4`)
 
-- **33 / 33 test cases match `expect.txt` at 20,000 schedules** (`12` live-confirmed `Main` violations + `4` CEGAR-falsified/mitigated `Main` guards + `16` `Fix` witnesses + `1` combined all-fixed stress test).
+- **37 / 37 test cases match `expect.txt` at 20,000 schedules** (`12` live-confirmed `Main` violations + `4` CEGAR-falsified/mitigated `Main` guards + `16` `Fix` witnesses + `2` historical replay pairs `T39` `#72342` & `T40` `#70501` + `1` combined all-fixed stress test; `43` `@ceph-anchor`s).
 - **12 / 16 upstream Crimson OSD defects confirmed live** on a 3-OSD Crimson SeaStore (RBM) cluster running `270313dc217` (zero-modification or cooperative Seastar SyncPoint scheduling latches).
 - **4 / 16 initial candidates honestly CEGAR-falsified / mitigated** after live cluster execution and full static call-site audit (`#8`, `#10`, `#11`, `#12`); the model was refined to encode the exact C++ guards discovered.
 
@@ -46,3 +46,10 @@ Models Crimson OSD's Seastar-native per-PG / per-OBC pipeline (`ClientRequest`, 
 | 10 | `tcOsdUnloadedLockMain` | `object_context_loader.h:280`, `object_context_loader.cc:132-153` | **Falsified (latent API bug)** | Only caller (`commit_clone_overlap_plan`) passes clone OIDs, and every clone insertion sets `loading_started=true` synchronously without `co_await`. |
 | 11 | `tcOsdPushLockMain` | `replicated_recovery_backend.cc:977,1041,1173`, `pg_recovery.cc:193` | **Mitigated (latent footgun)** | `soid` stays in `local_missing`/`is_recovering` across chunks, blocking `ClientRequest`, `commit_clone_overlap_plan`, `start_primary_recovery_ops`, `SnapTrim`, and `Scrub`. |
 | 12 | `tcOsdRecovDelObcMain` | `recovery_backend.cc:211`, `replicated_recovery_backend.cc:290`, `pg.cc:1901` | **Mitigated (latent hygiene)** | Stale `exists=true` OBC is left in `obc_registry` (confirmed in live `osd.0.log`), but `PG::on_change` calls `obc_registry.invalidate_on_interval_change()` when acting changes after backfill completes. |
+
+### Historical Genetic-Memory Replay Regressions (`T39`–`T40`)
+
+| Case | Test Pair | Tracker | Fix PR | Defect |
+|---|---|---|---|---|
+| `T39` | `tcOsdT_72342_Post` / `Fix` | [#72342](https://tracker.ceph.com/issues/72342) | [#70648](https://github.com/ceph/ceph/pull/70648) *(merged)* | `PG::complete_error_log` called `peering_state.complete_write()` directly out of version order ahead of uncommitted writes, advancing `pg_committed_to` (2.59y). |
+| `T40` | `tcOsdT_70501_Post` / `Fix` | [#70501](https://tracker.ceph.com/issues/70501) | [#67925](https://github.com/ceph/ceph/pull/67925) *(merged)* | `BackfillState::enqueue_standalone_delete` omitted `maybe_flush()`, stranding ghost objects or deleting recreated objects after push (1.23y). |

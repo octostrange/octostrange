@@ -11,14 +11,15 @@ Issues, protocol races, and PR-review defects surfaced by OctoStrange's formal P
 | [`rgw_iam_sts`](../rgw_iam_sts/README.md) | 11 | 6 | [RGW IAM & STS](#rgw-iam--sts-rgw_iam_sts) |
 | [`pg_peering`](../pg_peering/README.md) & [`pg_statechart`](../pg_statechart/README.md) | 8 | — | [Classic OSD Peering & Statechart](#classic-osd-peering--statechart-pg_peering-pg_statechart) |
 | [`cephfs_rados_fsync`](../cephfs_rados_fsync/README.md) | — | 9 | [CephFS "RADOS fsync"](#cephfs-rados-fsync-pr-review-cephfs_rados_fsync) |
-| [`crimson_seastore_rbm`](../crimson_seastore_rbm/README.md) | 9 | — | [Crimson SeaStore RBM & CBJ](#crimson-seastore-rbm--cbj-crimson_seastore_rbm) |
-| [`crimson_osd_pipeline`](../crimson_osd_pipeline/README.md) | 13 *(live-confirmed)* | — | [Crimson OSD Seastar Pipeline](#crimson-osd-seastar-pipeline-crimson_osd_pipeline) |
-| [`objecter_client`](../objecter_client/README.md) | 16 *(all 16 filed)* | — | [RADOS Client Objecter](#rados-client-objecter-objecter_client) |
-| [`msgr_v2`](../msgr_v2/README.md) | 29 *(all 29 filed)* | — | [Classic & Crimson Messenger v2](#classic--crimson-messenger-v2-msgr_v2) |
+| [`crimson_seastore_rbm`](../crimson_seastore_rbm/README.md) | 9 *(P-witnessed)* | — | [Crimson SeaStore RBM & CBJ](#crimson-seastore-rbm--cbj-crimson_seastore_rbm) |
+| [`crimson_osd_pipeline`](../crimson_osd_pipeline/README.md) | 13 *(all 13 tracked)* | — | [Crimson OSD Seastar Pipeline](#crimson-osd-seastar-pipeline-crimson_osd_pipeline) |
+| [`objecter_client`](../objecter_client/README.md) | 16 *(all 16 filed)* | 7 *(3 open PRs)* | [RADOS Client Objecter](#rados-client-objecter-objecter_client) |
+| [`msgr_v2`](../msgr_v2/README.md) | 29 *(all 29 filed)* | 6 *(3 open PRs)* | [Classic & Crimson Messenger v2](#classic--crimson-messenger-v2-msgr_v2) |
 | [`rbd_layering_snap`](../rbd_layering_snap/README.md) | 16 *(all 16 filed)* | — | [RBD Layering, Snapshots & ObjectMap](#rbd-layering-snapshots-objectmap--deep-copy-rbd_layering_snap) |
 | [`rbd_exclusive_lock`](../rbd_exclusive_lock/README.md) | 12 *(all 12 filed)* | — | [RBD Exclusive Lock, Watcher & ImageState](#rbd-exclusive-lock-watcher--imagestate-rbd_exclusive_lock) |
 | [`rados_percolator`](../rados_percolator/README.md) | 6 *(design / CEGAR)* | — | [Multi-RADOS Percolator](#multi-rados-percolator-protocol--osd-integration-rados_percolator) |
-| Blinded evaluation controls | 3 *(RGW)* + 2 *(filed: [#84704](https://tracker.ceph.com/issues/84704), [#84726](https://tracker.ceph.com/issues/84726))* | — | [Unpatched `main` C++ Defects from Blinded Evaluations](#unpatched-main-c-defects-surfaced-in-blinded-evaluations) |
+| Blinded evaluation controls | 3 *(RGW)* + 2 *(filed above: [#84704](https://tracker.ceph.com/issues/84704), [#84726](https://tracker.ceph.com/issues/84726))* | — | [Unpatched `main` C++ Defects from Blinded Evaluations](#unpatched-main-c-defects-surfaced-in-blinded-evaluations) |
+| **Total** | **141** *(distinct active findings)* | **43** | **85** `tracker.ceph.com` issues filed by `octostrange` (plus 2 updated & prior RGW/OSD trackers) |
 
 > Historical already-fixed upstream regressions modeled specifically for replay and regression gating (50 defects across 10 models, including the 6 multisite bugs in `rgw_multisite_sync`, 7 peering/read-lease bugs in `pg_statechart`, and 9 cross-subsystem/RBD regressions `T36`–`T44`) are listed separately in [Historical Regressions Modeled for Replay](#historical-regressions-modeled-for-replay).
 
@@ -148,7 +149,7 @@ All **9 defects** were surfaced in review of [PR `#70356`](https://github.com/ce
 
 ## Crimson SeaStore RBM & CBJ (`crimson_seastore_rbm`)
 
-All **9 defects** were witnessed on upstream `ceph/ceph` `main` (`270313dc217`) via paired `Main` vs `Fix` PChecker runs (20,000 PCT-3 schedules each) and anchored to exact C++ lines.
+All **9 defects** were witnessed on upstream `ceph/ceph` `main` (`270313dc217`) via paired `Main` vs `Fix` PChecker runs (**21 / 21** tests including historical replay pair `T41` `#75598` and combined stress, 20,000 PCT-3 schedules each) and anchored to exact C++ lines (hardware/`dm-flakey` power-cut live reproduction pending).
 
 | # | Finding | Config Scope | Code Site (`main @ 270313dc217`) | Tracker | PR |
 |---:|---|---|---|---|---|
@@ -166,7 +167,7 @@ All **9 defects** were witnessed on upstream `ceph/ceph` `main` (`270313dc217`) 
 
 ## Crimson OSD Seastar Pipeline (`crimson_osd_pipeline`)
 
-Of the **16 initial candidates** surfaced by `crimson_osd_pipeline` on upstream `ceph/ceph` `main` (`270313dc217`), **12 / 16 reproduced live** on a 3-OSD Crimson SeaStore (RBM) cluster (4 with zero modifications to `crimson-osd`, 8 via pure cooperative Seastar SyncPoint scheduling latches using `injectors/octostrange_seastar_sync_point.h`), plus **1 unlisted zero-modification defect** discovered during live CEGAR validation (`PGBackend::stat` whiteout). All **13 live-confirmed defects** are tracked on `tracker.ceph.com` (**11 newly filed** `#84638`–`#84648` and **2 updated** on existing open bugs `#76233` and `#75367`).
+Of the **16 initial candidates** surfaced by `crimson_osd_pipeline` (**37 / 37** P tests including historical replay pairs `T39`/`T40`) on upstream `ceph/ceph` `main` (`270313dc217`), **12 / 16 reproduced live** on a 3-OSD Crimson SeaStore (RBM) cluster (4 with zero modifications to `crimson-osd`, 8 via pure cooperative Seastar SyncPoint scheduling latches using `injectors/octostrange_seastar_sync_point.h`), plus **1 unlisted zero-modification defect** discovered during live CEGAR validation (`PGBackend::stat` whiteout). All **13 live-confirmed defects** are tracked on `tracker.ceph.com` (**11 newly filed** `#84638`–`#84648` and **2 updated** on existing open bugs `#76233` and `#75367`).
 
 The remaining **4 / 16 candidates** (`#8`, `#10`, `#11`, `#12`) were **CEGAR-falsified or mitigated** by real C++ guards on `main`; the model was refined to encode those guards (`expect.txt` updated to `holds`) and no trackers were filed for them.
 
@@ -201,7 +202,7 @@ The remaining **4 / 16 candidates** (`#8`, `#10`, `#11`, `#12`) were **CEGAR-fal
 
 ## RADOS Client Objecter (`objecter_client`)
 
-Surfaced during codebase auditing, formal modeling, and live CEGAR verification of `src/osdc/Objecter.{h,cc}` & `SplitOp.{h,cc}` on unmodified upstream `ceph/ceph` `main` (`270313dc217`). All **16 defects** are live-confirmed (deterministic unit / ASan / TSan / SIGSEGV / SIGABRT / live loopback wire proofs) and filed on `tracker.ceph.com` (`#84652`–`#84658`, `#84672`–`#84680`). The P suite passes **31 / 31** tests (14 paired `Main` vs `Fix` scenarios + 1 stress + 2 unscripted `choose(...)` chaos workloads verified across **80,000 schedules** over all 4 PChecker strategies with `0` residual bugs).
+Surfaced during codebase auditing, formal modeling, and live CEGAR verification of `src/osdc/Objecter.{h,cc}` & `SplitOp.{h,cc}` on unmodified upstream `ceph/ceph` `main` (`270313dc217`). All **16 defects** are live-confirmed (deterministic unit / ASan / TSan / SIGSEGV / SIGABRT / live loopback wire proofs) and filed on `tracker.ceph.com` (`#84652`–`#84658`, `#84672`–`#84680`). The P suite passes **35 / 35** tests (14 paired `Main` vs `Fix` scenarios + 2 historical replay pairs `T36`/`C13`, `T37` + 1 stress + 2 unscripted `choose(...)` chaos workloads verified across **80,000 schedules** over all 4 PChecker strategies with `0` residual bugs).
 
 | # | Finding | Code Site (`main @ 270313dc217`) | Model Scenario | Tracker | PR |
 |---:|---|---|---|---|---|
@@ -221,11 +222,23 @@ Surfaced during codebase auditing, formal modeling, and live CEGAR verification 
 | 14 | `op_cancellation` passes positive `asio::error::operation_aborted` (`+125`) to `op_cancel()` → `osdcode(125)` completes canceled Asio ops with `success` | `Objecter.cc:200-202,2711-2718,2894,2581-2590` | `tcObjAsioCancelSuccessMain` | [#84656](https://tracker.ceph.com/issues/84656) | — |
 | 15 | `op_cancel_writes()` omits `homeless_session`, letting canceled writes execute after recovery; plus unlocked `osdmap`/null `pool` in `_nlist_reply`/`_enumerate_reply` and unlocked `dump_ops`/`_dump_active` | `Objecter.cc:3056-3096,4653-4712,5503-5572,6274-6322` | `tcObjAsioCancelSuccessMain` | [#84657](https://tracker.ceph.com/issues/84657), [#84658](https://tracker.ceph.com/issues/84658) | — |
 
+### Open Upstream PR Audits (`objecter_client` / `ceph-mds` — 9/9 Live Reproducers Confirmed)
+
+| Finding | Property / Hazard | Tracker | PR |
+|---|---|---|---|
+| Directly backports `num_in_flight` underflow to `UINT_MAX` on every `handle_osd_op_reply()` retry/redirect (`-EAGAIN`, migration, tier) | `eObjSpecAccounting` | [#84652](https://tracker.ceph.com/issues/84652) | [#73859](https://github.com/ceph/ceph/pull/73859) *(umbrella backport)* |
+| `_finish_unsent_op()` leaks `num_in_flight` (`+1`) on SplitOp `-EAGAIN` redrive → `FLAG_EIO`; `SplitOp::create()` relock leaves `FLAG_EIO` bypass & ASan `sub_op` heap-use-after-free (`SplitOp.cc:1363`) | `eObjSpecAccounting`, ASan UAF | [#84652](https://tracker.ceph.com/issues/84652), [#84674](https://tracker.ceph.com/issues/84674) | [#73859](https://github.com/ceph/ceph/pull/73859) |
+| `_backoff_unblock()` omits `!op->target.paused` and duplicates the same bug into new `_backoff_reset_con()` (transmitting `PAUSEWR` and `epoch_barrier`-paused ops); leaves `ACK_BLOCK` vs high-priority `MOSDOp` priority inversion unfixed | `eObjSpecSafety`, `eObjSpecLiveness` | [#84676](https://tracker.ceph.com/issues/84676), [#84677](https://tracker.ceph.com/issues/84677) | [#74735](https://github.com/ceph/ceph/pull/74735) |
+| Narrower-range `UNBLOCK` deletes the entire PG backoff and permanently strands held ops outside `[m.begin, m.end)`; colliding `(con, m.id)` at different `(pgid, begin)` orphans `OSDBackoff` | `eObjSpecLiveness` | — | [#74735](https://github.com/ceph/ceph/pull/74735) |
+| Clean `ceph-mds` shutdown ASan heap-use-after-free of freed `AsyncMessenger` (`AsyncConnection.cc:164`) when `~io_context_pool()` unwinds queued session-strand lambdas after `delete msgr` | ASan UAF | — *(relates [#84548](https://tracker.ceph.com/issues/84548))* | [#75447](https://github.com/ceph/ceph/pull/75447) |
+| 2-thread `ctxpool(2)` ↔ `mds_lock` deadlock (`C_IO_DataUninlined` vs `MDBalancer::localize_balancer()`) + ASan `stack-use-after-return` at `Cond.h:65` on `op_cancel()` `-ENOENT` timeout | Deadlock, ASan stack UAF | — *(relates [#84548](https://tracker.ceph.com/issues/84548))* | [#75447](https://github.com/ceph/ceph/pull/75447) |
+| Inline `MOSDMap(PAUSEWR)` overtakes strand-queued `MOSDBackoff(UNBLOCK)`, widening `#84676` paused-op bypass | `eObjSpecSafety` | [#84676](https://tracker.ceph.com/issues/84676) | [#75447](https://github.com/ceph/ceph/pull/75447) |
+
 ---
 
 ## Classic & Crimson Messenger v2 (`msgr_v2`)
 
-Surfaced during codebase auditing, formal modeling, unscripted P chaos exploration (**240,000 schedules** across all 4 PChecker strategies, directly discovering 2 new Crimson protocol bugs `#84695`–`#84696`), and live CEGAR verification (discovering 2 additional Release `SIGABRT` bugs `#84697`–`#84698`) on unmodified upstream `ceph/ceph` `main` (`270313dc217`). All **29 defects** are live-confirmed and filed on `tracker.ceph.com` (`#84659`–`#84669`, `#84681`–`#84698`). The P suite passes **44 / 44** tests (20 paired `Main` vs `Fix` scenarios + 1 stress + 3 unscripted `choose(...)` chaos workloads).
+Surfaced during codebase auditing, formal modeling, unscripted P chaos exploration (**240,000 schedules** across all 4 PChecker strategies, directly discovering 2 new Crimson protocol bugs `#84695`–`#84696`), and live CEGAR verification (discovering 2 additional Release `SIGABRT` bugs `#84697`–`#84698`) on unmodified upstream `ceph/ceph` `main` (`270313dc217`). All **29 defects** are live-confirmed and filed on `tracker.ceph.com` (`#84659`–`#84669`, `#84681`–`#84698`). The P suite passes **46 / 46** tests (20 paired `Main` vs `Fix` scenarios + 1 historical replay pair `T38`/`C14` + 1 stress + 3 unscripted `choose(...)` chaos workloads).
 
 | # | Scope | Finding | Code Site (`main @ 270313dc217`) | Model Scenario | Tracker | PR |
 |---:|---|---|---|---|---|---|
@@ -253,6 +266,17 @@ Surfaced during codebase auditing, formal modeling, unscripted P chaos explorati
 | 22 | Crimson *(P Chaos)* | `ProtocolV2::server_reconnect()` never validates `reconnect.server_cookie()` against `existing_proto->server_cookie`, accepting arbitrary/zero cookies with `SESSION_RECONNECT_OK` | `crimson/net/ProtocolV2.cc:1586-1729` | `tcMsgCrimsonServerCookieMain` | [#84696](https://tracker.ceph.com/issues/84696) | — |
 | 23 | Crimson *(Live CEGAR)* | `IOHandler::to_new_sid()` + `conn->mark_down()` inside `ms_handle_shard_change()` calls `Gated::close()` cross-shard in `shard_states_t::create_from_previous()` (`gated.h:66` Release `SIGABRT`) | `crimson/net/io_handler.cc:716-757,1410-1421`, `crimson/common/gated.h:66` | *(live CEGAR)* | [#84697](https://tracker.ceph.com/issues/84697) | — |
 | 24 | Crimson *(Live CEGAR)* | `lossless_peer` `ProtocolV2::trigger_replacing()` aborts on `ceph_assert(has_socket || state == state_t::CONNECTING)` after `connect()` `ECONNREFUSED -> STANDBY` (`ProtocolV2.cc:2017` Release `SIGABRT`) | `crimson/net/ProtocolV2.cc:335-352,2015-2017` | *(live CEGAR)* | [#84698](https://tracker.ceph.com/issues/84698) | — |
+
+### Open Upstream PR Audits (`msgr_v2` — 6/6 Live Reproducers Confirmed)
+
+| Finding | Property / Hazard | Tracker | PR |
+|---|---|---|---|
+| `skip_reconnect_backoff()` omits `conn->state == STATE_CONNECTING` guard → immediate null-deref `SIGSEGV` (`Stack.h:115`) on `STATE_SHUTTING_DOWN`; `STANDBY` survivors never woken & `lossless_peer` (`resetcheck=false`) still stalls `O(peer_global_seq * ms_max_backoff)`; no Crimson counterpart | `SIGSEGV`, `eMsgrSpecLiveness` | [#84663](https://tracker.ceph.com/issues/84663) *(relates [#80327](https://tracker.ceph.com/issues/80327))* | [#75081](https://github.com/ceph/ceph/pull/75081) |
+| Rewritten `SocketMessenger::mark_down()` preserves Crimson shard-recheck `ceph_assert` abort on main-listener lossless conns; unsynchronized cross-shard `my_addrs` read in `accept_on_primary()` *(per-core listener lifecycle & shutdown ordering verified clean)* | `eMsgrSpecAbort` | [#84691](https://tracker.ceph.com/issues/84691) | [#75322](https://github.com/ceph/ceph/pull/75322) |
+| Cross-worker TSan data race on `exproto->peer_supported_features` (`ProtocolV2.cc:2850` vs unlocked `maybe_update_tx_key()`) | TSan data race | — | [#74488](https://github.com/ceph/ceph/pull/74488) |
+| `maybe_update_tx_key()` failure triggers `write_message()` bogus manual `m->put()` → ASan `heap-use-after-free` (`RefCountedObj.cc:19`) / double-free | ASan UAF | [#84661](https://tracker.ceph.com/issues/84661) | [#74488](https://github.com/ceph/ceph/pull/74488) |
+| Uncaught `std::exception` in `derive_stream_secret()` / `rxtx_t::create_handler_pair()` escapes `run_continuation()` → `std::terminate()` (`SIGABRT`) | `SIGABRT` | — | [#74488](https://github.com/ceph/ceph/pull/74488) |
+| Off-by-one HKDF `info` period in `doc/dev/msgr2.rst` (`le64(0)` vs `crypto_onwire.cc` `le64(1)` throws `MsgAuthError`); cross-worker `reuse_connection()` still wipes `con_mode`/`key_exchange` to `"unknown"`/`"none"` under live AES-256-GCM | Spec mismatch, `eMsgrSpecMetaCorrupt` | [#84682](https://tracker.ceph.com/issues/84682) | [#74488](https://github.com/ceph/ceph/pull/74488) |
 
 ---
 

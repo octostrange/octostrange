@@ -4,7 +4,7 @@ Models SeaStore's default single-device RandomBlockManager (`BlockRBManager`, `R
 
 ## Verification Summary (`./run.sh crimson_seastore_rbm 20000 4`)
 
-- **19 / 19 test cases match `expect.txt`** (`9` paired `Main` vs `Fix` witnesses + `1` combined all-fixed stress test under VWC + header tears + multi-block tears + delta-based inplace overwrite + powerloss).
+- **21 / 21 test cases match `expect.txt`** (`9` paired `Main` vs `Fix` witnesses + `1` historical replay pair `T41` `#75598` + `1` combined all-fixed stress test under VWC + header tears + multi-block tears + delta-based inplace overwrite + powerloss; `53` `@ceph-anchor`s).
 
 ## Properties Checked (`PSpec/Specs.p`)
 
@@ -27,3 +27,9 @@ Models SeaStore's default single-device RandomBlockManager (`BlockRBManager`, `R
 | 7 | `tcRbmInplaceDelRaceMain` / `Fix` | `seastore_data_delta_based_overwrite > 0` (**no powerloss needed**) | `cache.cc:1211-1230,2238`, `extent_placement_manager.cc:1296-1319` | `mark_transaction_conflicted` defers frees only for `t.pre_alloc_list`, ignoring `t.pre_inplace_rewrite_list`. A conflicted `TRIM_DIRTY`'s slow in-flight inplace NVMe write races with `DELETE` -> `mark_space_free(P)` -> `CREATE(E_new)` reusing `P`, silently overwriting `E_new` (cross-object corruption). |
 | 8 | `tcRbmInplaceMutRaceMain` / `Fix` | `seastore_data_delta_based_overwrite > 0` (**no powerloss needed**) | `cache.cc:1942-1961`, `extent_placement_manager.cc:1296-1319` | In-place `TRIM_DIRTY` sets no `io_wait` (`cache.cc:1954`) and does not serialize in-flight inplace NVMe writes per `paddr`. A conflicted `TRIM_DIRTY #1` writing `v1` can settle after `MUTATE(v2)` + `TRIM_DIRTY #2` wrote `v2` and trimmed `delta_2`, silently rolling back disk data from `v2` to `v1`. |
 | 9 | `tcRbmInplaceTearMain` / `Fix` | `seastore_data_delta_based_overwrite > 0` | `extent_placement_manager.cc:1350-1385`, `object_data_handler.h:285-291`, `nvme_block_device.cc:72`, `circular_bounded_journal.cc:393` | `RandomBlockOolWriter::do_write()` line 1384 pushes `ex->get_bptr()` instead of `bp` on adjacent merge (and `get_modified_region()` spans unmodified gap blocks while `awupf` is never enforced). Overwriting unjournaled unmodified blocks in-place means a powerloss tear causes permanent `ceph_assert_always(crc == final_crc)` mount failure. |
+
+## Historical Genetic-Memory Replay Regression (`T41`)
+
+| Case | Test Pair | Tracker | Fix PR | Defect |
+|---|---|---|---|---|
+| `T41` | `tcRbmT_75598_Post` / `Fix` | [#75598](https://tracker.ceph.com/issues/75598) | [#69153](https://github.com/ceph/ceph/pull/69153) *(merged)* | `make_transaction_manager` checked only primary `journal_type == SEGMENTED`, dropping secondary `SEGMENTED` sms and instantiating stub `RBMCleaner` → out-of-space abort (3.58y). |

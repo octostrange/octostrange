@@ -29,6 +29,8 @@ dotnet tool install --global P
 # Check every test case of a model against <model>/expect.txt (default: 20,000 PCT-3 schedules)
 ./run.sh rgw_olh 20000 16
 ./run.sh crimson_osd_pipeline 20000 4
+./run.sh rbd_layering_snap 5000 4
+./run.sh msgr_v2 5000 4
 
 # Deep stress-test a single test case across random, PCT-5, and POS schedulers
 ./deep.sh rgw_overwrite tcPutsCancelKeepsVer 100000
@@ -39,7 +41,7 @@ dotnet tool install --global P
 ### CLI model runner & trace inspection
 
 ```bash
-# Verify zero P -tc prefix collisions and 100% expect.txt <-> PTst/ coverage across all 10 models
+# Verify zero P -tc prefix collisions and 100% expect.txt <-> PTst/ coverage across all 14 models
 ./octostrange check-names
 
 # Run a full model or filtered test-case prefix(es)
@@ -170,7 +172,7 @@ See [`injectors/README.md`](../injectors/README.md) for both the RGW (`OCTO_SYNC
 
 ## Post-Merge Model Sync & Historical Replay
 
-Keep P models synchronized with `ceph/ceph` `main` via [`baseline.yaml`](../baseline.yaml), and run the 53-case historical regression replay benchmark ([`replay_cases.yaml`](../replay_cases.yaml)):
+Keep P models synchronized with `ceph/ceph` `main` via [`baseline.yaml`](../baseline.yaml), and run the 65-case historical regression replay benchmark ([`replay_cases.yaml`](../replay_cases.yaml)):
 
 ```bash
 # Check whether any model watermark in baseline.yaml is behind origin/main

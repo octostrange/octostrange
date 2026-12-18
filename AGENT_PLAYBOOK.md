@@ -1,6 +1,6 @@
 # OctoStrange CEGAR Agent Playbook
 
-This playbook governs how coding agents (`agy`, `claude`, `codex`, `bobshell`, or human-driven sessions) execute OctoStrange's **Counterexample-Guided Abstraction Refinement (CEGAR)** loop for Ceph RGW pull requests.
+This playbook governs how coding agents (`agy`, `claude`, `codex`, `bobshell`, or human-driven sessions) execute OctoStrange's **Counterexample-Guided Abstraction Refinement (CEGAR)** loop for Ceph pull requests across all **14 formal P models** (RGW, CephFS, RBD, Classic OSD, Crimson/SeaStore, Objecter, Messenger v2, and Multi-RADOS Percolator).
 
 Reference: Edmund Clarke, Orna Grumberg, Somesh Jha, Yuan Lu, and Helmut Veith, *"Counterexample-Guided Abstraction Refinement"*, CAV 2000 / JACM 2003.
 
@@ -11,7 +11,7 @@ Reference: Edmund Clarke, Orna Grumberg, Somesh Jha, Yuan Lu, and Helmut Veith, 
 OctoStrange combines **formal P protocol modeling** with **concrete live-cluster verification on Ceph vstart**:
 
 1. **TRIAGE** *(deterministic)*: Classify the PR against `classifier.yaml`, detect overlapping open PR clusters, sweep sibling callsites (`strange/siblings.py`), and save `pr.diff` + `triage.md`.
-2. **MODEL_EXTEND** *(agent)*: Read the PR diff and surrounding Ceph C++ code. Extend the matching P model (`rgw_overwrite`, `rgw_olh`, `rgw_iam_sts`) to capture the new state transitions, guards, failure modes, and interaction with overlapping cluster PRs.
+2. **MODEL_EXTEND** *(agent)*: Read the PR diff and surrounding Ceph C++ code. Extend the matching P model (`rgw_overwrite`, `rgw_olh`, `rgw_iam_sts`, `rgw_multisite_sync`, `cephfs_rados_fsync`, `pg_peering`, `pg_statechart`, `rados_percolator`, `crimson_seastore_rbm`, `crimson_osd_pipeline`, `objecter_client`, `msgr_v2`, `rbd_layering_snap`, or `rbd_exclusive_lock`) to capture the new state transitions, guards, failure modes, and interaction with overlapping cluster PRs.
 3. **SIMULATE** *(deterministic)*: Enforce zero prefix collisions, compile, and run PChecker (`p check`) at fast then deep schedule counts. Parse every bug trace with `strange/trace.py`.
 4. **REPRO_ATTEMPT** *(agent + vstart harness)*: Map each counterexample trace back to exact Ceph C++ lines. Build the patched PR (plus cluster PRs) incrementally in the persistent Ceph worktree and attempt to reproduce the trace on a live vstart cluster — adding a minimal delay/error injector if required to hit a narrow race window.
 5. **MODEL_REFINE** *(agent, when counterexample is spurious)*: If the live cluster prevents the trace because real Ceph enforces a lock, guard, compound `ObjectWriteOperation`, or precondition that the P model over-approximated, **tighten the P model (`PSrc/*.p`)** to match C++, preserve all safety specifications (`PSpec/*.p`), and **loop back to SIMULATE**.
