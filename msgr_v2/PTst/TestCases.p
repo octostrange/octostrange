@@ -1,7 +1,7 @@
 // Test cases for Classic AsyncMessenger v2, Crimson Seastar Messenger v2, and Classic <-> Crimson interop
 // Every test name is strictly non-prefix of every other test name.
 
-module System = { MsgrV2Network, MsgrDriver };
+module System = { MsgrV2Network, MsgrDriver, MsgrChaosDriver };
 
 // Classic AsyncMessenger v2 (9 pairs)
 test tcMsgClassicServerCookieMain [main=TestMsgClassicServerCookieMain]:
@@ -85,6 +85,16 @@ test tcMsgCrimsonCloseDispatchMain [main=TestMsgCrimsonCloseDispatchMain]:
 test tcMsgCrimsonCloseDispatchFix [main=TestMsgCrimsonCloseDispatchFix]:
   assert MsgrV2Safety in (union System, { TestMsgCrimsonCloseDispatchFix });
 
+test tcMsgCrimsonLosslessSeqMain [main=TestMsgCrimsonLosslessSeqMain]:
+  assert MsgrV2Safety in (union System, { TestMsgCrimsonLosslessSeqMain });
+test tcMsgCrimsonLosslessSeqFix [main=TestMsgCrimsonLosslessSeqFix]:
+  assert MsgrV2Safety in (union System, { TestMsgCrimsonLosslessSeqFix });
+
+test tcMsgCrimsonServerCookieMain [main=TestMsgCrimsonServerCookieMain]:
+  assert MsgrV2Safety in (union System, { TestMsgCrimsonServerCookieMain });
+test tcMsgCrimsonServerCookieFix [main=TestMsgCrimsonServerCookieFix]:
+  assert MsgrV2Safety in (union System, { TestMsgCrimsonServerCookieFix });
+
 // Classic <-> Crimson Interop & Shared Protocol (2 pairs)
 test tcMsgInteropLossyCookieMain [main=TestMsgInteropLossyCookieMain]:
   assert MsgrV2Safety in (union System, { TestMsgInteropLossyCookieMain });
@@ -96,6 +106,15 @@ test tcMsgSharedStaleCsWaitMain [main=TestMsgSharedStaleCsWaitMain]:
 test tcMsgSharedStaleCsWaitFix [main=TestMsgSharedStaleCsWaitFix]:
   assert MsgrV2Safety in (union System, { TestMsgSharedStaleCsWaitFix });
 
-// Combined All-Fixed Stress
+// Combined All-Fixed Stress & Unscripted Nondeterministic Chaos
 test tcMsgAllFixedStress [main=TestMsgAllFixedStress]:
   assert MsgrV2Safety in (union System, { TestMsgAllFixedStress });
+
+test tcMsgChaosClassic [main=TestMsgChaosClassic]:
+  assert MsgrV2Safety in (union System, { TestMsgChaosClassic });
+
+test tcMsgChaosCrimson [main=TestMsgChaosCrimson]:
+  assert MsgrV2Safety in (union System, { TestMsgChaosCrimson });
+
+test tcMsgChaosInterop [main=TestMsgChaosInterop]:
+  assert MsgrV2Safety in (union System, { TestMsgChaosInterop });

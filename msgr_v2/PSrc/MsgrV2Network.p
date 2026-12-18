@@ -73,6 +73,7 @@ type tCrimsonConn = (
   isSocketValid: bool,
   faSockId: int,
   faSockSid: int,
+  ioFaSockId: int,
   faIsShutdown: bool,
   prSwitchIoShard: bool,
   sessionGen: int,            // monotonic session/open epoch (fix #14)
@@ -99,6 +100,8 @@ type tCrimsonConn = (
   resetDispatched: bool,
   acceptDispatched: bool,
   remoteResetDispatched: bool,
+  acceptSessionGen: int,
+  remoteResetSessionGen: int,
   closedClean: bool,
   reconnectAttempts: int,
   deliverCount: int,
@@ -324,17 +327,21 @@ machine MsgrV2Network {
     var c: tClassicConn;
     k = MapKey(p, PeerSubsetAddr(remotePeer));
     if (k in clConnMap) {
-      return clConnMap[k];
+      if ((clConnMap[k] in clConns) && !clConns[clConnMap[k]].unregistered && clConns[clConnMap[k]].protoState != CS_CLOSED) {
+        return clConnMap[k];
+      }
     }
     k = MapKey(p, PeerFullAddr(remotePeer));
     if (k in clConnMap) {
-      return clConnMap[k];
+      if ((clConnMap[k] in clConns) && !clConns[clConnMap[k]].unregistered && clConns[clConnMap[k]].protoState != CS_CLOSED) {
+        return clConnMap[k];
+      }
     }
     ks = keys(clConns);
     i = 0;
     while (i < sizeof(ks)) {
       c = clConns[ks[i]];
-      if (c.ownerPeer == p && c.remotePeer == remotePeer && c.protoState != CS_CLOSED) {
+      if (c.ownerPeer == p && c.remotePeer == remotePeer && !c.unregistered && c.protoState != CS_CLOSED) {
         return c.cid;
       }
       i = i + 1;
@@ -1056,6 +1063,7 @@ machine MsgrV2Network {
       ex.protoState = CS_CLOSED;
       ex.connState = ACS_CLOSED;
       clConns[exCid] = ex;
+      ClassicUnregisterConn(p, exCid);
       ClassicSendServerIdent(p, cid);
       return;
     }
@@ -1563,7 +1571,7 @@ machine MsgrV2Network {
       remCid = FindClassicConnTo(c.remotePeer, p);
       if (remCid >= 0) {
         remCl = clConns[remCid];
-        if (remCl.protoState == CS_STANDBY) {
+        if (remCl.protoState == CS_STANDBY && c.connectSeq > 0 && remCl.connectSeq >= c.connectSeq) {
           announce eMsgrSpecLiveness,
             "stale connect_seq caused WAIT stall while existing peer is idle in STANDBY";
         }
@@ -1572,7 +1580,7 @@ machine MsgrV2Network {
       remCid = FindCrimsonConnTo(c.remotePeer, p);
       if (remCid >= 0) {
         remCr = crConns[remCid];
-        if (remCr.protoState == CRS_STANDBY) {
+        if (remCr.protoState == CRS_STANDBY && c.connectSeq > 0 && remCr.connectSeq >= c.connectSeq) {
           announce eMsgrSpecLiveness,
             "stale connect_seq caused WAIT stall while existing peer is idle in STANDBY";
         }
@@ -1715,6 +1723,7 @@ machine MsgrV2Network {
         t = EmptyTask(TK_CL_WRITE_MSG_UNLOCKED, p, cid, workerId);
         t.arg1 = item.payloadId;
         t.arg2 = item.refCount;
+        t.arg3 = c.sockId;
         EnqueueWorker(workerId, t);
         return;
       }
@@ -1733,8 +1742,11 @@ machine MsgrV2Network {
         c.connState = ACS_CLOSED;
         c.protoState = CS_CLOSED;
         c.canWrite = false;
+        clConns[cid] = c;
+        ClassicUnregisterConn(p, cid);
+      } else {
+        clConns[cid] = c;
       }
-      clConns[cid] = c;
     } else {
       c.writeInProgress = false;
       // ProtocolV2.cc:760-765: wake up from STANDBY if !policy.server && is_queued()
@@ -1764,7 +1776,7 @@ machine MsgrV2Network {
 
   // @ceph-anchor src/msg/async/ProtocolV2.cc:write_message
   // @ceph-anchor src/msg/async/AsyncConnection.cc:_try_send
-  fun ClassicWriteMessage(p: int, cid: int, workerId: int, payloadId: int, refCount: int) {
+  fun ClassicWriteMessage(p: int, cid: int, workerId: int, payloadId: int, refCount: int, expectedSockId: int) {
     var c: tClassicConn;
     var s: tWireSock;
     var f: tWireFrame;
@@ -1781,7 +1793,7 @@ machine MsgrV2Network {
         format("ceph_assert(center->in_thread()) failed in _try_send on stale Worker {0}", workerId);
       return;
     }
-    if (!c.canWrite || c.protoState == CS_CLOSED || c.protoState == CS_NONE) {
+    if (!c.canWrite || c.protoState != CS_READY || c.sockId != expectedSockId) {
       c.outgoingBlBusyWriter = false;
       clConns[cid] = c;
       return;
@@ -1993,7 +2005,7 @@ machine MsgrV2Network {
     // Scale upstream max_pending=128 to 2 in formal model to exercise batch boundary
     maxPending = 2;
     popped = 0;
-    while (sizeof(c.sentQueue) > 0 && c.sentQueue[0].msgSeq <= ackSeq) {
+    while (sizeof(c.sentQueue) > 0 && c.sentQueue[0].msgSeq > 0 && c.sentQueue[0].msgSeq <= ackSeq) {
       if (!cfg.fixClassicWriteRaceUaf && popped >= maxPending) {
         // BUG #8c: ProtocolV2.cc:628 stops after max_pending, stranding acked msgs in sent!
         break;
@@ -2031,6 +2043,7 @@ machine MsgrV2Network {
       c.protoState = CS_CLOSED;
       c.connState = ACS_CLOSED;
       clConns[cid] = c;
+      ClassicUnregisterConn(p, cid);
       return;
     }
 
@@ -2137,6 +2150,7 @@ machine MsgrV2Network {
       isSocketValid = true,
       faSockId = sockA,
       faSockSid = sockSid,
+      ioFaSockId = -1,
       faIsShutdown = false,
       prSwitchIoShard = false,
       sessionGen = 1,
@@ -2162,6 +2176,8 @@ machine MsgrV2Network {
       resetDispatched = false,
       acceptDispatched = false,
       remoteResetDispatched = false,
+      acceptSessionGen = 0,
+      remoteResetSessionGen = 0,
       closedClean = false,
       reconnectAttempts = 0,
       deliverCount = 0,
@@ -2209,6 +2225,7 @@ machine MsgrV2Network {
       isSocketValid = true,
       faSockId = sockId,
       faSockSid = sockSid,
+      ioFaSockId = -1,
       faIsShutdown = false,
       prSwitchIoShard = false,
       sessionGen = 1,
@@ -2234,6 +2251,8 @@ machine MsgrV2Network {
       resetDispatched = false,
       acceptDispatched = false,
       remoteResetDispatched = false,
+      acceptSessionGen = 0,
+      remoteResetSessionGen = 0,
       closedClean = false,
       reconnectAttempts = 0,
       deliverCount = 0,
@@ -2293,7 +2312,7 @@ machine MsgrV2Network {
   }
 
   // @ceph-anchor src/crimson/net/Socket.cc:shutdown
-  fun CrimsonSocketShutdown(sockId: int, callerSid: int) {
+  fun CrimsonSocketShutdown(sockId: int, callerSid: int, site: string) {
     var s: tWireSock;
     if (!(sockId in socks)) {
       return;
@@ -2301,8 +2320,8 @@ machine MsgrV2Network {
     s = socks[sockId];
     if (callerSid != s.shardOrWorker) {
       announce eMsgrSpecRaceOrUaf,
-        format("Crimson socket cross-shard race/abort: Socket::shutdown called on shard {0} != socket shard {1}",
-               callerSid, s.shardOrWorker);
+        format("Crimson socket cross-shard race/abort ({2}): Socket::shutdown called on shard {0} != socket shard {1}",
+               callerSid, s.shardOrWorker, site);
       return;
     }
     s.isShutdown = true;
@@ -2352,7 +2371,7 @@ machine MsgrV2Network {
       }
       EnqueueSmpPending(t);
     } else {
-      CrimsonSocketShutdown(c.faSockId, c.currentSid);
+      CrimsonSocketShutdown(c.faSockId, c.currentSid, "FrameShutdownSock");
     }
   }
 
@@ -2399,6 +2418,7 @@ machine MsgrV2Network {
     c.peerId = f.peerId;
     c.clientCookie = f.clientCookie;
     c.features = f.features;
+    c.expectedNewFeatures = f.features;
     c.peerGlobalSeq = f.globalSeq;
     crConns[cid] = c;
 
@@ -2540,6 +2560,20 @@ machine MsgrV2Network {
       WireSend(c.faSockId, resp);
       return;
     }
+    // Chaos Bug #20 (CM-CHAOS-2): Crimson ProtocolV2.cc:1659-1680 NEVER validates server_cookie!
+    if (ex.serverCookie != f.serverCookie) {
+      if (cfg.fixCrimsonServerCookie) {
+        resp = EmptyFrame(c.faSockId, FT_SESSION_RESET, p);
+        resp.fullReset = PolResetCheck(c.policy);
+        WireSend(c.faSockId, resp);
+        return;
+      } else {
+        announce eMsgrSpecMetaCorrupt,
+          format("Crimson server_reconnect accepted mismatched server_cookie: existing={0}, reconnect={1}",
+                 ex.serverCookie, f.serverCookie);
+        return;
+      }
+    }
     if (ex.peerGlobalSeq > f.globalSeq) {
       resp = EmptyFrame(c.faSockId, FT_SESSION_RETRY_GLOBAL, p);
       resp.globalSeq = ex.peerGlobalSeq;
@@ -2624,6 +2658,7 @@ machine MsgrV2Network {
     t.arg1 = c.faSockSid; // new_io_shard
     t.arg2 = ccSeq;
     t.arg3 = 1; // callerMode: 1 = execute_establishing
+    t.arg4 = c.sessionGen;
     t.flag1 = isReplace;
     t.flag2 = true; // hasIsReplace = true (dispatch_accept)
     EnqueueWorker(c.currentSid, t);
@@ -2700,7 +2735,9 @@ machine MsgrV2Network {
     }
     ex.protoState = CRS_REPLACING;
     ex.sessionGen = ex.sessionGen + 1; // invalidate any in-flight notify_out_fault from prior open epoch
-    ex.expectedNewFeatures = newFeatures;
+    if (!reconnect) {
+      ex.expectedNewFeatures = newFeatures;
+    }
 
     // Schedule phase 2: set_io_state(IO_DELAY) + dispatch_accept + continue
     ex.crosscoreOutSeq = ex.crosscoreOutSeq + 1;
@@ -2723,7 +2760,7 @@ machine MsgrV2Network {
       }
       crConns[exCid] = ex;
       if (doReset) {
-        CrimsonResetSessionProto(p, exCid, true);
+        CrimsonResetSessionProto(p, exCid, true, true);
       }
     }
 
@@ -2769,7 +2806,7 @@ machine MsgrV2Network {
       t.arg1 = newSid;
       t.arg2 = ccSeq;
       t.arg3 = callerMode;
-      t.arg4 = cont.arg1; // newSockId
+      t.arg4 = c.sessionGen;
       t.flag1 = isReplace;
       t.flag2 = hasIsReplace;
       waitingQ += (sizeof(waitingQ), t);
@@ -2792,7 +2829,7 @@ machine MsgrV2Network {
     t.arg1 = newSid;
     t.arg2 = ccSeq;
     t.arg3 = callerMode;
-    t.arg4 = cont.arg1;
+    t.arg4 = c.sessionGen;
     t.flag1 = isReplace;
     t.flag2 = hasIsReplace;
     EnqueueWorker(c.currentSid, t);
@@ -2824,7 +2861,7 @@ machine MsgrV2Network {
 
     // BUG #15: ProtocolV2.cc:2106 calls reset_session(true) AFTER dispatch_accept()!
     if (!cfg.fixCrimsonReplaceOrder && c.protoState == CRS_REPLACING && doReset) {
-      CrimsonResetSessionProto(p, cid, true);
+      CrimsonResetSessionProto(p, cid, true, true);
       c = crConns[cid];
     }
 
@@ -2872,7 +2909,7 @@ machine MsgrV2Network {
     }
   }
 
-  fun CrimsonResetSessionProto(p: int, cid: int, full: bool) {
+  fun CrimsonResetSessionProto(p: int, cid: int, full: bool, fromReplacing: bool) {
     var c: tCrimsonConn;
     var ccSeq: int;
     var t: tAsyncTask;
@@ -2893,6 +2930,11 @@ machine MsgrV2Network {
 
     t = EmptyTask(TK_CR_RESET_SESSION_IO, p, cid, c.currentSid);
     t.arg2 = ccSeq;
+    if (fromReplacing) {
+      t.arg3 = c.sessionGen;
+    } else {
+      t.arg3 = -1;
+    }
     t.flag1 = full;
     EnqueueSmpPending(t);
   }
@@ -2925,6 +2967,7 @@ machine MsgrV2Network {
     t.arg1 = 1; // IO_OPEN
     t.arg2 = ccSeq;
     t.arg3 = c.sessionGen;
+    t.arg4 = c.faSockId;
     EnqueueWorker(c.currentSid, t);
 
     // Causal back-to-back shard migration (Bug #10): once Replace #1 completes to_new_sid
@@ -2939,14 +2982,136 @@ machine MsgrV2Network {
     var sockA: int;
     var sockB: int;
     var f: tWireFrame;
+    var cc: int;
+    cc = GenCookie();
     sockA = CreateSockPair(fromPeer, -1, 0, toPeer, 2, false, false, false, ERR_NONE);
     sockB = socks[sockA].remoteSockId;
+    ResetInitiatorForRestart(fromPeer, toPeer, sockA, cc);
     AcceptIncomingSock(toPeer, sockB, fromPeer, 2, 1, 1);
     f = EmptyFrame(sockA, FT_CLIENT_IDENT, fromPeer);
     f.addrKey = PeerSubsetAddr(fromPeer);
     f.globalSeq = NextGlobalSeq(fromPeer, 0);
-    f.clientCookie = GenCookie();
+    f.clientCookie = cc;
     WireSend(sockA, f);
+  }
+
+  fun ResetInitiatorForRestart(fromPeer: int, toPeer: int, newSockA: int, newCc: int) {
+    var cid: int;
+    var newCid: int;
+    var cl: tClassicConn;
+    var cr: tCrimsonConn;
+    var s: tWireSock;
+    var k: int;
+    if (peerImpl[fromPeer] == IMPL_CLASSIC) {
+      cid = FindClassicConnTo(fromPeer, toPeer);
+      if (cid >= 0) {
+        cl = clConns[cid];
+        if (cl.sockId in socks) {
+          s = socks[cl.sockId];
+          s.open = false;
+          socks[cl.sockId] = s;
+        }
+        ClassicUnregisterConn(fromPeer, cid);
+        clConns -= (cid);
+        nextCid = nextCid + 1;
+        newCid = nextCid;
+        cl.cid = newCid;
+        cl.clientCookie = newCc;
+        cl.serverCookie = 0;
+        cl.connectSeq = 0;
+        cl.inSeq = 0;
+        cl.outSeq = 0;
+        cl.ackLeft = 0;
+        cl.reconnecting = false;
+        cl.replacing = false;
+        cl.canWrite = false;
+        cl.writeInProgress = false;
+        cl.keepalive = false;
+        cl.shuttingDown = false;
+        cl.shutdownDone = false;
+        cl.unregistered = false;
+        cl.outQueue = default(seq[tMsgItem]);
+        cl.sentQueue = default(seq[tMsgItem]);
+        cl.outgoingBlLen = 0;
+        cl.outgoingBlBusyWriter = false;
+        cl.pendingReadActive = false;
+        cl.throttleHeld = 0;
+        cl.rxBufferedMsgs = default(seq[tWireFrame]);
+        cl.acceptWindowActive = false;
+        cl.reconnectAttempts = 0;
+        cl.sockId = newSockA;
+        cl.protoState = CS_SESSION_CONNECTING;
+        cl.connState = ACS_CONNECTING;
+        clConns[newCid] = cl;
+        if (!cl.isAnon && cl.mapKey >= 0) {
+          k = MapKey(fromPeer, cl.mapKey);
+          clConnMap[k] = newCid;
+        }
+        s = socks[newSockA];
+        s.connId = newCid;
+        socks[newSockA] = s;
+      }
+    } else {
+      cid = FindCrimsonConnTo(fromPeer, toPeer);
+      if (cid >= 0) {
+        cr = crConns[cid];
+        if (cr.faSockId in socks) {
+          s = socks[cr.faSockId];
+          s.open = false;
+          socks[cr.faSockId] = s;
+        }
+        if (cr.ioFaSockId in socks) {
+          s = socks[cr.ioFaSockId];
+          s.open = false;
+          socks[cr.ioFaSockId] = s;
+        }
+        CrimsonUnregisterConn(fromPeer, cid);
+        crConns -= (cid);
+        nextCid = nextCid + 1;
+        newCid = nextCid;
+        cr.cid = newCid;
+        cr.clientCookie = newCc;
+        cr.serverCookie = 0;
+        cr.connectSeq = 0;
+        cr.protoInSeq = 0;
+        cr.inSeq = 0;
+        cr.outSeq = 0;
+        cr.outPending = default(seq[tMsgItem]);
+        cr.outSent = default(seq[tMsgItem]);
+        cr.ioState = IO_DELAY;
+        cr.ioFaSockId = -1;
+        cr.protocolIsConnected = false;
+        cr.prSwitchIoShard = false;
+        cr.maybePrvShardStates = false;
+        cr.prvSid = -1;
+        cr.maybeDroppedSid = -1;
+        cr.inDispatching = false;
+        cr.outDispatching = false;
+        cr.crosscoreOutSeq = 0;
+        cr.protoCcInSeq = 1;
+        cr.sessionGen = 1;
+        cr.openEpoch = 0;
+        cr.acceptDispatched = false;
+        cr.remoteResetDispatched = false;
+        cr.acceptSessionGen = 0;
+        cr.remoteResetSessionGen = 0;
+        cr.awaitingAcceptPayload = 0;
+        cr.sendOnAcceptPayload = 0;
+        cr.replacingOldCid = -1;
+        cr.reconnectAttempts = 0;
+        cr.protoState = CRS_CONNECTING;
+        cr.faSockId = newSockA;
+        cr.faSockSid = socks[newSockA].shardOrWorker;
+        cr.currentSid = socks[newSockA].shardOrWorker;
+        cr.hasSocket = true;
+        cr.isSocketValid = true;
+        crConns[newCid] = cr;
+        CrimsonRegisterConn(fromPeer, newCid);
+        s = socks[newSockA];
+        s.connId = newCid;
+        socks[newSockA] = s;
+      }
+    }
   }
 
   // @ceph-anchor src/crimson/net/ProtocolV2.cc:notify_out_fault
@@ -3014,6 +3179,10 @@ machine MsgrV2Network {
       return;
     }
 
+    if (c.protoState == CRS_ACCEPTING || c.protoState == CRS_SERVER_WAIT) {
+      CrimsonDoClose(p, cid, false, -1);
+      return;
+    }
     if (c.protoState != CRS_CONNECTING && PolLossy(c.policy)) {
       CrimsonDoClose(p, cid, true, -1);
       return;
@@ -3053,7 +3222,14 @@ machine MsgrV2Network {
 
     if (c.reconnectAttempts >= 4) {
       c.protoState = CRS_STANDBY;
+      c.crosscoreOutSeq = c.crosscoreOutSeq + 1;
+      ccSeq = c.crosscoreOutSeq;
       crConns[cid] = c;
+      t = EmptyTask(TK_CR_SET_IO_STATE, p, cid, c.currentSid);
+      t.arg1 = 2; // IO_DELAY
+      t.arg2 = ccSeq;
+      t.arg3 = c.sessionGen;
+      EnqueueSmpPending(t);
       return;
     }
     // Transition to CONNECTING (ProtocolV2.cc:363-371)
@@ -3144,7 +3320,7 @@ machine MsgrV2Network {
   // ==========================================================================
 
   // @ceph-anchor src/crimson/net/io_handler.cc:do_set_io_state
-  fun CrimsonIoDoSetState(p: int, cid: int, newIoState: tIoState, openEpoch: int) {
+  fun CrimsonIoDoSetState(p: int, cid: int, newIoState: tIoState, openEpoch: int, movedSockId: int) {
     var c: tCrimsonConn;
     var prvState: tIoState;
     var t: tAsyncTask;
@@ -3156,6 +3332,9 @@ machine MsgrV2Network {
     prvState = c.ioState;
 
     if (prvState == IO_DROP) {
+      if (newIoState == IO_OPEN && movedSockId >= 0) {
+        CrimsonSocketShutdown(movedSockId, c.currentSid, "IoDoSetState_DROP_OPEN");
+      }
       return;
     }
     if (newIoState == IO_OPEN) {
@@ -3164,10 +3343,14 @@ machine MsgrV2Network {
           "ceph_assert_always(protocol_is_connected == true) failed in do_set_io_state(open)";
         return;
       }
+      c.ioFaSockId = movedSockId;
       c.openEpoch = openEpoch;
     } else if (prvState == IO_OPEN) {
       c.protocolIsConnected = false;
-      CrimsonSocketShutdown(c.faSockId, c.currentSid);
+      if (c.ioFaSockId >= 0) {
+        CrimsonSocketShutdown(c.ioFaSockId, c.currentSid, "IoDoSetState_FROM_OPEN");
+        c.ioFaSockId = -1;
+      }
     } else {
       // prvState == IO_DELAY -> IO_DELAY or IO_DROP!
       if (cfg.fixCrimsonProtoConn) {
@@ -3306,6 +3489,7 @@ machine MsgrV2Network {
       crConns[cid] = c;
       // Return completion on SMP _completed queue
       tDone = EmptyTask(TK_CR_TO_NEW_SID_DONE, p, cid, 0);
+      tDone.arg1 = c.currentSid;
       tDone.arg3 = callerMode;
       EnqueueSmpCompleted(tDone);
       return;
@@ -3314,6 +3498,7 @@ machine MsgrV2Network {
     // Invoke user dispatcher callbacks (io_handler.cc:796-803)
     if (hasIsReplace) {
       c.acceptDispatched = true;
+      c.acceptSessionGen = t.arg4;
       // Bug #16b check: lossy replace ms_handle_accept(new) must NOT fire before ms_handle_reset(old)!
       if (isReplace && c.replacingOldCid >= 0 && !(c.replacingOldCid in crLossyResetFired)) {
         announce eMsgrSpecOrderViolation,
@@ -3350,6 +3535,7 @@ machine MsgrV2Network {
       EnqueueWorker(prvSid, tClean);
 
       tDone = EmptyTask(TK_CR_TO_NEW_SID_DONE, p, cid, 0);
+      tDone.arg1 = c.currentSid;
       tDone.arg3 = callerMode;
       EnqueueSmpCompleted(tDone);
     }
@@ -3389,6 +3575,7 @@ machine MsgrV2Network {
 
     if (t.flag1) {
       tDone = EmptyTask(TK_CR_TO_NEW_SID_DONE, t.peer, t.cid, 0);
+      tDone.arg1 = c.currentSid;
       tDone.arg3 = t.arg3;
       EnqueueSmpCompleted(tDone);
     }
@@ -3409,13 +3596,15 @@ machine MsgrV2Network {
     c.inSeq = 0;
 
     if (t.flag1) { // full == true
-      // Bug #15 check: if ms_handle_accept already ran and queued awaitingAcceptPayload,
-      // reset_out() silently wipes it AND ms_handle_remote_reset fires AFTER ms_handle_accept!
-      if (c.acceptDispatched && !c.remoteResetDispatched && c.awaitingAcceptPayload > 0) {
+      // Bug #15 check: if ms_handle_accept already ran FOR THIS SAME replacing sessionGen and queued
+      // awaitingAcceptPayload, reset_out() silently wipes it AND ms_handle_remote_reset fires AFTER ms_handle_accept!
+      if (c.acceptDispatched && c.acceptSessionGen == t.arg3 &&
+          c.remoteResetSessionGen < t.arg3 && c.awaitingAcceptPayload > 0) {
         c.outPending = default(seq[tMsgItem]);
         c.outSent = default(seq[tMsgItem]);
         c.outSeq = 0;
         c.remoteResetDispatched = true;
+        c.remoteResetSessionGen = t.arg3;
         crConns[t.cid] = c;
         announce eMsgrSpecOrderViolation,
           "trigger_replacing inverted remote_reset/accept order or dropped msg sent in ms_handle_accept";
@@ -3424,8 +3613,11 @@ machine MsgrV2Network {
       c.outPending = default(seq[tMsgItem]);
       c.outSent = default(seq[tMsgItem]);
       c.outSeq = 0;
+      c.awaitingAcceptPayload = 0;
       c.remoteResetDispatched = true;
-    } else if (cfg.fixClassicLosslessSeq) {
+      c.remoteResetSessionGen = t.arg3;
+    } else if (cfg.fixCrimsonLosslessSeq) {
+      // FIX #19 (CM-CHAOS-1): reset_session(false) under lossless_peer must requeue out_sent & reset out_seq = 0!
       c.outSeq = 0;
     }
     crConns[t.cid] = c;
@@ -3456,6 +3648,33 @@ machine MsgrV2Network {
       seqNum = t.arg3;
     }
 
+    if (t.flag1) {
+      // Real io_handler.cc:563-583 do_requeue_out_sent() called by handle_server_ident():
+      // skips reset if out_sent_msgs.empty(), and only subtracts out_sent_msgs.size()!
+      if (sizeof(c.outSent) > 0) {
+        c.outSeq = c.outSeq - sizeof(c.outSent);
+        i = 0;
+        while (i < sizeof(c.outSent)) {
+          item = c.outSent[i];
+          item.msgSeq = 0;
+          newPending += (sizeof(newPending), item);
+          i = i + 1;
+        }
+        i = 0;
+        while (i < sizeof(c.outPending)) {
+          newPending += (sizeof(newPending), c.outPending[i]);
+          i = i + 1;
+        }
+        c.outPending = newPending;
+        c.outSent = default(seq[tMsgItem]);
+      }
+      if (cfg.fixCrimsonLosslessSeq) {
+        c.outSeq = 0;
+      }
+      crConns[t.cid] = c;
+      return;
+    }
+
     if (sizeof(c.outSent) == 0 && sizeof(c.outPending) == 0) {
       c.outSeq = seqNum;
       crConns[t.cid] = c;
@@ -3481,8 +3700,12 @@ machine MsgrV2Network {
       }
       c.outPending = newPending;
       c.outSent = default(seq[tMsgItem]);
+    } else if (cfg.fixCrimsonLosslessSeq) {
+      // FIX #19 (CM-CHAOS-1): io_handler.cc:608 skips out_seq = seq when out_sent_msgs.empty() && !out_pending_msgs.empty()!
+      c.outSeq = seqNum;
     }
-    if (isResetPeer && cfg.fixClassicLosslessSeq) {
+    if (isResetPeer) {
+      // Real io_handler.cc:540 calls discard_out_sent() -> out_seq = 0 in reset_peer_state()
       c.outSeq = 0;
     }
     crConns[t.cid] = c;
@@ -3572,12 +3795,12 @@ machine MsgrV2Network {
     }
 
     // Check socket error injection (ETIMEDOUT / EHOSTUNREACH / TxHandlerError / CONN_RESET)
-    if (err == ERR_NONE && (c.faSockId in socks)) {
-      s = socks[c.faSockId];
+    if (err == ERR_NONE && (c.ioFaSockId in socks)) {
+      s = socks[c.ioFaSockId];
       if (s.injectOutErr != ERR_NONE) {
         err = s.injectOutErr;
         s.injectOutErr = ERR_NONE;
-        socks[c.faSockId] = s;
+        socks[c.ioFaSockId] = s;
       }
     }
 
@@ -3593,8 +3816,11 @@ machine MsgrV2Network {
       // Handle fault cleanly: set ioState = IO_DELAY and submit notify_out_fault onto SMP _pending!
       c.ioState = IO_DELAY;
       c.protocolIsConnected = false;
+      if (c.ioFaSockId >= 0) {
+        CrimsonSocketShutdown(c.ioFaSockId, c.currentSid, "IoDoOutDispatch");
+        c.ioFaSockId = -1;
+      }
       crConns[cid] = c;
-      CrimsonSocketShutdown(c.faSockId, c.currentSid);
 
       tFault = EmptyTask(TK_CR_NOTIFY_OUT_FAULT, p, cid, 0);
       tFault.arg1 = c.openEpoch;
@@ -3603,7 +3829,7 @@ machine MsgrV2Network {
       return;
     }
 
-    if (sizeof(c.outPending) == 0) {
+    if (sizeof(c.outPending) == 0 || c.ioFaSockId < 0) {
       return;
     }
     item = c.outPending[0];
@@ -3615,11 +3841,11 @@ machine MsgrV2Network {
     }
     crConns[cid] = c;
 
-    f = EmptyFrame(c.faSockId, FT_MESSAGE, p);
+    f = EmptyFrame(c.ioFaSockId, FT_MESSAGE, p);
     f.msgSeq = item.msgSeq;
     f.ackSeq = c.inSeq;
     f.payloadId = item.payloadId;
-    if (!WireSend(c.faSockId, f)) {
+    if (!WireSend(c.ioFaSockId, f)) {
       c = crConns[cid];
       c.ioState = IO_DELAY;
       c.protocolIsConnected = false;
@@ -3693,7 +3919,7 @@ machine MsgrV2Network {
       return;
     }
     crConns[t.cid] = c;
-    CrimsonIoDoSetState(t.peer, t.cid, IO_DROP, 0);
+    CrimsonIoDoSetState(t.peer, t.cid, IO_DROP, 0, -1);
 
     tNotify = EmptyTask(TK_CR_NOTIFY_MARK_DOWN, t.peer, t.cid, 0);
     EnqueueSmpPending(tNotify);
@@ -3750,7 +3976,24 @@ machine MsgrV2Network {
       c.serverCookie = f.serverCookie;
       c.peerGlobalSeq = f.globalSeq;
       c.features = f.features;
+      // ProtocolV2.cc:856-866: update policy.lossy from server flags
+      if (f.lossyFlag && !PolLossy(c.policy)) {
+        c.policy = POL_LOSSY_CLIENT;
+        c.connectSeq = 0;
+        c.serverCookie = 0;
+      }
+      // ProtocolV2.cc:799-810: requeue_out_sent(cc_seq) before dispatch_connect()!
+      c.crosscoreOutSeq = c.crosscoreOutSeq + 1;
+      ccSeq = c.crosscoreOutSeq;
+      crConns[cid] = c;
+      t = EmptyTask(TK_CR_REQUEUE_SENT_IO, p, cid, c.currentSid);
+      t.arg2 = ccSeq;
+      t.arg3 = 0;
+      t.flag1 = true; // from SERVER_IDENT (requeue_out_sent)
+      EnqueueSmpPending(t);
+
       // dispatch_connect -> to_new_sid(..., hasIsReplace = false) -> execute_ready
+      c = crConns[cid];
       c.crosscoreOutSeq = c.crosscoreOutSeq + 1;
       ccSeq = c.crosscoreOutSeq;
       c.crosscoreOutSeq = c.crosscoreOutSeq + 1;
@@ -3783,25 +4026,44 @@ machine MsgrV2Network {
         EmptyTask(TK_CR_CONNECTING_FINISH, p, cid, 0)
       );
     } else if (f.tag == FT_SESSION_RESET) {
-      CrimsonResetSessionProto(p, cid, f.fullReset);
+      if (c.protoState != CRS_CONNECTING) {
+        return;
+      }
+      CrimsonResetSessionProto(p, cid, f.fullReset, false);
       CrimsonSendClientIdent(p, cid);
     } else if (f.tag == FT_SESSION_RETRY) {
+      if (c.protoState != CRS_CONNECTING) {
+        return;
+      }
       c.connectSeq = f.connectSeq + 1;
       crConns[cid] = c;
       CrimsonSendReconnect(p, cid);
     } else if (f.tag == FT_SESSION_RETRY_GLOBAL) {
+      if (c.protoState != CRS_CONNECTING) {
+        return;
+      }
       c.globalSeq = NextGlobalSeq(p, f.globalSeq);
       crConns[cid] = c;
       CrimsonSendReconnect(p, cid);
     } else if (f.tag == FT_WAIT) {
+      if (c.protoState != CRS_CONNECTING) {
+        return;
+      }
       c.protoState = CRS_WAIT;
+      c.crosscoreOutSeq = c.crosscoreOutSeq + 1;
+      ccSeq = c.crosscoreOutSeq;
       crConns[cid] = c;
+      t = EmptyTask(TK_CR_SET_IO_STATE, p, cid, c.currentSid);
+      t.arg1 = 2; // IO_DELAY (execute_wait calls trigger_state(WAIT, delay))
+      t.arg2 = ccSeq;
+      t.arg3 = c.sessionGen;
+      EnqueueSmpPending(t);
       // Check Bug #18: peer sent WAIT while peer's existing conn is idle in STANDBY!
       if (peerImpl[c.remotePeer] == IMPL_CLASSIC) {
         remCid = FindClassicConnTo(c.remotePeer, p);
         if (remCid >= 0) {
           remCl = clConns[remCid];
-          if (remCl.protoState == CS_STANDBY) {
+          if (remCl.protoState == CS_STANDBY && c.connectSeq > 0 && remCl.connectSeq >= c.connectSeq) {
             announce eMsgrSpecLiveness,
               "stale connect_seq caused WAIT stall while existing peer is idle in STANDBY";
           }
@@ -3810,7 +4072,7 @@ machine MsgrV2Network {
         remCid = FindCrimsonConnTo(c.remotePeer, p);
         if (remCid >= 0) {
           remCr = crConns[remCid];
-          if (remCr.protoState == CRS_STANDBY) {
+          if (remCr.protoState == CRS_STANDBY && c.connectSeq > 0 && remCr.connectSeq >= c.connectSeq) {
             announce eMsgrSpecLiveness,
               "stale connect_seq caused WAIT stall while existing peer is idle in STANDBY";
           }
@@ -3892,7 +4154,7 @@ machine MsgrV2Network {
     } else if (t.kind == TK_CL_WRITE_EVENT) {
       ClassicWriteEvent(t.peer, t.cid, execLane);
     } else if (t.kind == TK_CL_WRITE_MSG_UNLOCKED) {
-      ClassicWriteMessage(t.peer, t.cid, execLane, t.arg1, t.arg2);
+      ClassicWriteMessage(t.peer, t.cid, execLane, t.arg1, t.arg2, t.arg3);
     } else if (t.kind == TK_CL_RESET_RECV_STATE) {
       if (t.cid in clConns) {
         ClassicResetSecurity(t.peer, t.cid);
@@ -3933,7 +4195,16 @@ machine MsgrV2Network {
       ClassicShutdown(t.peer, t.cid);
     } else if (t.kind == TK_CL_RESET_SESSION_APP) {
       // Runs from alternate worker / app thread (lane != owner center)
+      if (!(t.cid in clConns) || clConns[t.cid].replacing) {
+        return;
+      }
       ClassicResetSession(t.peer, t.cid, 1);
+      if (t.cid in clConns) {
+        cl = clConns[t.cid];
+        if (cl.sockId >= 0) {
+          WireFaultPair(cl.sockId, ERR_CONN_RESET, true);
+        }
+      }
     } else if (t.kind == TK_CR_TO_NEW_SID_HOP1) {
       CrimsonIoToNewSidHop1(t);
     } else if (t.kind == TK_CR_TO_NEW_SID_HOP2) {
@@ -3958,7 +4229,7 @@ machine MsgrV2Network {
         i = 0;
         while (i < sizeof(waitingQ)) {
           wt = waitingQ[i];
-          if (!foundCont && wt.kind == TK_CR_REPLACING_CONTINUE && wt.cid == t.cid) {
+          if (!foundCont && wt.kind == TK_CR_REPLACING_CONTINUE && wt.cid == t.cid && wt.arg2 == t.arg1) {
             waitingQ -= (i);
             foundCont = true;
             CrimsonFinishReplacing(wt);
@@ -3984,11 +4255,11 @@ machine MsgrV2Network {
       cr.protoCcInSeq = t.arg2 + 1;
       crConns[t.cid] = cr;
       if (t.arg1 == 1) {
-        CrimsonIoDoSetState(t.peer, t.cid, IO_OPEN, t.arg3);
+        CrimsonIoDoSetState(t.peer, t.cid, IO_OPEN, t.arg3, t.arg4);
       } else if (t.arg1 == 2) {
-        CrimsonIoDoSetState(t.peer, t.cid, IO_DELAY, 0);
+        CrimsonIoDoSetState(t.peer, t.cid, IO_DELAY, 0, -1);
       } else {
-        CrimsonIoDoSetState(t.peer, t.cid, IO_DROP, 0);
+        CrimsonIoDoSetState(t.peer, t.cid, IO_DROP, 0, -1);
       }
     } else if (t.kind == TK_CR_WAIT_IO_EXIT_DISP) {
       CrimsonIoWaitExitDispatching(t);
@@ -4019,7 +4290,7 @@ machine MsgrV2Network {
         sockId = cr.faSockId;
       }
       if (sockId >= 0) {
-        CrimsonSocketShutdown(sockId, t.targetLane);
+        CrimsonSocketShutdown(sockId, t.targetLane, "TK_CR_SHUTDOWN_SOCK");
       }
     } else if (t.kind == TK_CR_CLOSE_SOCK) {
       CrimsonSocketClose(t.arg1, t.targetLane);
@@ -4065,6 +4336,7 @@ machine MsgrV2Network {
             tHop.arg1 = cr.faSockSid;
             tHop.arg2 = ccSeq;
             tHop.arg3 = 1;
+            tHop.arg4 = cr.sessionGen;
             tHop.flag1 = wt.flag1;
             tHop.flag2 = true;
             EnqueueSmpPending(tHop);
@@ -4195,11 +4467,17 @@ machine MsgrV2Network {
         peerUseFullServerAddr[op.targetPeer] = true;
       }
       if (peerImpl[op.peer] == IMPL_CLASSIC) {
+        if (!op.flag1 && ClassicLookupConn(op.peer, addrKey) >= 0) {
+          return;
+        }
         ClassicCreateConnect(
           op.peer, op.targetPeer, addrKey, op.arg1, op.arg2,
           1, 1, op.flag1, false, false
         );
       } else {
+        if (FindCrimsonConnTo(op.peer, op.targetPeer) >= 0) {
+          return;
+        }
         CrimsonCreateConnect(
           op.peer, op.targetPeer, addrKey, op.arg1, op.arg2, false
         );
@@ -4212,12 +4490,18 @@ machine MsgrV2Network {
         }
         cid = ClassicLookupConn(op.peer, addrKey);
         if (cid < 0) {
+          if (PolServer(peerPol[op.peer])) {
+            return;
+          }
           cid = ClassicCreateConnect(op.peer, op.targetPeer, addrKey, 0, 0, 1, 1, false, false, false);
         }
         ClassicSendMessage(op.peer, cid, op.arg2);
       } else {
         cid = FindCrimsonConnTo(op.peer, op.targetPeer);
         if (cid < 0) {
+          if (PolServer(peerPol[op.peer])) {
+            return;
+          }
           cid = CrimsonCreateConnect(op.peer, op.targetPeer, PeerSubsetAddr(op.targetPeer), 0, 0, false);
         }
         CrimsonSendMessage(op.peer, cid, op.arg2);
@@ -4247,25 +4531,43 @@ machine MsgrV2Network {
         }
       }
     } else if (op.kind == OP_FORCE_SERVER_COOKIE_DESYNC) {
-      // Bug #1: A previously sent CLIENT_IDENT(same cc) that B accepted, generating new server_cookie S2
+      // Bug #1 / #20: A previously sent CLIENT_IDENT(same cc) that B accepted, generating new server_cookie S2
       // and resetting B's in_seq=0, while SERVER_IDENT(S2) dropped before reaching A (so A retains S1)!
-      cid = FindClassicConnTo(op.peer, op.targetPeer);
-      if (cid >= 0) {
-        cl = clConns[cid];
-        nextAuthMeta = nextAuthMeta + 1;
-        sockA = CreateSockPair(
-          op.peer, -1, 0, op.targetPeer, 0,
-          true, false, false, ERR_NONE
-        );
-        sockB = socks[sockA].remoteSockId;
-        AcceptIncomingSock(op.targetPeer, sockB, op.peer, 0, 1, 1);
-        f = EmptyFrame(sockA, FT_CLIENT_IDENT, op.peer);
-        f.addrKey = PeerSubsetAddr(op.peer);
-        f.globalSeq = NextGlobalSeq(op.peer, 0);
-        f.clientCookie = cl.clientCookie; // SAME client_cookie!
-        f.authMeta = 1;
-        f.compMeta = 1;
-        WireSend(sockA, f);
+      if (peerImpl[op.peer] == IMPL_CLASSIC) {
+        cid = FindClassicConnTo(op.peer, op.targetPeer);
+        if (cid >= 0) {
+          cl = clConns[cid];
+          nextAuthMeta = nextAuthMeta + 1;
+          sockA = CreateSockPair(
+            op.peer, -1, 0, op.targetPeer, 0,
+            true, false, false, ERR_NONE
+          );
+          sockB = socks[sockA].remoteSockId;
+          AcceptIncomingSock(op.targetPeer, sockB, op.peer, 0, 1, 1);
+          f = EmptyFrame(sockA, FT_CLIENT_IDENT, op.peer);
+          f.addrKey = PeerSubsetAddr(op.peer);
+          f.globalSeq = NextGlobalSeq(op.peer, 0);
+          f.clientCookie = cl.clientCookie; // SAME client_cookie!
+          f.authMeta = 1;
+          f.compMeta = 1;
+          WireSend(sockA, f);
+        }
+      } else {
+        cid = FindCrimsonConnTo(op.peer, op.targetPeer);
+        if (cid >= 0) {
+          cr = crConns[cid];
+          sockA = CreateSockPair(
+            op.peer, -1, 0, op.targetPeer, 0,
+            true, false, false, ERR_NONE
+          );
+          sockB = socks[sockA].remoteSockId;
+          AcceptIncomingSock(op.targetPeer, sockB, op.peer, 0, 1, 1);
+          f = EmptyFrame(sockA, FT_CLIENT_IDENT, op.peer);
+          f.addrKey = PeerSubsetAddr(op.peer);
+          f.globalSeq = NextGlobalSeq(op.peer, 0);
+          f.clientCookie = cr.clientCookie; // SAME client_cookie!
+          WireSend(sockA, f);
+        }
       }
     } else if (op.kind == OP_FORCE_REPLACE_CONN) {
       // Open a fresh incoming connection from peer -> targetPeer on acceptLane = op.arg2
@@ -4285,48 +4587,59 @@ machine MsgrV2Network {
         if (cid >= 0) {
           cl = clConns[cid];
           if (op.flag1) {
-            // Shut down initiator's previous socket before opening fresh session socket
-            if (cl.sockId in socks) {
-              s = socks[cl.sockId];
-              s.open = false;
-              socks[cl.sockId] = s;
+            // Fresh CLIENT_IDENT with new client_cookie (client restart / reset): replace cid cleanly!
+            if (PolLossy(cl.policy)) {
+              ResetInitiatorForRestart(op.peer, op.targetPeer, sockA, 0);
+            } else {
+              ResetInitiatorForRestart(op.peer, op.targetPeer, sockA, GenCookie());
             }
-            // Fresh CLIENT_IDENT with new client_cookie (client restart / reset)
-            cl.clientCookie = GenCookie();
-            cl.serverCookie = 0;
-            cl.connectSeq = 0;
-            cl.inSeq = 0;
-            cl.outSeq = 0;
-            cl.sentQueue = default(seq[tMsgItem]);
-            cl.sockId = sockA;
-            cl.protoState = CS_SESSION_CONNECTING;
-            cl.authMeta = authM;
-            cl.compMeta = compM;
-            cl.txCryptoHandler = authM;
-            cl.txCompHandler = compM;
-            if (op.arg3 > 0) {
-              cl.features = op.arg3;
+            cid2 = FindClassicConnTo(op.peer, op.targetPeer);
+            if (cid2 >= 0) {
+              cl = clConns[cid2];
+              cl.authMeta = authM;
+              cl.compMeta = compM;
+              cl.txCryptoHandler = authM;
+              cl.txCompHandler = compM;
+              if (op.arg3 > 0) {
+                cl.features = op.arg3;
+              }
+              clConns[cid2] = cl;
+              ClassicSendClientIdent(op.peer, cid2);
             }
-            clConns[cid] = cl;
-            s = socks[sockA];
-            s.connId = cid;
-            socks[sockA] = s;
-            ClassicSendClientIdent(op.peer, cid);
           } else {
             // Reconnect / concurrent ident on new socket
-            cl.sockId = sockA;
-            cl.authMeta = authM;
-            cl.compMeta = compM;
-            cl.txCryptoHandler = authM;
-            cl.txCompHandler = compM;
             if (cl.serverCookie != 0 && !op.flag2) {
+              if (cl.sockId in socks) {
+                s = socks[cl.sockId];
+                s.open = false;
+                socks[cl.sockId] = s;
+              }
+              cl.sockId = sockA;
+              cl.canWrite = false;
+              cl.writeInProgress = false;
+              cl.authMeta = authM;
+              cl.compMeta = compM;
+              cl.txCryptoHandler = authM;
+              cl.txCompHandler = compM;
               cl.connectSeq = cl.connectSeq + 1;
               clConns[cid] = cl;
               s = socks[sockA];
               s.connId = cid;
               socks[sockA] = s;
               ClassicSendReconnect(op.peer, cid);
-            } else {
+            } else if (cl.serverCookie == 0) {
+              if (cl.sockId in socks) {
+                s = socks[cl.sockId];
+                s.open = false;
+                socks[cl.sockId] = s;
+              }
+              cl.sockId = sockA;
+              cl.canWrite = false;
+              cl.writeInProgress = false;
+              cl.authMeta = authM;
+              cl.compMeta = compM;
+              cl.txCryptoHandler = authM;
+              cl.txCompHandler = compM;
               clConns[cid] = cl;
               s = socks[sockA];
               s.connId = cid;
@@ -4340,47 +4653,57 @@ machine MsgrV2Network {
         cid = FindCrimsonConnTo(op.peer, op.targetPeer);
         if (cid >= 0) {
           cr = crConns[cid];
+          if (cr.protoState == CRS_CLOSING || cr.ioState == IO_DROP) {
+            return;
+          }
           if (op.flag1) {
+            // Peer restart with fresh client_cookie: replace cid cleanly so no stale pre-restart SMP tasks leak!
+            ResetInitiatorForRestart(op.peer, op.targetPeer, sockA, GenCookie());
+            cid2 = FindCrimsonConnTo(op.peer, op.targetPeer);
+            if (cid2 >= 0) {
+              cr = crConns[cid2];
+              if (op.arg3 > 0) {
+                cr.features = op.arg3;
+                cr.expectedNewFeatures = op.arg3;
+              }
+              crConns[cid2] = cr;
+              // If flag2==true, keep restarted peer in CONNECTING before its CLIENT_IDENT reaches target
+              // (so target's RECONNECT hits restarted peer's server_reconnect -> SESSION_RESET(false), CM-CHAOS-1!)
+              if (!op.flag2) {
+                CrimsonSendClientIdent(op.peer, cid2);
+              }
+            }
+          } else if (cr.protoState == CRS_STANDBY || cr.protoState == CRS_WAIT) {
             if (cr.faSockId in socks) {
               s = socks[cr.faSockId];
               s.open = false;
               socks[cr.faSockId] = s;
             }
-            cr.clientCookie = GenCookie();
-            cr.serverCookie = 0;
-            cr.connectSeq = 0;
-            cr.protoInSeq = 0;
-            cr.inSeq = 0;
-            cr.outSeq = 0;
-            cr.outSent = default(seq[tMsgItem]);
-            cr.ioState = IO_DELAY;
-            cr.protocolIsConnected = false;
-            cr.sessionGen = cr.sessionGen + 1;
-            if (op.arg3 > 0) {
-              cr.features = op.arg3;
+            cr.protoState = CRS_CONNECTING;
+            cr.crosscoreOutSeq = cr.crosscoreOutSeq + 1;
+            t = EmptyTask(TK_CR_SET_IO_STATE, op.peer, cid, cr.currentSid);
+            t.arg1 = 2; // IO_DELAY (execute_connecting calls trigger_state(CONNECTING, delay))
+            t.arg2 = cr.crosscoreOutSeq;
+            t.arg3 = cr.sessionGen;
+            EnqueueSmpPending(t);
+            cr.faSockId = sockA;
+            cr.faSockSid = op.arg1;
+            cr.hasSocket = true;
+            cr.isSocketValid = true;
+            if (!PolLossy(cr.policy) && cr.serverCookie != 0) {
+              cr.connectSeq = cr.connectSeq + 1;
+              crConns[cid] = cr;
+              s = socks[sockA];
+              s.connId = cid;
+              socks[sockA] = s;
+              CrimsonSendReconnect(op.peer, cid);
+            } else {
+              crConns[cid] = cr;
+              s = socks[sockA];
+              s.connId = cid;
+              socks[sockA] = s;
+              CrimsonSendClientIdent(op.peer, cid);
             }
-            cr.protoState = CRS_CONNECTING;
-            cr.faSockId = sockA;
-            cr.faSockSid = op.arg1;
-            cr.hasSocket = true;
-            cr.isSocketValid = true;
-            crConns[cid] = cr;
-            s = socks[sockA];
-            s.connId = cid;
-            socks[sockA] = s;
-            CrimsonSendClientIdent(op.peer, cid);
-          } else {
-            cr.protoState = CRS_CONNECTING;
-            cr.connectSeq = cr.connectSeq + 1;
-            cr.faSockId = sockA;
-            cr.faSockSid = op.arg1;
-            cr.hasSocket = true;
-            cr.isSocketValid = true;
-            crConns[cid] = cr;
-            s = socks[sockA];
-            s.connId = cid;
-            socks[sockA] = s;
-            CrimsonSendReconnect(op.peer, cid);
           }
         }
       }
@@ -4441,13 +4764,15 @@ machine MsgrV2Network {
         triggerSecondReplaceShard2 = true;
         secondReplaceFrom = op.peer;
         secondReplaceTo = op.targetPeer;
+        authM = GenCookie();
         sockA = CreateSockPair(op.peer, -1, 0, op.targetPeer, 1, false, false, false, ERR_NONE);
         sockB = socks[sockA].remoteSockId;
+        ResetInitiatorForRestart(op.peer, op.targetPeer, sockA, authM);
         AcceptIncomingSock(op.targetPeer, sockB, op.peer, 1, 1, 1);
         f = EmptyFrame(sockA, FT_CLIENT_IDENT, op.peer);
         f.addrKey = PeerSubsetAddr(op.peer);
         f.globalSeq = NextGlobalSeq(op.peer, 0);
-        f.clientCookie = GenCookie();
+        f.clientCookie = authM;
         WireSend(sockA, f);
       }
     } else if (op.kind == OP_CRIMSON_ACCEPT_FAULT_CONNECT) {
@@ -4471,13 +4796,15 @@ machine MsgrV2Network {
       if (cid >= 0) {
         // Replacement socket on shard 2 triggers shutdown_socket<true> on old shard-1 socket
         // while concurrently mark_down (or another replace) races it!
+        authM = GenCookie();
         sockA = CreateSockPair(op.peer, -1, 0, op.targetPeer, 2, false, false, false, ERR_NONE);
         sockB = socks[sockA].remoteSockId;
+        ResetInitiatorForRestart(op.peer, op.targetPeer, sockA, authM);
         AcceptIncomingSock(op.targetPeer, sockB, op.peer, 2, 1, 1);
         f = EmptyFrame(sockA, FT_CLIENT_IDENT, op.peer);
         f.addrKey = PeerSubsetAddr(op.peer);
         f.globalSeq = NextGlobalSeq(op.peer, 0);
-        f.clientCookie = GenCookie();
+        f.clientCookie = authM;
         WireSend(sockA, f);
 
         if (op.flag1) {
@@ -4492,13 +4819,15 @@ machine MsgrV2Network {
       cid = FindCrimsonConnTo(op.targetPeer, op.peer);
       if (cid >= 0) {
         // Trigger shard switch 0 -> 1 via incoming replace
+        authM = GenCookie();
         sockA = CreateSockPair(op.peer, -1, 0, op.targetPeer, 1, false, false, false, ERR_NONE);
         sockB = socks[sockA].remoteSockId;
+        ResetInitiatorForRestart(op.peer, op.targetPeer, sockA, authM);
         AcceptIncomingSock(op.targetPeer, sockB, op.peer, 1, 1, 1);
         f = EmptyFrame(sockA, FT_CLIENT_IDENT, op.peer);
         f.addrKey = PeerSubsetAddr(op.peer);
         f.globalSeq = NextGlobalSeq(op.peer, 0);
-        f.clientCookie = GenCookie();
+        f.clientCookie = authM;
         WireSend(sockA, f);
 
         // Concurrently call SocketMessenger::mark_down() (reads snapSid=0 before switch completes!)
@@ -4516,13 +4845,15 @@ machine MsgrV2Network {
         EnqueueWorker(cr.currentSid, t);
 
         // Concurrently open fresh replacing CLIENT_IDENT (completes via smpCompletedQ)
+        authM = GenCookie();
         sockA = CreateSockPair(op.peer, -1, 0, op.targetPeer, 1, false, false, false, ERR_NONE);
         sockB = socks[sockA].remoteSockId;
+        ResetInitiatorForRestart(op.peer, op.targetPeer, sockA, authM);
         AcceptIncomingSock(op.targetPeer, sockB, op.peer, 1, 1, 1);
         f = EmptyFrame(sockA, FT_CLIENT_IDENT, op.peer);
         f.addrKey = PeerSubsetAddr(op.peer);
         f.globalSeq = NextGlobalSeq(op.peer, 0);
-        f.clientCookie = GenCookie();
+        f.clientCookie = authM;
         WireSend(sockA, f);
       }
     } else if (op.kind == OP_CRIMSON_REPLACE_ORDER) {
@@ -4547,7 +4878,11 @@ machine MsgrV2Network {
         } else if (op.arg1 == 2) {
           // (c) Inject ETIMEDOUT during do_out_dispatch
           cr = crConns[cid];
-          if (cr.faSockId in socks) {
+          if (cr.ioFaSockId in socks) {
+            s = socks[cr.ioFaSockId];
+            s.injectOutErr = ERR_TIMEDOUT;
+            socks[cr.ioFaSockId] = s;
+          } else if (cr.faSockId in socks) {
             s = socks[cr.faSockId];
             s.injectOutErr = ERR_TIMEDOUT;
             socks[cr.faSockId] = s;
@@ -4611,7 +4946,7 @@ machine MsgrV2Network {
               (f.tag == FT_MESSAGE || f.tag == FT_ACK || f.tag == FT_KEEPALIVE2 || f.tag == FT_KEEPALIVE2_ACK) &&
               (s.connId in crConns)) {
             crTmp = crConns[s.connId];
-            if (crTmp.protoState == CRS_READY && crTmp.ioState != IO_OPEN) {
+            if (crTmp.ioState != IO_OPEN) {
               canDeliverWire = false;
             }
           }

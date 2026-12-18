@@ -707,3 +707,223 @@ machine TestObjAllFixedStress {
     }
   }
 }
+
+// ============================================================================
+// 16. Unscripted Nondeterministic Chaos Exploration (choose(...))
+// ============================================================================
+machine ObjChaosDriver {
+  var cluster: ObjecterCluster;
+  var phasesLeft: int;
+  var heavyMapMode: bool;
+  var settled: bool;
+  var osd0Closed: bool;
+
+  fun PickPool(): int {
+    var r: int;
+    r = choose(5);
+    if (r == 0) { return 1; }
+    if (r == 1) { return 2; }
+    if (r == 2) { return 3; }
+    if (r == 3) { return 4; }
+    return 99;
+  }
+
+  fun PickWritablePool(): int {
+    var r: int;
+    r = choose(4);
+    if (r == 0) { return 1; }
+    if (r == 1) { return 3; }
+    if (r == 2) { return 4; }
+    return 99;
+  }
+
+  fun PickMapPool(): int {
+    var r: int;
+    r = choose(4);
+    if (r == 0) { return 1; }
+    if (r == 1) { return 2; }
+    if (r == 2) { return 3; }
+    return 4;
+  }
+
+  fun PickHobj(): int {
+    var r: int;
+    r = choose(4);
+    if (r == 0) { return 1; }
+    if (r == 1) { return 2; }
+    if (r == 2) { return 5; }
+    return 8;
+  }
+
+  fun PickMapKind(): tMapUpdateKind {
+    var r: int;
+    r = choose(8);
+    if (r == 0) { return MAP_BUMP_ONLY; }
+    if (r == 1) { return MAP_DELETE_POOL; }
+    if (r == 2) { return MAP_SET_POOL_EIO; }
+    if (r == 3) { return MAP_MULTI_RESEND_EIO; }
+    if (r == 4) { return MAP_MULTI_RESEND_DNE; }
+    if (r == 5) { return MAP_CLEAR_PAUSEWR; }
+    if (r == 6) { return MAP_RECOVER_HOMELESS; }
+    osd0Closed = true;
+    return MAP_CLOSE_OSD0;
+  }
+
+  fun RandReq(): tObjReq {
+    var k: int;
+    var prio: int;
+    var sub: int;
+    var mk: tMapUpdateKind;
+    var p: int;
+    var h: int;
+
+    prio = 0;
+    if ($) { prio = 196; }
+    sub = 0;
+    if ($) { sub = 1; }
+
+    if (heavyMapMode) {
+      k = choose(12);
+      if (k == 0) {
+        return Req(ACT_SPLIT_READ, 2, choose(2) + 1, prio, sub, MAP_BUMP_ONLY, $, $, $);
+      } else if (k == 1 || k == 2 || k == 3) {
+        mk = PickMapKind();
+        return Req(ACT_OSD_MAP_UPDATE, PickMapPool(), 0, 0, 0, mk, $, false, $);
+      } else if (k == 4) {
+        return Req(ACT_LINGER_WATCH, PickPool(), 0, 0, 0, MAP_BUMP_ONLY, $, $, false);
+      } else if (k == 5) {
+        return Req(ACT_LINGER_DISCONNECT, 1, choose(2) + 1, 0, 0, MAP_BUMP_ONLY, false, false, false);
+      } else if (k == 6) {
+        return Req(ACT_LINGER_CANCEL, 1, choose(2) + 1, 0, 0, MAP_BUMP_ONLY, false, false, false);
+      } else if (k == 7) {
+        return Req(ACT_SUBSYS_CANCEL, 0, 0, 0, 1, MAP_BUMP_ONLY, false, false, false);
+      } else if (k == 8) {
+        return Req(ACT_OP_CANCEL_SPLIT, 2, 0, 0, 0, MAP_BUMP_ONLY, false, false, false);
+      } else if (k == 9) {
+        return Req(ACT_SUBMIT_COMMAND, 1, 0, 0, 0, MAP_BUMP_ONLY, false, false, false);
+      } else if (k == 10) {
+        return Req(ACT_OP_READ, PickPool(), PickHobj(), prio, sub, MAP_BUMP_ONLY, $, $, $);
+      } else {
+        return Req(ACT_TICK, 0, 0, 0, 0, MAP_BUMP_ONLY, false, false, false);
+      }
+    }
+
+    k = choose(15);
+    if (k == 0) {
+      p = PickPool();
+      h = PickHobj();
+      return Req(ACT_OP_READ, p, h, prio, sub, MAP_BUMP_ONLY, $, $, $);
+    } else if (k == 1) {
+      p = PickWritablePool();
+      h = PickHobj();
+      return Req(ACT_OP_WRITE, p, h, prio, sub, MAP_BUMP_ONLY, false, $, $);
+    } else if (k == 2) {
+      return Req(ACT_SPLIT_READ, 2, choose(2) + 1, prio, sub, MAP_BUMP_ONLY, $, $, $);
+    } else if (k == 3) {
+      mk = PickMapKind();
+      return Req(ACT_OSD_MAP_UPDATE, PickMapPool(), 0, 0, 0, mk, $, false, $);
+    } else if (k == 4) {
+      return Req(ACT_SUBSYS_CANCEL, 0, 0, 0, 1, MAP_BUMP_ONLY, false, false, false);
+    } else if (k == 5) {
+      return Req(ACT_ASIO_CANCEL, 1, 0, 0, 0, MAP_BUMP_ONLY, false, false, false);
+    } else if (k == 6) {
+      return Req(ACT_OP_CANCEL_SPLIT, 2, 0, 0, 0, MAP_BUMP_ONLY, false, false, false);
+    } else if (k == 7) {
+      p = 4;
+      if ($) { p = 1; }
+      return Req(ACT_OP_CANCEL_WRITES, p, 0, 0, 0, MAP_BUMP_ONLY, false, false, false);
+    } else if (k == 8) {
+      return Req(ACT_LINGER_WATCH, PickPool(), 0, 0, 0, MAP_BUMP_ONLY, $, $, false);
+    } else if (k == 9) {
+      return Req(ACT_LINGER_DISCONNECT, 1, choose(2) + 1, 0, 0, MAP_BUMP_ONLY, false, false, false);
+    } else if (k == 10) {
+      return Req(ACT_LINGER_CANCEL, 1, choose(2) + 1, 0, 0, MAP_BUMP_ONLY, false, false, false);
+    } else if (k == 11) {
+      return Req(ACT_TICK, 0, 0, 0, 0, MAP_BUMP_ONLY, false, false, false);
+    } else if (k == 12) {
+      return Req(ACT_BACKOFF_SEQ, 1, 0, 0, 0, MAP_BUMP_ONLY, false, false, false);
+    } else if (k == 13) {
+      return Req(ACT_MIGRATION_REDIRECT, 1, 8, 0, 0, MAP_BUMP_ONLY, false, false, false);
+    } else {
+      return Req(ACT_SUBMIT_COMMAND, 1, 0, 0, 0, MAP_BUMP_ONLY, false, false, false);
+    }
+  }
+
+  fun LaunchNextPhase() {
+    var batch: seq[tObjReq];
+    var nOps: int;
+    var i: int;
+
+    if (phasesLeft > 0) {
+      phasesLeft = phasesLeft - 1;
+      nOps = 3 + choose(2); // 3..4 concurrent operations per chaos phase
+      i = 0;
+      while (i < nOps) {
+        batch += (sizeof(batch), RandReq());
+        i = i + 1;
+      }
+      send cluster, eObjStartPhase, (
+        reply = this,
+        reqs = batch,
+        checkQuiescent = false
+      );
+      return;
+    }
+
+    if (!settled) {
+      settled = true;
+      // Settlement phase: clear pauses, recover homeless pool 4, tick, and check inflight accounting if OSD 0 stayed up
+      batch += (sizeof(batch), Req(ACT_OSD_MAP_UPDATE, 1, 0, 0, 0, MAP_CLEAR_PAUSEWR, false, false, false));
+      batch += (sizeof(batch), Req(ACT_OSD_MAP_UPDATE, 4, 0, 0, 0, MAP_RECOVER_HOMELESS, false, false, false));
+      batch += (sizeof(batch), Req(ACT_TICK, 0, 0, 0, 0, MAP_BUMP_ONLY, false, false, false));
+      send cluster, eObjStartPhase, (
+        reply = this,
+        reqs = batch,
+        checkQuiescent = !osd0Closed
+      );
+    }
+  }
+
+  start state Run {
+    entry (p: (cfg: tObjCfg, phases: int, heavyMap: bool)) {
+      cluster = new ObjecterCluster(p.cfg);
+      phasesLeft = p.phases;
+      heavyMapMode = p.heavyMap;
+      settled = false;
+      osd0Closed = false;
+      LaunchNextPhase();
+    }
+
+    on eObjPhaseDone do {
+      LaunchNextPhase();
+    }
+  }
+}
+
+machine TestObjChaosAllFixed {
+  start state Init {
+    entry {
+      var c: tObjCfg;
+      c = ObjCfgAllFixed();
+      c.initPauseWr = $;
+      c.initPool1Migrating = $;
+      c.initPool1Eio = $;
+      if ($) { c.initEpochBarrier = 3; }
+      new ObjChaosDriver((cfg = c, phases = 3, heavyMap = false));
+    }
+  }
+}
+
+machine TestObjChaosHeavyMap {
+  start state Init {
+    entry {
+      var c: tObjCfg;
+      c = ObjCfgAllFixed();
+      c.initPauseWr = $;
+      c.initPool1Migrating = $;
+      c.initPool1Eio = false;
+      if ($) { c.initEpochBarrier = 3; }
+      new ObjChaosDriver((cfg = c, phases = 4, heavyMap = true));
+    }
+  }
+}

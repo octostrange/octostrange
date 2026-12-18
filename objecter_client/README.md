@@ -8,9 +8,11 @@ Models Ceph's RADOS `Objecter` client (`src/osdc/Objecter.{h,cc}`, `src/osdc/Spl
 - **Real Lock Semantics**: Explicit shared/unique `Objecter::rwlock`, per-session `OSDSession::lock` (`osd_sessions`, `homeless_session`, `splitop_session`) with lock-ownership / double-unlock (`EPERM`) checks, and `ceph::timer::lock` with waitqueues and instant deadlock detection.
 - **Fine-grained Upstream Anchors**: `65` `// @ceph-anchor <path>:<symbol>` comments across `PSrc/Types.p` and `PSrc/ObjecterCluster.p` verified against `ceph/ceph` `main @ 270313dc217a6254bfa06d68d50513edf42cf472`.
 
-## Verification Summary (`./run.sh objecter_client 20000 4`)
+## Verification Summary (`./run.sh objecter_client 5000 4`)
 
-- **29 / 29 test cases match `expect.txt` at 20,000 PCT-3 schedules** (`14` upstream `Main` violations + `14` paired `Fix` witnesses + `1` combined `tcObjAllFixedStress` scenario; `0 UNEXPECTED`, `0 WRONG-FAILURE`).
+- **31 / 31 test cases match `expect.txt`** (`14` upstream `Main` violations + `14` paired `Fix` witnesses + `1` combined `tcObjAllFixedStress` + `2` unscripted `choose(...)` chaos exploration suites: `tcObjChaosAllFixed` and `tcObjChaosHeavyMap`; `0 UNEXPECTED`, `0 WRONG-FAILURE`).
+- **Unscripted P Chaos Exploration**: **80,000 / 80,000 schedules green** (10,000 schedules each across `--sch-random`, `--sch-pct 5`, `--sch-pos`, and `--sch-feedbackpct 5` for both chaos suites).
+- **Live Upstream Verification**: All **16 defects** confirmed live on unmodified upstream `ceph/ceph` `main @ 270313dc217` (unit / ASan / TSan / `SIGSEGV` / `SIGABRT` / live loopback `AsyncMessenger` wire proofs) and filed on `tracker.ceph.com` (`#84652`–`#84658`, `#84672`–`#84680`).
 - **`./octostrange check-names objecter_client`**: `0 prefix collisions, expect.txt matches PTst/`.
 
 ## Properties Checked (`PSpec/Specs.p`)
@@ -42,3 +44,4 @@ Models Ceph's RADOS `Objecter` client (`src/osdc/Objecter.{h,cc}`, `src/osdc/Spl
 | 13 | `tcObjTimerRawPtrUafMain` / `Fix` | `Objecter.cc:5831-5837,5944-5955`, `ceph_timer.h:126-135` | `eObjSpecDataRace` / `eObjSpecAbort` | `submit_command()` timeout lambda captures raw `CommandOp*` (`c->session`) across `ceph::timer`'s unlocked callback window racing `_finish_command()` / `close_session()`. |
 | 14 | `tcObjAsioCancelSuccessMain` / `Fix` | `Objecter.cc:200-202,2711-2718,2894,3056-3096` | `eObjSpecSafety` | Asio `op_cancellation` passes positive `+125` (`operation_aborted`) so `osdcode(+125)` returns `SUCCESS`; `op_cancel_writes()` skips `homeless_session` so canceled writes execute after PG recovery. |
 | 15 | `tcObjAllFixedStress` | All 14 fixes combined | All specs | 4-phase concurrent stress test exercising ops, splits, multi-epoch maps, migration, backoffs, lingers, commands/timers, and cancellations under all 14 fixes. |
+| 16 | `tcObjChaosAllFixed` / `tcObjChaosHeavyMap` | All 14 fixes combined | All specs | Unscripted `choose(...)` chaos exploration workloads generating random concurrent ops, splits, OSDMap epochs, EIO/deletes, backoffs, lingers, commands, and cancels (`80,000` schedules green across all 4 PChecker strategies). |

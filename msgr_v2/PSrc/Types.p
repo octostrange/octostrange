@@ -47,7 +47,7 @@ type tMsgrCfg = (
   fixClassicWriteRaceUaf: bool,      // #8: ProtocolV2.cc:164-179,561-564,615-645,689-712 + AsyncConnection.cc:424-529
   fixClassicAddrDrift: bool,         // #9: ProtocolV2.cc:2190-2198 + AsyncMessenger.cc:872,1207-1216 re-key conns on peer_addrs change
 
-  // Crimson Messenger v2 & Cross-Core ProtocolV2 <-> IOHandler defects (10..16)
+  // Crimson Messenger v2 & Cross-Core ProtocolV2 <-> IOHandler defects (10..18)
   fixCrimsonShardCleanup: bool,      // #10: io_handler.cc:674-685,749-790 await cleanup_prv_shard in to_new_sid
   fixCrimsonProtoConn: bool,         // #11: io_handler.cc:384-398,725-738 reset protocol_is_connected=false on delay/drop fault
   fixCrimsonSockShutdown: bool,      // #12: FrameAssemblerV2.cc:190-221 + ProtocolV2.cc:2111-2119 capture sock ref & smp::submit_to close
@@ -55,6 +55,8 @@ type tMsgrCfg = (
   fixCrimsonStaleFault: bool,        // #14: ProtocolV2.cc:290-311,2186-2207 versioned open_epoch on notify_out_fault
   fixCrimsonReplaceOrder: bool,      // #15: ProtocolV2.cc:2085-2163 reset_session(true) & update features BEFORE dispatch_accept()
   fixCrimsonCloseDispatch: bool,     // #16: io_handler.cc:453-495,997-1005,1314-1352 + ProtocolV2.cc:1879-1919
+  fixCrimsonLosslessSeq: bool,       // #19 (chaos): io_handler.cc:514-518,563-583,608 reset out_seq=0 on reset_session(false) & requeue_out_sent
+  fixCrimsonServerCookie: bool,      // #20 (chaos): ProtocolV2.cc:1586-1729 validate reconnect.server_cookie() in server_reconnect()
 
   // Classic <-> Crimson Interop & Shared Protocol defects (17..18)
   fixInteropLossyCookie: bool,       // #17: reject client_cookie==0 on lossless & honor register_lossy_clients==false

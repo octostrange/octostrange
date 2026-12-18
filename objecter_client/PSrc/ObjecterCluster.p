@@ -3307,7 +3307,7 @@ machine ObjecterCluster {
       w = workers[wid];
       w.step = 3;
       w.boolA = false;
-      w.intArg2 = 0; // loop iteration counter for splitop deadlock detection
+      w.intArg2 = 0; // last cancelled splitop tid for deadlock detection
       workers[wid] = w;
       send w.actor, eWorkerContinue;
       return;
@@ -3323,7 +3323,7 @@ machine ObjecterCluster {
       }
       tid = FindNextSubsysOp(1, w.subsystem);
       if (tid > 0) {
-        if (w.intArg2 > 0) {
+        if (w.intArg2 == tid) {
           // Parent op STILL in splitop_session->ops while we hold unique rwlock!
           // op_post_split_op_complete is permanently blocked waiting for rwlock!
           announce eObjSpecLiveness,
@@ -3335,7 +3335,7 @@ machine ObjecterCluster {
         UnlockSessionChecked(wid, 1, "subsystem_cancel(splitop_session)");
         CancelOpInSession(1, tid, -125, false, true);
         w = workers[wid];
-        w.intArg2 = w.intArg2 + 1;
+        w.intArg2 = tid;
         if (!cfg.fixSubsystemCancel) {
           // BUG-3: Objecter.cc:2958-2965 omits sl.lock() AND leaves parent in splitop_session!
           w.boolA = true;

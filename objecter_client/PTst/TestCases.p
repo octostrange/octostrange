@@ -1,7 +1,7 @@
 // Test cases for Ceph RADOS Objecter client model
 // Every test name is strictly non-prefix of every other test name.
 
-module System = { ObjecterCluster, ObjWorker, ObjDriver };
+module System = { ObjecterCluster, ObjWorker, ObjDriver, ObjChaosDriver };
 
 test tcObjFinishMapCheckRaceMain [main=TestObjFinishMapCheckRaceMain]:
   assert ObjecterSafety in (union System, { TestObjFinishMapCheckRaceMain });
@@ -75,3 +75,9 @@ test tcObjAsioCancelSuccessFix [main=TestObjAsioCancelSuccessFix]:
 
 test tcObjAllFixedStress [main=TestObjAllFixedStress]:
   assert ObjecterSafety in (union System, { TestObjAllFixedStress });
+
+test tcObjChaosAllFixed [main=TestObjChaosAllFixed]:
+  assert ObjecterSafety in (union System, { TestObjChaosAllFixed });
+
+test tcObjChaosHeavyMap [main=TestObjChaosHeavyMap]:
+  assert ObjecterSafety in (union System, { TestObjChaosHeavyMap });

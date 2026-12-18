@@ -55,6 +55,8 @@ fun MsgrCfgAllFixed(
     fixCrimsonStaleFault = true,
     fixCrimsonReplaceOrder = true,
     fixCrimsonCloseDispatch = true,
+    fixCrimsonLosslessSeq = true,
+    fixCrimsonServerCookie = true,
     fixInteropLossyCookie = true,
     fixSharedStaleCsWait = true
   );
@@ -942,6 +944,382 @@ machine TestMsgAllFixedStress {
         Op(OP_CHECK_QUIESCE_LIVENESS, 0, 1, 4, 4002, 0, false, false)
       ));
       new MsgrDriver((cfg = cIn, script = scIn));
+    }
+  }
+}
+
+// ============================================================================
+// 19. Crimson (chaos): lossless_peer reset_session(false) + requeue_out_sent()
+//     leaves out_seq > 0 after peer ResetFrame(full=false) -> skipped incoming seq
+// ============================================================================
+fun ScriptCrimsonLosslessSeq(): seq[seq[tMsgrOp]] {
+  var sc: seq[seq[tMsgrOp]];
+  // Phase 0: establish Crimson lossless_peer session and exchange seq=1 both ways
+  sc += (sizeof(sc), P3(
+    Op(OP_CONNECT, 0, 1, 0, 1, 0, false, false),
+    Op(OP_SEND_MSG, 0, 1, 0, 1901, 0, false, false),
+    Op(OP_SEND_MSG, 1, 0, 0, 1902, 0, false, false)
+  ));
+  // Phase 1: Peer 1 (higher addr=20) restarts with new client_cookie (in CONNECTING before its
+  // CLIENT_IDENT reaches Peer 0) while Peer 0 (lower addr=10) queues msg 1903, faults, and sends
+  // RECONNECT(old_cc) -> Peer 1 replies SESSION_RESET(full=false); Peer 0 calls reset_session(false)
+  // leaving out_seq=1, completes CLIENT_IDENT/SERVER_IDENT (Peer 0 wins tie-break 10 < 20),
+  // and transmits msg 1903 with seq=2 while Peer 1 expects seq=1!
+  sc += (sizeof(sc), P3(
+    Op(OP_FORCE_REPLACE_CONN, 1, 0, 1, 0, 0, true, true),
+    Op(OP_SEND_MSG, 0, 1, 0, 1903, 0, false, false),
+    Op(OP_INJECT_FAULT, 0, 1, 0, 0, 0, false, false)
+  ));
+  // Phase 2: send one more message on the newly established session (seq=2 on Main vs seq=1 on Fix)
+  sc += (sizeof(sc), P1(
+    Op(OP_SEND_MSG, 0, 1, 0, 1904, 0, false, false)
+  ));
+  return sc;
+}
+
+machine TestMsgCrimsonLosslessSeqMain {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CRIMSON, IMPL_CRIMSON, IMPL_CRIMSON,
+                          POL_LOSSLESS_PEER, POL_LOSSLESS_PEER, POL_LOSSLESS_PEER);
+      c.fixCrimsonLosslessSeq = false;
+      new MsgrDriver((cfg = c, script = ScriptCrimsonLosslessSeq()));
+    }
+  }
+}
+
+machine TestMsgCrimsonLosslessSeqFix {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CRIMSON, IMPL_CRIMSON, IMPL_CRIMSON,
+                          POL_LOSSLESS_PEER, POL_LOSSLESS_PEER, POL_LOSSLESS_PEER);
+      new MsgrDriver((cfg = c, script = ScriptCrimsonLosslessSeq()));
+    }
+  }
+}
+
+// ============================================================================
+// 20. Crimson (chaos): server_reconnect() never validates reconnect.server_cookie()
+// ============================================================================
+fun ScriptCrimsonServerCookie(): seq[seq[tMsgrOp]] {
+  var sc: seq[seq[tMsgrOp]];
+  // Phase 0: establish Crimson lossless_peer session (cc=C1, sc=S1) and deliver msg 1
+  sc += (sizeof(sc), P2(
+    Op(OP_CONNECT, 0, 1, 0, 1, 0, false, false),
+    Op(OP_SEND_MSG, 0, 1, 0, 2001, 0, false, false)
+  ));
+  // Phase 1: B accepts CLIENT_IDENT(C1) rotating to sc=S2, in_seq=0, but SERVER_IDENT(S2) drops
+  sc += (sizeof(sc), P1(
+    Op(OP_FORCE_SERVER_COOKIE_DESYNC, 0, 1, 0, 0, 0, false, false)
+  ));
+  // Phase 2: A sends msg 2002 on old socket -> faults, reconnects with stale sc=S1!
+  sc += (sizeof(sc), P1(
+    Op(OP_SEND_MSG, 0, 1, 0, 2002, 0, false, false)
+  ));
+  return sc;
+}
+
+machine TestMsgCrimsonServerCookieMain {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CRIMSON, IMPL_CRIMSON, IMPL_CRIMSON,
+                          POL_LOSSLESS_PEER, POL_LOSSLESS_PEER, POL_LOSSLESS_PEER);
+      c.fixCrimsonServerCookie = false;
+      new MsgrDriver((cfg = c, script = ScriptCrimsonServerCookie()));
+    }
+  }
+}
+
+machine TestMsgCrimsonServerCookieFix {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CRIMSON, IMPL_CRIMSON, IMPL_CRIMSON,
+                          POL_LOSSLESS_PEER, POL_LOSSLESS_PEER, POL_LOSSLESS_PEER);
+      new MsgrDriver((cfg = c, script = ScriptCrimsonServerCookie()));
+    }
+  }
+}
+
+// ============================================================================
+// 21. Unscripted Nondeterministic Chaos Exploration (choose(...))
+// ============================================================================
+machine MsgrChaosDriver {
+  var net: MsgrV2Network;
+  var mode: int;         // 0 = Classic, 1 = Crimson, 2 = Interop
+  var bidir: bool;       // true when both peer 0 & peer 1 are LOSSLESS_PEER
+  var isLossy0: bool;    // true when peer 0 is LOSSY_CLIENT
+  var phasesLeft: int;
+  var curPhase: int;
+  var nextPayload: int;
+
+  fun NextPayload(): int {
+    nextPayload = nextPayload + 1;
+    return nextPayload;
+  }
+
+  fun RandClassicOp(): tMsgrOp {
+    var k: int;
+    var src: int;
+    var dst: int;
+    var addrK: int;
+
+    src = 0;
+    dst = 1;
+    if ($) {
+      src = 1;
+      dst = 0;
+    }
+    addrK = 0;
+    if (src == 0 && $) {
+      addrK = 20;
+    }
+
+    k = choose(10);
+    if (k == 0) {
+      if (!bidir) { src = 0; dst = 1; }
+      return Op(OP_CONNECT, src, dst, choose(2), choose(2), addrK, $, $);
+    } else if (k == 1 || k == 2) {
+      return Op(OP_SEND_MSG, src, dst, 0, NextPayload(), addrK, false, false);
+    } else if (k == 3) {
+      return Op(OP_SEND_KEEPALIVE, src, dst, 0, 0, 0, false, false);
+    } else if (k == 4) {
+      return Op(OP_INJECT_FAULT, src, dst, 0, 0, 0, $, false);
+    } else if (k == 5) {
+      if (!bidir) { src = 0; dst = 1; }
+      return Op(OP_FORCE_SERVER_COOKIE_DESYNC, src, dst, 0, 0, 0, false, false);
+    } else if (k == 6) {
+      if (!bidir) { src = 0; dst = 1; }
+      return Op(OP_FORCE_REPLACE_CONN, src, dst, choose(2), choose(2), choose(2) + 1, $, $);
+    } else if (k == 7) {
+      return Op(OP_CLASSIC_SHUTDOWN, src, dst, 0, 0, 0, false, false);
+    } else if (k == 8) {
+      return Op(OP_CLASSIC_RESET_SESSION, src, dst, 0, 0, 0, false, false);
+    } else {
+      if ($) {
+        return Op(OP_CLASSIC_TX_ERROR_SEND, src, dst, 0, NextPayload(), 0, false, false);
+      }
+      return Op(OP_CLASSIC_CLOSE_AND_REAP, src, dst, 0, 0, 0, false, false);
+    }
+  }
+
+  fun RandCrimsonOp(): tMsgrOp {
+    var k: int;
+    var src: int;
+    var dst: int;
+
+    src = 0;
+    dst = 1;
+    if ($) {
+      src = 1;
+      dst = 0;
+    }
+
+    k = choose(10);
+    if (k == 0 || k == 1) {
+      return Op(OP_SEND_MSG, src, dst, 0, NextPayload(), 0, false, false);
+    } else if (k == 2) {
+      return Op(OP_INJECT_FAULT, src, dst, 0, 0, 0, $, false);
+    } else if (k == 3) {
+      if (!bidir) { src = 0; dst = 1; }
+      return Op(OP_FORCE_REPLACE_CONN, src, dst, choose(3), choose(3), choose(2) + 1, $, $);
+    } else if (k == 4) {
+      return Op(OP_CRIMSON_SHARD_SWITCH_PAIR, 0, 1, 0, 0, 0, false, false);
+    } else if (k == 5) {
+      return Op(OP_CRIMSON_SOCK_SHUTDOWN_RACE, 0, 1, 0, 0, 0, $, false);
+    } else if (k == 6) {
+      return Op(OP_CRIMSON_MARK_DOWN_RACE, 0, 1, 0, 0, 0, false, false);
+    } else if (k == 7) {
+      return Op(OP_CRIMSON_STALE_FAULT_RACE, 0, 1, 0, 0, 0, false, false);
+    } else if (k == 8) {
+      return Op(OP_CRIMSON_REPLACE_ORDER, 0, 1, 0, NextPayload(), 0, false, false);
+    } else {
+      return Op(OP_CRIMSON_CLOSE_DISPATCH, 0, 1, choose(2) + 1, NextPayload(), 0, false, false);
+    }
+  }
+
+  fun RandInteropOp(): tMsgrOp {
+    var k: int;
+    var src: int;
+    var dst: int;
+
+    src = 0;
+    dst = 1;
+    if ($) {
+      src = 1;
+      dst = 0;
+    }
+
+    k = choose(13);
+    if (k == 0 || k == 1) {
+      if (isLossy0 && $) {
+        return Op(OP_SEND_MSG, 0, 2, 0, NextPayload(), 0, false, false);
+      }
+      return Op(OP_SEND_MSG, src, dst, 0, NextPayload(), 0, false, false);
+    } else if (k == 2) {
+      return Op(OP_SEND_KEEPALIVE, 0, 1, 0, 0, 0, false, false);
+    } else if (k == 3) {
+      return Op(OP_INJECT_FAULT, src, dst, 0, 0, 0, $, false);
+    } else if (k == 4) {
+      if (!bidir) { src = 0; dst = 1; }
+      return Op(OP_FORCE_REPLACE_CONN, src, dst, choose(2), choose(3), choose(2) + 1, $, $);
+    } else if (k == 5) {
+      return Op(OP_CRIMSON_SHARD_SWITCH_PAIR, 0, 1, 0, 0, 0, false, false);
+    } else if (k == 6) {
+      return Op(OP_CRIMSON_SOCK_SHUTDOWN_RACE, 0, 1, 0, 0, 0, $, false);
+    } else if (k == 7) {
+      return Op(OP_CRIMSON_MARK_DOWN_RACE, 0, 1, 0, 0, 0, false, false);
+    } else if (k == 8) {
+      return Op(OP_CRIMSON_STALE_FAULT_RACE, 0, 1, 0, 0, 0, false, false);
+    } else if (k == 9) {
+      return Op(OP_CRIMSON_REPLACE_ORDER, 0, 1, 0, NextPayload(), 0, false, false);
+    } else if (k == 10) {
+      return Op(OP_CRIMSON_CLOSE_DISPATCH, 0, 1, choose(2) + 1, NextPayload(), 0, false, false);
+    } else if (k == 11) {
+      if (isLossy0) {
+        return Op(OP_INTEROP_LOSSY_COOKIE, 0, 2, 0, 0, 0, false, false);
+      }
+      if (bidir && $) {
+        return Op(OP_CRIMSON_ACCEPT_FAULT_CONNECT, 0, 1, 0, 0, 0, false, false);
+      }
+      return Op(OP_CLASSIC_RESET_SESSION, 0, 1, 0, 0, 0, false, false);
+    } else {
+      return Op(OP_CLASSIC_CLOSE_AND_REAP, 0, 1, 0, 0, 0, false, false);
+    }
+  }
+
+  fun LaunchNextPhase() {
+    var batch: seq[tMsgrOp];
+    var nOps: int;
+    var i: int;
+
+    if (curPhase == 0) {
+      // Phase 0: establish initial connection(s) with randomized lanes/drift/cross-connect
+      if (mode == 0) {
+        batch += (sizeof(batch), Op(OP_CONNECT, 0, 1, choose(2), choose(2), 20, false, $));
+        if (bidir && $) {
+          batch += (sizeof(batch), Op(OP_CONNECT, 1, 0, choose(2), choose(2), 0, false, false));
+        }
+      } else if (mode == 1) {
+        batch += (sizeof(batch), Op(OP_CONNECT, 0, 1, choose(3), choose(3), 0, false, false));
+        if (bidir && $) {
+          batch += (sizeof(batch), Op(OP_CONNECT, 1, 0, choose(3), choose(3), 0, false, false));
+        }
+      } else {
+        if (bidir && $) {
+          batch += (sizeof(batch), Op(OP_CONNECT, 1, 0, choose(3), choose(2), 0, false, false));
+        } else {
+          batch += (sizeof(batch), Op(OP_CONNECT, 0, 1, choose(2), choose(3), 0, false, false));
+        }
+        if ($) {
+          batch += (sizeof(batch), Op(OP_CONNECT, 0, 2, choose(2), choose(3), 0, true, false));
+        }
+      }
+      send net, eMsgrRunPhase, (reply = this, phaseId = curPhase, ops = batch);
+      return;
+    }
+
+    if (phasesLeft <= 0) {
+      return;
+    }
+    phasesLeft = phasesLeft - 1;
+
+    nOps = 2 + choose(3); // 2..4 concurrent chaos ops per phase
+    i = 0;
+    while (i < nOps) {
+      if (mode == 0) {
+        batch += (sizeof(batch), RandClassicOp());
+      } else if (mode == 1) {
+        batch += (sizeof(batch), RandCrimsonOp());
+      } else {
+        batch += (sizeof(batch), RandInteropOp());
+      }
+      i = i + 1;
+    }
+    send net, eMsgrRunPhase, (reply = this, phaseId = curPhase, ops = batch);
+  }
+
+  start state Run {
+    entry (p: (cfg: tMsgrCfg, mode: int, bidir: bool, isLossy0: bool, phases: int)) {
+      net = new MsgrV2Network(p.cfg);
+      mode = p.mode;
+      bidir = p.bidir;
+      isLossy0 = p.isLossy0;
+      phasesLeft = p.phases;
+      curPhase = 0;
+      nextPayload = 5000;
+      LaunchNextPhase();
+    }
+
+    on eMsgrPhaseDone do (donePhaseId: int) {
+      curPhase = curPhase + 1;
+      LaunchNextPhase();
+    }
+  }
+}
+
+machine TestMsgChaosClassic {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      var bidir: bool;
+      bidir = $;
+      if (bidir) {
+        c = MsgrCfgAllFixed(IMPL_CLASSIC, IMPL_CLASSIC, IMPL_CLASSIC,
+                            POL_LOSSLESS_PEER, POL_LOSSLESS_PEER, POL_LOSSLESS_PEER);
+      } else {
+        c = MsgrCfgAllFixed(IMPL_CLASSIC, IMPL_CLASSIC, IMPL_CLASSIC,
+                            POL_LOSSLESS_CLIENT, POL_STATEFUL_SERVER, POL_LOSSLESS_PEER);
+      }
+      new MsgrChaosDriver((cfg = c, mode = 0, bidir = bidir, isLossy0 = false, phases = 3));
+    }
+  }
+}
+
+machine TestMsgChaosCrimson {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      var bidir: bool;
+      bidir = $;
+      if (bidir) {
+        c = MsgrCfgAllFixed(IMPL_CRIMSON, IMPL_CRIMSON, IMPL_CRIMSON,
+                            POL_LOSSLESS_PEER, POL_LOSSLESS_PEER, POL_LOSSLESS_PEER);
+      } else {
+        c = MsgrCfgAllFixed(IMPL_CRIMSON, IMPL_CRIMSON, IMPL_CRIMSON,
+                            POL_LOSSLESS_PEER, POL_STATEFUL_SERVER, POL_LOSSLESS_PEER);
+      }
+      new MsgrChaosDriver((cfg = c, mode = 1, bidir = bidir, isLossy0 = false, phases = 3));
+    }
+  }
+}
+
+machine TestMsgChaosInterop {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      var kind: int;
+      var bidir: bool;
+      var lossy0: bool;
+      kind = choose(3);
+      bidir = false;
+      lossy0 = false;
+      if (kind == 0) {
+        bidir = true;
+        c = MsgrCfgAllFixed(IMPL_CLASSIC, IMPL_CRIMSON, IMPL_CRIMSON,
+                            POL_LOSSLESS_PEER, POL_LOSSLESS_PEER, POL_STATELESS_SERVER);
+      } else if (kind == 1) {
+        c = MsgrCfgAllFixed(IMPL_CLASSIC, IMPL_CRIMSON, IMPL_CRIMSON,
+                            POL_LOSSLESS_CLIENT, POL_STATEFUL_SERVER, POL_STATELESS_SERVER);
+      } else {
+        lossy0 = true;
+        c = MsgrCfgAllFixed(IMPL_CLASSIC, IMPL_CRIMSON, IMPL_CRIMSON,
+                            POL_LOSSY_CLIENT, POL_STATEFUL_SERVER, POL_STATELESS_SERVER);
+      }
+      new MsgrChaosDriver((cfg = c, mode = 2, bidir = bidir, isLossy0 = lossy0, phases = 3));
     }
   }
 }

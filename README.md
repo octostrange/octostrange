@@ -24,7 +24,7 @@ Refinement)** agent (`./octostrange`), post-merge model co-evolution, and a
 risk-gated merge queue to surface data-loss, metadata-corruption, and crash
 futures before code lands.
 
-**12 formal P models** · **49,592 P LOC** · **1,022 verified scenarios** (`677` holds / `345` violated) · **263 `@ceph-anchor`s** · **53 historical replay cases**
+**12 formal P models** · **50,552 P LOC** · **1,031 verified scenarios** (`684` holds / `347` violated) · **324 `@ceph-anchor`s** · **53 historical replay cases**
 
 ## Documentation
 
@@ -71,8 +71,8 @@ See [Quickstart & Usage](docs/quickstart.md) for all CLI subcommands, supported 
 | [`rados_percolator`](rados_percolator/README.md) | RADOS Txn | 26 | Multi-RADOS Percolator + Async Commit / 1PC / `max_ts` failover safety (`cls_percolator`) |
 | [`crimson_seastore_rbm`](crimson_seastore_rbm/README.md) | Crimson | 19 | SeaStore RBM & CBJ power-loss durability, journal headers, NVMe/SPDK VWC, inplace rewrites |
 | [`crimson_osd_pipeline`](crimson_osd_pipeline/README.md) | Crimson | 33 | Crimson OSD Seastar pipeline, OBC locking, replica reads, `pg_committed_to`, OMAP recovery, requeue |
-| [`objecter_client`](objecter_client/README.md) | RADOS Client | 29 | Objecter op/linger/command lifecycles, `SplitOp`, multi-epoch OSDMap, pool EIO/migration, backoffs, cancellation |
-| [`msgr_v2`](msgr_v2/README.md) | Messenger v2 | 37 | Classic `AsyncMessenger` + Crimson `crimson::net` msgr2 protocol, cross-worker/cross-core handoffs, Classic↔Crimson interop |
+| [`objecter_client`](objecter_client/README.md) | RADOS Client | 31 | Objecter op/linger/command lifecycles, `SplitOp`, multi-epoch OSDMap, pool EIO/migration, backoffs, cancellation, P chaos |
+| [`msgr_v2`](msgr_v2/README.md) | Messenger v2 | 44 | Classic `AsyncMessenger` + Crimson `crimson::net` msgr2 protocol, cross-worker/cross-core handoffs, Classic↔Crimson interop |
 
 Full model specifications, P LOC breakdowns, `@ceph-anchor` counts, and shared `common/` components are documented in [docs/models.md](docs/models.md).
 
