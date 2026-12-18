@@ -18,19 +18,19 @@ or power loss hits an NVMe drive mid-journal wrap.
 
 **OctoStrange** pairs formal [P](https://p-org.github.io/P/) models of Ceph
 protocols — across **RGW**, **CephFS**, **Classic OSD**, **Crimson/SeaStore**,
-and **Multi-RADOS Percolator** — with a PR triage CLI, deterministic
+**Objecter**, **Messenger v2**, and **Multi-RADOS Percolator** — with a PR triage CLI, deterministic
 `SyncPoint` latches, a closed-loop **CEGAR (Counterexample-Guided Abstraction
 Refinement)** agent (`./octostrange`), post-merge model co-evolution, and a
 risk-gated merge queue to surface data-loss, metadata-corruption, and crash
 futures before code lands.
 
-**10 formal P models** · **37,926 P LOC** · **956 verified scenarios** (`643` holds / `313` violated) · **194 `@ceph-anchor`s** · **53 historical replay cases**
+**12 formal P models** · **49,592 P LOC** · **1,022 verified scenarios** (`677` holds / `345` violated) · **263 `@ceph-anchor`s** · **53 historical replay cases**
 
 ## Documentation
 
 | Guide | Contents |
 |---|---|
-| **[Models](docs/models.md)** | Catalog of all 10 formal P models, properties, scenario counts, shared `common/` components, and `classifier.yaml` risk domains |
+| **[Models](docs/models.md)** | Catalog of all 12 formal P models, properties, scenario counts, shared `common/` components, and `classifier.yaml` risk domains |
 | **[Quickstart & Usage](docs/quickstart.md)** | Prerequisites, running P models (`run.sh` / `deep.sh` / `./octostrange`), PR triage, CEGAR agent backends, `vstart` + `SyncPoint` helpers, post-merge sync, and merge queue |
 | **[Methodology & Techniques](docs/methodology.md)** | Paired regression witnesses, Smithy/statechart specs, CEGAR loop, deterministic `SyncPoint` soundness gate, post-merge co-evolution, risk-gated merge queue, and empirical replay/blinded results |
 | **[Found Issues](docs/found-issues.md)** | Upstream Ceph bugs, PR-review findings, and protocol defects surfaced across all models, with dedicated **Tracker** and **PR** columns |
@@ -47,7 +47,7 @@ dotnet tool install --global P
 # Run a model against its expect.txt (default: 20,000 PCT-3 schedules)
 ./run.sh rgw_olh 20000 16
 
-# Verify zero P -tc prefix collisions and expect.txt coverage across all 10 models
+# Verify zero P -tc prefix collisions and expect.txt coverage across all 12 models
 ./octostrange check-names
 
 # Triage an upstream Ceph PR or run the closed-loop CEGAR agent
@@ -71,6 +71,8 @@ See [Quickstart & Usage](docs/quickstart.md) for all CLI subcommands, supported 
 | [`rados_percolator`](rados_percolator/README.md) | RADOS Txn | 26 | Multi-RADOS Percolator + Async Commit / 1PC / `max_ts` failover safety (`cls_percolator`) |
 | [`crimson_seastore_rbm`](crimson_seastore_rbm/README.md) | Crimson | 19 | SeaStore RBM & CBJ power-loss durability, journal headers, NVMe/SPDK VWC, inplace rewrites |
 | [`crimson_osd_pipeline`](crimson_osd_pipeline/README.md) | Crimson | 33 | Crimson OSD Seastar pipeline, OBC locking, replica reads, `pg_committed_to`, OMAP recovery, requeue |
+| [`objecter_client`](objecter_client/README.md) | RADOS Client | 29 | Objecter op/linger/command lifecycles, `SplitOp`, multi-epoch OSDMap, pool EIO/migration, backoffs, cancellation |
+| [`msgr_v2`](msgr_v2/README.md) | Messenger v2 | 37 | Classic `AsyncMessenger` + Crimson `crimson::net` msgr2 protocol, cross-worker/cross-core handoffs, Classic↔Crimson interop |
 
 Full model specifications, P LOC breakdowns, `@ceph-anchor` counts, and shared `common/` components are documented in [docs/models.md](docs/models.md).
 

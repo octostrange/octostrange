@@ -104,3 +104,15 @@ models:
     synced_at: "2026-12-17T20:55:00Z"
     promoted_prs: []
     known_regressions: []
+
+  objecter_client:
+    synced_commit: 270313dc217a6254bfa06d68d50513edf42cf472
+    synced_at: "2026-12-18T02:10:00Z"
+    promoted_prs: []
+    known_regressions: []
+
+  msgr_v2:
+    synced_commit: 270313dc217a6254bfa06d68d50513edf42cf472
+    synced_at: "2026-12-18T02:10:00Z"
+    promoted_prs: []
+    known_regressions: []

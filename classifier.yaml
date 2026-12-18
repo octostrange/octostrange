@@ -510,6 +510,86 @@ domains:
     injection_hooks: []
     sibling_rules: []
 
+  objecter_client:
+    risk: critical
+    description: "RADOS Objecter op/linger/command lifecycles, SplitOp relock & assembly, OSDMap multi-epoch scans, pool EIO/migration watermarks, MOSDBackoff priority/pause races, and cancellation"
+    files:
+      - "src/osdc/Objecter.cc"
+      - "src/osdc/Objecter.h"
+      - "src/osdc/SplitOp.cc"
+      - "src/osdc/SplitOp.h"
+      - "src/common/ceph_timer.h"
+    symbols:
+      - "_op_submit"
+      - "_finish_op"
+      - "handle_osd_op_reply"
+      - "handle_osd_map"
+      - "_scan_requests"
+      - "handle_osd_backoff"
+      - "_take_inflight_slot"
+      - "subsystem_cancel"
+      - "op_cancel_writes"
+      - "op_cancellation"
+      - "_linger_submit"
+      - "_linger_reconnect"
+      - "_linger_commit"
+      - "_linger_cancel"
+      - "_check_op_pool_eio"
+      - "_check_linger_pool_eio"
+      - "ECSplitOp"
+      - "op_post_split_op_complete"
+      - "submit_command"
+    models:
+      - name: objecter_client
+        prefixes: ["tcObj"]
+    injection_hooks: []
+    sibling_rules: []
+
+  msgr_v2:
+    risk: critical
+    description: "Classic AsyncMessenger v2 (ProtocolV2/AsyncConnection/AsyncMessenger) and Crimson Seastar Messenger v2 (ProtocolV2/IOHandler/SocketMessenger/FrameAssemblerV2) session state machine, cross-worker/cross-core handoffs, and Classic<->Crimson interop"
+    files:
+      - "src/msg/async/ProtocolV2.cc"
+      - "src/msg/async/ProtocolV2.h"
+      - "src/msg/async/AsyncConnection.cc"
+      - "src/msg/async/AsyncConnection.h"
+      - "src/msg/async/AsyncMessenger.cc"
+      - "src/msg/async/AsyncMessenger.h"
+      - "src/crimson/net/ProtocolV2.cc"
+      - "src/crimson/net/ProtocolV2.h"
+      - "src/crimson/net/io_handler.cc"
+      - "src/crimson/net/io_handler.h"
+      - "src/crimson/net/SocketConnection.cc"
+      - "src/crimson/net/SocketMessenger.cc"
+      - "src/crimson/net/SocketMessenger.h"
+      - "src/crimson/net/FrameAssemblerV2.cc"
+      - "src/crimson/net/Socket.cc"
+    symbols:
+      - "handle_reconnect"
+      - "reuse_connection"
+      - "reset_recv_state"
+      - "discard_requeued_up_to"
+      - "handle_session_reset"
+      - "handle_message_ack"
+      - "handle_server_ident"
+      - "send_server_ident"
+      - "send_keepalive"
+      - "reap_dead"
+      - "to_new_sid"
+      - "cleanup_prv_shard"
+      - "do_set_io_state"
+      - "trigger_replacing"
+      - "notify_out_fault"
+      - "wait_io_exit_dispatching"
+      - "do_out_dispatch"
+      - "shutdown_socket"
+      - "replace_shutdown_socket"
+    models:
+      - name: msgr_v2
+        prefixes: ["tcMsg"]
+    injection_hooks: []
+    sibling_rules: []
+
 sibling_rules:
   null_instance_ctx_copy:
     severity: high

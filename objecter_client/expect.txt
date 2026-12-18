@@ -1,0 +1,31 @@
+# Expected results for objecter_client (ceph/ceph main @ 270313dc217a6254bfa06d68d50513edf42cf472)
+# 14 paired Main (violated) / Fix (holds) scenarios + 1 combined all-fixed stress test = 29 test cases.
+tcObjFinishMapCheckRaceMain        violated finish_op check_latest_map_ops.find raced
+tcObjFinishMapCheckRaceFix         holds
+tcObjInflightUnderflowMain         violated num_in_flight
+tcObjInflightUnderflowFix          holds
+tcObjSubsysCancelCrashMain         violated subsystem_cancel
+tcObjSubsysCancelCrashFix          holds
+tcObjSplitAssembleRaceMain         violated ECSplitOp::assemble_buffer_read
+tcObjSplitAssembleRaceFix          holds
+tcObjSplitCreateRelockMain         violated SplitOp::create
+tcObjSplitCreateRelockFix          holds
+tcObjMultiEpochLingerMain          violated need_resend_linger
+tcObjMultiEpochLingerFix           holds
+tcObjLingerEioNullMain             violated linger_pool_eio
+tcObjLingerEioNullFix              holds
+tcObjPoolEioMapCheckMain           violated pool_eio_map_check
+tcObjPoolEioMapCheckFix            holds
+tcObjBackoffBypassPauseMain        violated handle_osd_backoff UNBLOCK bypassed op->target.paused
+tcObjBackoffBypassPauseFix         holds
+tcObjBackoffPrioInvertMain         violated backoff ACK_BLOCK priority inversion
+tcObjBackoffPrioInvertFix          holds
+tcObjLingerReconnectMain           violated linger_reconnect
+tcObjLingerReconnectFix            holds
+tcObjMigrationRelockMain           violated migration redirect ceph_assert(found)
+tcObjMigrationRelockFix            holds
+tcObjTimerRawPtrUafMain            violated timer_raw_ptr_uaf
+tcObjTimerRawPtrUafFix             holds
+tcObjAsioCancelSuccessMain         violated asio_cancel_success
+tcObjAsioCancelSuccessFix          holds
+tcObjAllFixedStress                holds

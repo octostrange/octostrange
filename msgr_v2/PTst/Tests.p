@@ -1,0 +1,947 @@
+// Test drivers and paired Main vs Fix scenarios for Classic AsyncMessenger v2,
+// Crimson Seastar Messenger v2, and Classic <-> Crimson msgr2 interop.
+
+machine MsgrDriver {
+  var net: MsgrV2Network;
+  var phases: seq[seq[tMsgrOp]];
+  var curPhase: int;
+
+  fun LaunchPhase() {
+    if (curPhase >= sizeof(phases)) {
+      return;
+    }
+    send net, eMsgrRunPhase, (reply = this, phaseId = curPhase, ops = phases[curPhase]);
+  }
+
+  start state Run {
+    entry (p: (cfg: tMsgrCfg, script: seq[seq[tMsgrOp]])) {
+      net = new MsgrV2Network(p.cfg);
+      phases = p.script;
+      curPhase = 0;
+      LaunchPhase();
+    }
+
+    on eMsgrPhaseDone do (donePhaseId: int) {
+      curPhase = curPhase + 1;
+      LaunchPhase();
+    }
+  }
+}
+
+fun MsgrCfgAllFixed(
+  i0: tPeerImpl, i1: tPeerImpl, i2: tPeerImpl,
+  p0: tMsgrPolicy, p1: tMsgrPolicy, p2: tMsgrPolicy
+): tMsgrCfg {
+  return (
+    impl0 = i0,
+    impl1 = i1,
+    impl2 = i2,
+    pol0 = p0,
+    pol1 = p1,
+    pol2 = p2,
+    fixClassicServerCookie = true,
+    fixClassicReuseMetaWipe = true,
+    fixClassicCenterAffinity = true,
+    fixClassicLosslessSeq = true,
+    fixClassicOldMsgWedge = true,
+    fixClassicKeepaliveLost = true,
+    fixClassicAcceptUnreg = true,
+    fixClassicWriteRaceUaf = true,
+    fixClassicAddrDrift = true,
+    fixCrimsonShardCleanup = true,
+    fixCrimsonProtoConn = true,
+    fixCrimsonSockShutdown = true,
+    fixCrimsonMarkDownRace = true,
+    fixCrimsonStaleFault = true,
+    fixCrimsonReplaceOrder = true,
+    fixCrimsonCloseDispatch = true,
+    fixInteropLossyCookie = true,
+    fixSharedStaleCsWait = true
+  );
+}
+
+fun Op(
+  kind: tMsgrOpKind, peer: int, targetPeer: int,
+  a1: int, a2: int, a3: int, f1: bool, f2: bool
+): tMsgrOp {
+  return (
+    kind = kind,
+    peer = peer,
+    targetPeer = targetPeer,
+    arg1 = a1,
+    arg2 = a2,
+    arg3 = a3,
+    flag1 = f1,
+    flag2 = f2
+  );
+}
+
+fun P1(a: tMsgrOp): seq[tMsgrOp] {
+  var s: seq[tMsgrOp];
+  s += (0, a);
+  return s;
+}
+
+fun P2(a: tMsgrOp, b: tMsgrOp): seq[tMsgrOp] {
+  var s: seq[tMsgrOp];
+  s += (0, a);
+  s += (1, b);
+  return s;
+}
+
+fun P3(a: tMsgrOp, b: tMsgrOp, c: tMsgrOp): seq[tMsgrOp] {
+  var s: seq[tMsgrOp];
+  s += (0, a);
+  s += (1, b);
+  s += (2, c);
+  return s;
+}
+
+fun P4(a: tMsgrOp, b: tMsgrOp, c: tMsgrOp, d: tMsgrOp): seq[tMsgrOp] {
+  var s: seq[tMsgrOp];
+  s += (0, a);
+  s += (1, b);
+  s += (2, c);
+  s += (3, d);
+  return s;
+}
+
+fun P5(a: tMsgrOp, b: tMsgrOp, c: tMsgrOp, d: tMsgrOp, e: tMsgrOp): seq[tMsgrOp] {
+  var s: seq[tMsgrOp];
+  s += (0, a);
+  s += (1, b);
+  s += (2, c);
+  s += (3, d);
+  s += (4, e);
+  return s;
+}
+
+// ============================================================================
+// 1. Classic: handle_reconnect() never validates server_cookie (ProtocolV2.cc:2614-2636)
+// ============================================================================
+fun ScriptClassicServerCookie(): seq[seq[tMsgrOp]] {
+  var sc: seq[seq[tMsgrOp]];
+  // Phase 0: establish session (cc=C1, sc=S1) and deliver msg 1 (out_seq=1, in_seq=1)
+  sc += (sizeof(sc), P2(
+    Op(OP_CONNECT, 0, 1, 0, 0, 0, false, false),
+    Op(OP_SEND_MSG, 0, 1, 0, 101, 0, false, false)
+  ));
+  // Phase 1: B accepts CLIENT_IDENT(C1) rotating to sc=S2, in_seq=0, but SERVER_IDENT(S2) drops
+  sc += (sizeof(sc), P1(
+    Op(OP_FORCE_SERVER_COOKIE_DESYNC, 0, 1, 0, 0, 0, false, false)
+  ));
+  // Phase 2: A sends msg 2 on old socket -> faults, requeues msg 2, reconnects with stale sc=S1!
+  sc += (sizeof(sc), P1(
+    Op(OP_SEND_MSG, 0, 1, 0, 102, 0, false, false)
+  ));
+  return sc;
+}
+
+machine TestMsgClassicServerCookieMain {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CLASSIC, IMPL_CLASSIC, IMPL_CLASSIC,
+                          POL_LOSSLESS_PEER, POL_LOSSLESS_PEER, POL_LOSSLESS_PEER);
+      c.fixClassicServerCookie = false;
+      new MsgrDriver((cfg = c, script = ScriptClassicServerCookie()));
+    }
+  }
+}
+
+machine TestMsgClassicServerCookieFix {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CLASSIC, IMPL_CLASSIC, IMPL_CLASSIC,
+                          POL_LOSSLESS_PEER, POL_LOSSLESS_PEER, POL_LOSSLESS_PEER);
+      new MsgrDriver((cfg = c, script = ScriptClassicServerCookie()));
+    }
+  }
+}
+
+// ============================================================================
+// 2. Classic: Cross-worker reuse_connection() wipes auth_meta/comp_meta (ProtocolV2.cc:262-282,2842,2863-2864)
+// ============================================================================
+fun ScriptClassicReuseMetaWipe(): seq[seq[tMsgrOp]] {
+  var sc: seq[seq[tMsgrOp]];
+  // Phase 0: B accepts existing conn on Worker 0
+  sc += (sizeof(sc), P1(
+    Op(OP_CONNECT, 0, 1, 0, 0, 0, false, false)
+  ));
+  // Phase 1: A reconnects/replaces, accepted by B on Worker 1 with fresh auth/comp metadata!
+  sc += (sizeof(sc), P1(
+    Op(OP_FORCE_REPLACE_CONN, 0, 1, 0, 1, 0, false, false)
+  ));
+  return sc;
+}
+
+machine TestMsgClassicReuseMetaWipeMain {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CLASSIC, IMPL_CLASSIC, IMPL_CLASSIC,
+                          POL_LOSSLESS_PEER, POL_LOSSLESS_PEER, POL_LOSSLESS_PEER);
+      c.fixClassicReuseMetaWipe = false;
+      new MsgrDriver((cfg = c, script = ScriptClassicReuseMetaWipe()));
+    }
+  }
+}
+
+machine TestMsgClassicReuseMetaWipeFix {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CLASSIC, IMPL_CLASSIC, IMPL_CLASSIC,
+                          POL_LOSSLESS_PEER, POL_LOSSLESS_PEER, POL_LOSSLESS_PEER);
+      new MsgrDriver((cfg = c, script = ScriptClassicReuseMetaWipe()));
+    }
+  }
+}
+
+// ============================================================================
+// 3. Classic: send_keepalive()/shutdown() center affinity violation during replace
+// ============================================================================
+fun ScriptClassicCenterAffinity(): seq[seq[tMsgrOp]] {
+  var sc: seq[seq[tMsgrOp]];
+  // Phase 0: B accepts existing conn on Worker 0
+  sc += (sizeof(sc), P1(
+    Op(OP_CONNECT, 0, 1, 0, 0, 0, false, false)
+  ));
+  // Phase 1: Cross-worker replace (Worker 0 -> Worker 1) racing send_keepalive() & shutdown() on B!
+  sc += (sizeof(sc), P3(
+    Op(OP_FORCE_REPLACE_CONN, 0, 1, 0, 1, 0, false, false),
+    Op(OP_SEND_KEEPALIVE, 1, 0, 0, 0, 0, false, false),
+    Op(OP_CLASSIC_SHUTDOWN, 1, 0, 0, 0, 0, false, false)
+  ));
+  return sc;
+}
+
+machine TestMsgClassicCenterAffinityMain {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CLASSIC, IMPL_CLASSIC, IMPL_CLASSIC,
+                          POL_LOSSLESS_PEER, POL_LOSSLESS_PEER, POL_LOSSLESS_PEER);
+      c.fixClassicCenterAffinity = false;
+      new MsgrDriver((cfg = c, script = ScriptClassicCenterAffinity()));
+    }
+  }
+}
+
+machine TestMsgClassicCenterAffinityFix {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CLASSIC, IMPL_CLASSIC, IMPL_CLASSIC,
+                          POL_LOSSLESS_PEER, POL_LOSSLESS_PEER, POL_LOSSLESS_PEER);
+      new MsgrDriver((cfg = c, script = ScriptClassicCenterAffinity()));
+    }
+  }
+}
+
+// ============================================================================
+// 4. Classic: lossless_peer discard_requeued_up_to(out_seq, 0) & handle_session_reset(false)
+// ============================================================================
+fun ScriptClassicLosslessSeq(): seq[seq[tMsgrOp]] {
+  var sc: seq[seq[tMsgrOp]];
+  // Phase 0: establish lossless_peer session and exchange seq=1 both ways
+  sc += (sizeof(sc), P3(
+    Op(OP_CONNECT, 0, 1, 0, 0, 0, false, false),
+    Op(OP_SEND_MSG, 0, 1, 0, 401, 0, false, false),
+    Op(OP_SEND_MSG, 1, 0, 0, 402, 0, false, false)
+  ));
+  // Phase 1: B sends msg 404 (seq=2 in sent) concurrently with A restarting (fresh CLIENT_IDENT)!
+  // Under resetcheck=false, B requeues 404 into out_queue[HIGHEST] and calls discard_requeued_up_to(out_seq, 0)
+  sc += (sizeof(sc), P2(
+    Op(OP_SEND_MSG, 1, 0, 0, 404, 0, false, false),
+    Op(OP_FORCE_REPLACE_CONN, 0, 1, 0, 0, 0, true, false)
+  ));
+  return sc;
+}
+
+machine TestMsgClassicLosslessSeqMain {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CLASSIC, IMPL_CLASSIC, IMPL_CLASSIC,
+                          POL_LOSSLESS_PEER, POL_LOSSLESS_PEER, POL_LOSSLESS_PEER);
+      c.fixClassicLosslessSeq = false;
+      new MsgrDriver((cfg = c, script = ScriptClassicLosslessSeq()));
+    }
+  }
+}
+
+machine TestMsgClassicLosslessSeqFix {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CLASSIC, IMPL_CLASSIC, IMPL_CLASSIC,
+                          POL_LOSSLESS_PEER, POL_LOSSLESS_PEER, POL_LOSSLESS_PEER);
+      new MsgrDriver((cfg = c, script = ScriptClassicLosslessSeq()));
+    }
+  }
+}
+
+// ============================================================================
+// 5. Classic: Old/duplicate MESSAGE wedges RX in READ_MESSAGE_COMPLETE & leaks throttler
+// ============================================================================
+fun ScriptClassicOldMsgWedge(): seq[seq[tMsgrOp]] {
+  var sc: seq[seq[tMsgrOp]];
+  sc += (sizeof(sc), P2(
+    Op(OP_CONNECT, 0, 1, 0, 0, 0, false, false),
+    Op(OP_SEND_MSG, 0, 1, 0, 500, 0, false, false)
+  ));
+  // Deliver duplicate seq=1 (<= in_seq=1) followed by fresh valid seq=2
+  sc += (sizeof(sc), P2(
+    Op(OP_INJECT_OLD_MSG_DUP, 0, 1, 1, 2, 0, false, false),
+    Op(OP_CHECK_QUIESCE_LIVENESS, 1, 0, 2, 2, 0, false, false)
+  ));
+  return sc;
+}
+
+machine TestMsgClassicOldMsgWedgeMain {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CLASSIC, IMPL_CLASSIC, IMPL_CLASSIC,
+                          POL_LOSSLESS_PEER, POL_LOSSLESS_PEER, POL_LOSSLESS_PEER);
+      c.fixClassicOldMsgWedge = false;
+      new MsgrDriver((cfg = c, script = ScriptClassicOldMsgWedge()));
+    }
+  }
+}
+
+machine TestMsgClassicOldMsgWedgeFix {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CLASSIC, IMPL_CLASSIC, IMPL_CLASSIC,
+                          POL_LOSSLESS_PEER, POL_LOSSLESS_PEER, POL_LOSSLESS_PEER);
+      new MsgrDriver((cfg = c, script = ScriptClassicOldMsgWedge()));
+    }
+  }
+}
+
+// ============================================================================
+// 6. Classic: is_queued() and ready() ignore keepalive -> stalled in STANDBY
+// ============================================================================
+fun ScriptClassicKeepaliveLost(): seq[seq[tMsgrOp]] {
+  var sc: seq[seq[tMsgrOp]];
+  sc += (sizeof(sc), P1(
+    Op(OP_CONNECT, 0, 1, 0, 0, 0, false, false)
+  ));
+  // Fault idle session so Peer 0 enters STANDBY
+  sc += (sizeof(sc), P1(
+    Op(OP_INJECT_FAULT, 0, 1, 0, 0, 0, true, false)
+  ));
+  // Send keepalive from STANDBY and verify KEEPALIVE2_ACK is received
+  sc += (sizeof(sc), P2(
+    Op(OP_SEND_KEEPALIVE, 0, 1, 0, 0, 0, false, false),
+    Op(OP_CHECK_QUIESCE_LIVENESS, 0, 1, 1, 0, 0, false, false)
+  ));
+  return sc;
+}
+
+machine TestMsgClassicKeepaliveLostMain {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CLASSIC, IMPL_CLASSIC, IMPL_CLASSIC,
+                          POL_LOSSLESS_PEER, POL_LOSSLESS_PEER, POL_LOSSLESS_PEER);
+      c.fixClassicKeepaliveLost = false;
+      new MsgrDriver((cfg = c, script = ScriptClassicKeepaliveLost()));
+    }
+  }
+}
+
+machine TestMsgClassicKeepaliveLostFix {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CLASSIC, IMPL_CLASSIC, IMPL_CLASSIC,
+                          POL_LOSSLESS_PEER, POL_LOSSLESS_PEER, POL_LOSSLESS_PEER);
+      new MsgrDriver((cfg = c, script = ScriptClassicKeepaliveLost()));
+    }
+  }
+}
+
+// ============================================================================
+// 7. Classic: Unlocked accept_conn() window unregisters live replacing conn (state == NONE)
+// ============================================================================
+fun ScriptClassicAcceptUnreg(): seq[seq[tMsgrOp]] {
+  var sc: seq[seq[tMsgrOp]];
+  // Two concurrent incoming CLIENT_IDENT connections from Peer 0 to Peer 1 on Workers 0 & 1!
+  sc += (sizeof(sc), P2(
+    Op(OP_CONNECT, 0, 1, 0, 0, 0, false, false),
+    Op(OP_CONNECT, 0, 1, 1, 1, 0, true, false)
+  ));
+  return sc;
+}
+
+machine TestMsgClassicAcceptUnregMain {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CLASSIC, IMPL_CLASSIC, IMPL_CLASSIC,
+                          POL_LOSSLESS_PEER, POL_LOSSLESS_PEER, POL_LOSSLESS_PEER);
+      c.fixClassicAcceptUnreg = false;
+      new MsgrDriver((cfg = c, script = ScriptClassicAcceptUnreg()));
+    }
+  }
+}
+
+machine TestMsgClassicAcceptUnregFix {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CLASSIC, IMPL_CLASSIC, IMPL_CLASSIC,
+                          POL_LOSSLESS_PEER, POL_LOSSLESS_PEER, POL_LOSSLESS_PEER);
+      new MsgrDriver((cfg = c, script = ScriptClassicAcceptUnreg()));
+    }
+  }
+}
+
+// ============================================================================
+// 8. Classic: write_message m->put() UAF, unlocked outgoing_bl race, ack cap, STATE_SHUTTING_DOWN
+// ============================================================================
+fun ScriptClassicWriteRaceUaf(): seq[seq[tMsgrOp]] {
+  var sc: seq[seq[tMsgrOp]];
+  sc += (sizeof(sc), P1(
+    Op(OP_CONNECT, 0, 1, 0, 0, 0, false, false)
+  ));
+  // Concurrent TxHandlerError send + unlocked write_event vs reset_session
+  sc += (sizeof(sc), P3(
+    Op(OP_SEND_MSG, 0, 1, 0, 801, 0, false, false),
+    Op(OP_CLASSIC_TX_ERROR_SEND, 0, 1, 0, 802, 0, false, false),
+    Op(OP_CLASSIC_RESET_SESSION, 0, 1, 0, 0, 0, false, false)
+  ));
+  // Re-establish clean session and test 3-msg batch ACK (> max_pending=2) + graceful shutdown
+  sc += (sizeof(sc), P5(
+    Op(OP_SEND_MSG, 0, 1, 0, 805, 0, false, false),
+    Op(OP_SEND_MSG, 0, 1, 0, 806, 0, false, false),
+    Op(OP_SEND_MSG, 0, 1, 0, 807, 0, false, false),
+    Op(OP_CLASSIC_SHUTDOWN, 0, 1, 0, 0, 0, false, false),
+    Op(OP_CHECK_QUIESCE_LIVENESS, 0, 1, 3, 0, 0, false, false)
+  ));
+  return sc;
+}
+
+machine TestMsgClassicWriteRaceUafMain {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CLASSIC, IMPL_CLASSIC, IMPL_CLASSIC,
+                          POL_LOSSLESS_PEER, POL_LOSSLESS_PEER, POL_LOSSLESS_PEER);
+      c.fixClassicWriteRaceUaf = false;
+      new MsgrDriver((cfg = c, script = ScriptClassicWriteRaceUaf()));
+    }
+  }
+}
+
+machine TestMsgClassicWriteRaceUafFix {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CLASSIC, IMPL_CLASSIC, IMPL_CLASSIC,
+                          POL_LOSSLESS_PEER, POL_LOSSLESS_PEER, POL_LOSSLESS_PEER);
+      new MsgrDriver((cfg = c, script = ScriptClassicWriteRaceUaf()));
+    }
+  }
+}
+
+// ============================================================================
+// 9. Classic: peer_addrs subset->full drift leaks zombie CLOSED conn in conns after reap_dead()
+// ============================================================================
+fun ScriptClassicAddrDrift(): seq[seq[tMsgrOp]] {
+  var sc: seq[seq[tMsgrOp]];
+  // Connect using subset addr (20); Peer 1 advertises full addr (21) in SERVER_IDENT (flag2=true)
+  sc += (sizeof(sc), P1(
+    Op(OP_CONNECT, 0, 1, 0, 0, 20, false, true)
+  ));
+  // Close + unregister + reap_dead() on Peer 0
+  sc += (sizeof(sc), P1(
+    Op(OP_CLASSIC_CLOSE_AND_REAP, 0, 1, 0, 0, 0, false, false)
+  ));
+  // Lookup & send to subset addr (20) -> zombie CLOSED conn in Main; fresh conn in Fix!
+  sc += (sizeof(sc), P2(
+    Op(OP_SEND_MSG, 0, 1, 0, 901, 20, false, false),
+    Op(OP_CHECK_QUIESCE_LIVENESS, 1, 0, 4, 901, 0, false, false)
+  ));
+  return sc;
+}
+
+machine TestMsgClassicAddrDriftMain {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CLASSIC, IMPL_CLASSIC, IMPL_CLASSIC,
+                          POL_LOSSLESS_CLIENT, POL_STATEFUL_SERVER, POL_LOSSLESS_PEER);
+      c.fixClassicAddrDrift = false;
+      new MsgrDriver((cfg = c, script = ScriptClassicAddrDrift()));
+    }
+  }
+}
+
+machine TestMsgClassicAddrDriftFix {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CLASSIC, IMPL_CLASSIC, IMPL_CLASSIC,
+                          POL_LOSSLESS_CLIENT, POL_STATEFUL_SERVER, POL_LOSSLESS_PEER);
+      new MsgrDriver((cfg = c, script = ScriptClassicAddrDrift()));
+    }
+  }
+}
+
+// ============================================================================
+// 10. Crimson: to_new_sid() background cleanup_prv_shard() aborts on back-to-back migration
+// ============================================================================
+fun ScriptCrimsonShardCleanup(): seq[seq[tMsgrOp]] {
+  var sc: seq[seq[tMsgrOp]];
+  // Phase 0: initial connection on Crimson Peer 1 shard 0
+  sc += (sizeof(sc), P1(
+    Op(OP_CONNECT, 0, 1, 0, 0, 0, false, false)
+  ));
+  // Phase 1: rapid back-to-back migrations 0 -> 1 -> 2
+  sc += (sizeof(sc), P1(
+    Op(OP_CRIMSON_SHARD_SWITCH_PAIR, 0, 1, 0, 0, 0, false, false)
+  ));
+  return sc;
+}
+
+machine TestMsgCrimsonShardCleanupMain {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CRIMSON, IMPL_CRIMSON, IMPL_CRIMSON,
+                          POL_LOSSLESS_PEER, POL_STATEFUL_SERVER, POL_LOSSLESS_PEER);
+      c.fixCrimsonShardCleanup = false;
+      new MsgrDriver((cfg = c, script = ScriptCrimsonShardCleanup()));
+    }
+  }
+}
+
+machine TestMsgCrimsonShardCleanupFix {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CRIMSON, IMPL_CRIMSON, IMPL_CRIMSON,
+                          POL_LOSSLESS_PEER, POL_STATEFUL_SERVER, POL_LOSSLESS_PEER);
+      new MsgrDriver((cfg = c, script = ScriptCrimsonShardCleanup()));
+    }
+  }
+}
+
+// ============================================================================
+// 11. Crimson: dispatch_accept sets protocol_is_connected=true in delay; fault -> dispatch_connect aborts
+// ============================================================================
+fun ScriptCrimsonProtoConn(): seq[seq[tMsgrOp]] {
+  var sc: seq[seq[tMsgrOp]];
+  sc += (sizeof(sc), P1(
+    Op(OP_CRIMSON_ACCEPT_FAULT_CONNECT, 0, 1, 0, 0, 0, false, false)
+  ));
+  return sc;
+}
+
+machine TestMsgCrimsonProtoConnMain {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CLASSIC, IMPL_CRIMSON, IMPL_CRIMSON,
+                          POL_LOSSLESS_PEER, POL_LOSSLESS_PEER, POL_LOSSLESS_PEER);
+      c.fixCrimsonProtoConn = false;
+      new MsgrDriver((cfg = c, script = ScriptCrimsonProtoConn()));
+    }
+  }
+}
+
+machine TestMsgCrimsonProtoConnFix {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CLASSIC, IMPL_CRIMSON, IMPL_CRIMSON,
+                          POL_LOSSLESS_PEER, POL_LOSSLESS_PEER, POL_LOSSLESS_PEER);
+      new MsgrDriver((cfg = c, script = ScriptCrimsonProtoConn()));
+    }
+  }
+}
+
+// ============================================================================
+// 12. Crimson: shutdown_socket<true>[this] race & mover.socket->close() on msgr_sid
+// ============================================================================
+fun ScriptCrimsonSockShutdown(): seq[seq[tMsgrOp]] {
+  var sc: seq[seq[tMsgrOp]];
+  // Phase 0: Establish session cleanly on shard 1
+  sc += (sizeof(sc), P1(
+    Op(OP_CONNECT, 0, 1, 0, 1, 0, false, false)
+  ));
+  // Phase 1: Shard-2 replace racing concurrent mark_down -> CLOSING (mover.socket->close on msgr_sid)
+  sc += (sizeof(sc), P1(
+    Op(OP_CRIMSON_SOCK_SHUTDOWN_RACE, 0, 1, 0, 0, 0, true, false)
+  ));
+  return sc;
+}
+
+machine TestMsgCrimsonSockShutdownMain {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CRIMSON, IMPL_CRIMSON, IMPL_CRIMSON,
+                          POL_LOSSLESS_PEER, POL_STATEFUL_SERVER, POL_LOSSLESS_PEER);
+      c.fixCrimsonSockShutdown = false;
+      new MsgrDriver((cfg = c, script = ScriptCrimsonSockShutdown()));
+    }
+  }
+}
+
+machine TestMsgCrimsonSockShutdownFix {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CRIMSON, IMPL_CRIMSON, IMPL_CRIMSON,
+                          POL_LOSSLESS_PEER, POL_STATEFUL_SERVER, POL_LOSSLESS_PEER);
+      new MsgrDriver((cfg = c, script = ScriptCrimsonSockShutdown()));
+    }
+  }
+}
+
+// ============================================================================
+// 13. Crimson: SocketMessenger::mark_down() races to_new_sid() -> shard assert abort
+// ============================================================================
+fun ScriptCrimsonMarkDownRace(): seq[seq[tMsgrOp]] {
+  var sc: seq[seq[tMsgrOp]];
+  sc += (sizeof(sc), P1(
+    Op(OP_CONNECT, 0, 1, 0, 0, 0, false, false)
+  ));
+  sc += (sizeof(sc), P1(
+    Op(OP_CRIMSON_MARK_DOWN_RACE, 0, 1, 0, 0, 0, false, false)
+  ));
+  return sc;
+}
+
+machine TestMsgCrimsonMarkDownRaceMain {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CRIMSON, IMPL_CRIMSON, IMPL_CRIMSON,
+                          POL_LOSSLESS_PEER, POL_STATEFUL_SERVER, POL_LOSSLESS_PEER);
+      c.fixCrimsonMarkDownRace = false;
+      new MsgrDriver((cfg = c, script = ScriptCrimsonMarkDownRace()));
+    }
+  }
+}
+
+machine TestMsgCrimsonMarkDownRaceFix {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CRIMSON, IMPL_CRIMSON, IMPL_CRIMSON,
+                          POL_LOSSLESS_PEER, POL_STATEFUL_SERVER, POL_LOSSLESS_PEER);
+      new MsgrDriver((cfg = c, script = ScriptCrimsonMarkDownRace()));
+    }
+  }
+}
+
+// ============================================================================
+// 14. Crimson: Unversioned notify_out_fault() on _pending races trigger_replacing() on _completed
+// ============================================================================
+fun ScriptCrimsonStaleFault(): seq[seq[tMsgrOp]] {
+  var sc: seq[seq[tMsgrOp]];
+  // Establish session on shard 1 and advance in_seq = 2
+  sc += (sizeof(sc), P3(
+    Op(OP_CONNECT, 0, 1, 0, 1, 0, false, false),
+    Op(OP_SEND_MSG, 0, 1, 0, 1401, 0, false, false),
+    Op(OP_SEND_MSG, 0, 1, 0, 1402, 0, false, false)
+  ));
+  // Concurrently fault old IOHandler (_pending notify_out_fault) & replace via fresh CLIENT_IDENT (_completed)!
+  sc += (sizeof(sc), P1(
+    Op(OP_CRIMSON_STALE_FAULT_RACE, 0, 1, 0, 0, 0, false, false)
+  ));
+  return sc;
+}
+
+machine TestMsgCrimsonStaleFaultMain {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CRIMSON, IMPL_CRIMSON, IMPL_CRIMSON,
+                          POL_LOSSLESS_PEER, POL_STATEFUL_SERVER, POL_LOSSLESS_PEER);
+      c.fixCrimsonStaleFault = false;
+      new MsgrDriver((cfg = c, script = ScriptCrimsonStaleFault()));
+    }
+  }
+}
+
+machine TestMsgCrimsonStaleFaultFix {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CRIMSON, IMPL_CRIMSON, IMPL_CRIMSON,
+                          POL_LOSSLESS_PEER, POL_STATEFUL_SERVER, POL_LOSSLESS_PEER);
+      new MsgrDriver((cfg = c, script = ScriptCrimsonStaleFault()));
+    }
+  }
+}
+
+// ============================================================================
+// 15. Crimson: trigger_replacing() calls dispatch_accept() before reset_session(true) & feature update
+// ============================================================================
+fun ScriptCrimsonReplaceOrder(): seq[seq[tMsgrOp]] {
+  var sc: seq[seq[tMsgrOp]];
+  sc += (sizeof(sc), P1(
+    Op(OP_CONNECT, 0, 1, 0, 0, 0, false, false)
+  ));
+  // Arm send-inside-ms_handle_accept (payload 1501), replace with new cookie & features=2, verify delivery!
+  sc += (sizeof(sc), P3(
+    Op(OP_CRIMSON_REPLACE_ORDER, 0, 1, 0, 1501, 0, false, false),
+    Op(OP_FORCE_REPLACE_CONN, 0, 1, 0, 1, 2, true, false),
+    Op(OP_CHECK_QUIESCE_LIVENESS, 0, 1, 4, 1501, 0, false, false)
+  ));
+  return sc;
+}
+
+machine TestMsgCrimsonReplaceOrderMain {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CLASSIC, IMPL_CRIMSON, IMPL_CRIMSON,
+                          POL_LOSSLESS_CLIENT, POL_STATEFUL_SERVER, POL_LOSSLESS_PEER);
+      c.fixCrimsonReplaceOrder = false;
+      new MsgrDriver((cfg = c, script = ScriptCrimsonReplaceOrder()));
+    }
+  }
+}
+
+machine TestMsgCrimsonReplaceOrderFix {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CLASSIC, IMPL_CRIMSON, IMPL_CRIMSON,
+                          POL_LOSSLESS_CLIENT, POL_STATEFUL_SERVER, POL_LOSSLESS_PEER);
+      new MsgrDriver((cfg = c, script = ScriptCrimsonReplaceOrder()));
+    }
+  }
+}
+
+// ============================================================================
+// 16. Crimson: wait_io_exit_dispatching vs close_io ms_handle_reset & do_out_dispatch ETIMEDOUT
+// ============================================================================
+fun ScriptCrimsonCloseDispatch(): seq[seq[tMsgrOp]] {
+  var sc: seq[seq[tMsgrOp]];
+  sc += (sizeof(sc), P1(
+    Op(OP_CONNECT, 0, 1, 0, 0, 0, false, false)
+  ));
+  // Concurrent incoming msg (async ms_dispatch) + do_close(reset=true) + ETIMEDOUT on out_dispatch
+  sc += (sizeof(sc), P3(
+    Op(OP_SEND_MSG, 0, 1, 0, 1601, 0, false, false),
+    Op(OP_CRIMSON_CLOSE_DISPATCH, 0, 1, 1, 0, 0, false, false),
+    Op(OP_CRIMSON_CLOSE_DISPATCH, 0, 1, 2, 1602, 0, false, false)
+  ));
+  return sc;
+}
+
+machine TestMsgCrimsonCloseDispatchMain {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CRIMSON, IMPL_CRIMSON, IMPL_CRIMSON,
+                          POL_LOSSLESS_PEER, POL_STATEFUL_SERVER, POL_LOSSLESS_PEER);
+      c.fixCrimsonCloseDispatch = false;
+      new MsgrDriver((cfg = c, script = ScriptCrimsonCloseDispatch()));
+    }
+  }
+}
+
+machine TestMsgCrimsonCloseDispatchFix {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CRIMSON, IMPL_CRIMSON, IMPL_CRIMSON,
+                          POL_LOSSLESS_PEER, POL_STATEFUL_SERVER, POL_LOSSLESS_PEER);
+      new MsgrDriver((cfg = c, script = ScriptCrimsonCloseDispatch()));
+    }
+  }
+}
+
+// ============================================================================
+// 17. Interop: Classic lossy_client (cookie=0) -> Crimson lossless server & stateless_server collision
+// ============================================================================
+fun ScriptInteropLossyCookie(): seq[seq[tMsgrOp]] {
+  var sc: seq[seq[tMsgrOp]];
+  // Peer 0 (Classic lossy_client) connects to Peer 1 (Crimson lossless stateful_server)
+  // AND Peer 2 (Crimson stateless_server with register_lossy_clients=false)
+  sc += (sizeof(sc), P2(
+    Op(OP_CONNECT, 0, 1, 0, 0, 0, false, false),
+    Op(OP_CONNECT, 0, 2, 0, 0, 0, true, false)
+  ));
+  // Second concurrent Classic lossy client connection to Crimson stateless_server (Peer 2)
+  sc += (sizeof(sc), P1(
+    Op(OP_INTEROP_LOSSY_COOKIE, 0, 2, 0, 0, 0, false, false)
+  ));
+  return sc;
+}
+
+machine TestMsgInteropLossyCookieMain {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CLASSIC, IMPL_CRIMSON, IMPL_CRIMSON,
+                          POL_LOSSY_CLIENT, POL_STATEFUL_SERVER, POL_STATELESS_SERVER);
+      c.fixInteropLossyCookie = false;
+      new MsgrDriver((cfg = c, script = ScriptInteropLossyCookie()));
+    }
+  }
+}
+
+machine TestMsgInteropLossyCookieFix {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CLASSIC, IMPL_CRIMSON, IMPL_CRIMSON,
+                          POL_LOSSY_CLIENT, POL_STATEFUL_SERVER, POL_STATELESS_SERVER);
+      new MsgrDriver((cfg = c, script = ScriptInteropLossyCookie()));
+    }
+  }
+}
+
+// ============================================================================
+// 18. Shared Classic <-> Crimson: stale connect_seq after CLIENT_IDENT -> WAIT stall vs STANDBY
+// ============================================================================
+fun ScriptSharedStaleCsWait(): seq[seq[tMsgrOp]] {
+  var sc: seq[seq[tMsgrOp]];
+  // Phase 0: Peer 1 (Crimson lossless_peer, addr=20) connects to Peer 0 (Classic lossless_peer, addr=10)
+  sc += (sizeof(sc), P1(
+    Op(OP_CONNECT, 1, 0, 0, 0, 0, false, false)
+  ));
+  // Phase 1: Fault & reconnect with msg 1801 so both peers advance connect_seq = 1
+  sc += (sizeof(sc), P2(
+    Op(OP_INJECT_FAULT, 1, 0, 0, 0, 0, true, false),
+    Op(OP_SEND_MSG, 1, 0, 0, 1801, 0, false, false)
+  ));
+  // Phase 2: Peer 1 restarts with fresh CLIENT_IDENT (Peer1.cs=0; Peer0.cs stays 1 under Main!)
+  sc += (sizeof(sc), P1(
+    Op(OP_FORCE_REPLACE_CONN, 1, 0, 0, 0, 0, true, false)
+  ));
+  // Phase 3: Fault idle connection -> Peer 0 enters STANDBY (with stale cs=1), Peer 1 enters STANDBY (cs=0)
+  sc += (sizeof(sc), P1(
+    Op(OP_INJECT_FAULT, 1, 0, 0, 0, 0, true, false)
+  ));
+  // Phase 4: Peer 1 sends msg 1802 -> reconnects with cs=1 -> hits WAIT stall on idle STANDBY Peer 0!
+  sc += (sizeof(sc), P2(
+    Op(OP_SEND_MSG, 1, 0, 0, 1802, 0, false, false),
+    Op(OP_CHECK_QUIESCE_LIVENESS, 0, 1, 4, 1802, 0, false, false)
+  ));
+  return sc;
+}
+
+machine TestMsgSharedStaleCsWaitMain {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CLASSIC, IMPL_CRIMSON, IMPL_CLASSIC,
+                          POL_LOSSLESS_PEER, POL_LOSSLESS_PEER, POL_LOSSLESS_PEER);
+      c.fixSharedStaleCsWait = false;
+      new MsgrDriver((cfg = c, script = ScriptSharedStaleCsWait()));
+    }
+  }
+}
+
+machine TestMsgSharedStaleCsWaitFix {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CLASSIC, IMPL_CRIMSON, IMPL_CLASSIC,
+                          POL_LOSSLESS_PEER, POL_LOSSLESS_PEER, POL_LOSSLESS_PEER);
+      new MsgrDriver((cfg = c, script = ScriptSharedStaleCsWait()));
+    }
+  }
+}
+
+// ============================================================================
+// 19. Combined All-Fixed Stress: Classic<->Classic + Crimson<->Crimson + Classic<->Crimson
+// ============================================================================
+machine TestMsgAllFixedStress {
+  start state Init {
+    entry {
+      var cCl: tMsgrCfg;
+      var cCr: tMsgrCfg;
+      var cIn: tMsgrCfg;
+      var scCl: seq[seq[tMsgrOp]];
+      var scCr: seq[seq[tMsgrOp]];
+      var scIn: seq[seq[tMsgrOp]];
+
+      // Topology 1: Classic <-> Classic full stress (workers, replace, keepalive, old msg, addr drift, shutdown)
+      cCl = MsgrCfgAllFixed(IMPL_CLASSIC, IMPL_CLASSIC, IMPL_CLASSIC,
+                            POL_LOSSLESS_PEER, POL_LOSSLESS_PEER, POL_LOSSLESS_PEER);
+      scCl += (sizeof(scCl), P3(
+        Op(OP_CONNECT, 0, 1, 0, 0, 20, false, true),
+        Op(OP_SEND_MSG, 0, 1, 0, 2001, 20, false, false),
+        Op(OP_SEND_MSG, 1, 0, 0, 2002, 0, false, false)
+      ));
+      scCl += (sizeof(scCl), P3(
+        Op(OP_FORCE_REPLACE_CONN, 0, 1, 0, 1, 0, false, false),
+        Op(OP_SEND_KEEPALIVE, 1, 0, 0, 0, 0, false, false),
+        Op(OP_INJECT_OLD_MSG_DUP, 0, 1, 1, 2, 0, false, false)
+      ));
+      scCl += (sizeof(scCl), P3(
+        Op(OP_SEND_MSG, 0, 1, 0, 2003, 0, false, false),
+        Op(OP_CLASSIC_TX_ERROR_SEND, 0, 1, 0, 2004, 0, false, false),
+        Op(OP_CLASSIC_RESET_SESSION, 0, 1, 0, 0, 0, false, false)
+      ));
+      scCl += (sizeof(scCl), P2(
+        Op(OP_INJECT_FAULT, 0, 1, 0, 0, 0, true, false),
+        Op(OP_SEND_KEEPALIVE, 0, 1, 0, 0, 0, false, false)
+      ));
+      scCl += (sizeof(scCl), P2(
+        Op(OP_CLASSIC_CLOSE_AND_REAP, 0, 1, 0, 0, 0, false, false),
+        Op(OP_SEND_MSG, 0, 1, 0, 2005, 20, false, false)
+      ));
+      new MsgrDriver((cfg = cCl, script = scCl));
+
+      // Topology 2: Crimson <-> Crimson full stress (shard switches, stale fault, replace order, mark_down, close)
+      cCr = MsgrCfgAllFixed(IMPL_CRIMSON, IMPL_CRIMSON, IMPL_CRIMSON,
+                            POL_LOSSLESS_PEER, POL_STATEFUL_SERVER, POL_LOSSLESS_PEER);
+      scCr += (sizeof(scCr), P3(
+        Op(OP_CONNECT, 0, 1, 0, 0, 0, false, false),
+        Op(OP_SEND_MSG, 0, 1, 0, 3001, 0, false, false),
+        Op(OP_CRIMSON_SHARD_SWITCH_PAIR, 0, 1, 0, 0, 0, false, false)
+      ));
+      scCr += (sizeof(scCr), P3(
+        Op(OP_CRIMSON_REPLACE_ORDER, 0, 1, 0, 3002, 0, false, false),
+        Op(OP_FORCE_REPLACE_CONN, 0, 1, 0, 1, 2, true, false),
+        Op(OP_CRIMSON_STALE_FAULT_RACE, 0, 1, 0, 0, 0, false, false)
+      ));
+      scCr += (sizeof(scCr), P3(
+        Op(OP_SEND_MSG, 0, 1, 0, 3003, 0, false, false),
+        Op(OP_CRIMSON_CLOSE_DISPATCH, 0, 1, 2, 3004, 0, false, false),
+        Op(OP_CRIMSON_MARK_DOWN_RACE, 0, 1, 0, 0, 0, false, false)
+      ));
+      new MsgrDriver((cfg = cCr, script = scCr));
+
+      // Topology 3: Classic <-> Crimson interop stress (stale cs vs STANDBY + stateless concurrent lossy clients)
+      cIn = MsgrCfgAllFixed(IMPL_CLASSIC, IMPL_CRIMSON, IMPL_CRIMSON,
+                            POL_LOSSLESS_PEER, POL_LOSSLESS_PEER, POL_STATELESS_SERVER);
+      scIn += (sizeof(scIn), P2(
+        Op(OP_CONNECT, 1, 0, 0, 0, 0, false, false),
+        Op(OP_CONNECT, 0, 2, 0, 0, 0, true, false)
+      ));
+      scIn += (sizeof(scIn), P3(
+        Op(OP_INJECT_FAULT, 1, 0, 0, 0, 0, true, false),
+        Op(OP_SEND_MSG, 1, 0, 0, 4001, 0, false, false),
+        Op(OP_INTEROP_LOSSY_COOKIE, 0, 2, 0, 0, 0, false, false)
+      ));
+      scIn += (sizeof(scIn), P1(
+        Op(OP_FORCE_REPLACE_CONN, 1, 0, 0, 0, 0, true, false)
+      ));
+      scIn += (sizeof(scIn), P1(
+        Op(OP_INJECT_FAULT, 1, 0, 0, 0, 0, true, false)
+      ));
+      scIn += (sizeof(scIn), P2(
+        Op(OP_SEND_MSG, 1, 0, 0, 4002, 0, false, false),
+        Op(OP_CHECK_QUIESCE_LIVENESS, 0, 1, 4, 4002, 0, false, false)
+      ));
+      new MsgrDriver((cfg = cIn, script = scIn));
+    }
+  }
+}

@@ -1109,6 +1109,8 @@ class PostMergeSyncAndReplayTests(unittest.TestCase):
             "rados_percolator",
             "crimson_seastore_rbm",
             "crimson_osd_pipeline",
+            "objecter_client",
+            "msgr_v2",
         }
         self.assertEqual(models_with_anchors, expected_models)
         self.assertGreaterEqual(len(anchors), 100)

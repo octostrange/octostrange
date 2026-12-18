@@ -1,0 +1,47 @@
+# Expected results for msgr_v2 (synchronized against upstream ceph/ceph main @ 270313dc217)
+# 18 paired Main/Fix non-security protocol, concurrency, cross-worker/cross-core, and interop defects + 1 combined stress = 37 scenarios.
+
+# Classic AsyncMessenger v2 (9 pairs)
+tcMsgClassicServerCookieMain       violated skipped incoming seq
+tcMsgClassicServerCookieFix        holds
+tcMsgClassicReuseMetaWipeMain      violated cross-worker reuse_connection wiped auth_meta/comp_meta
+tcMsgClassicReuseMetaWipeFix       holds
+tcMsgClassicCenterAffinityMain     violated ceph_assert(center->in_thread()) failed
+tcMsgClassicCenterAffinityFix      holds
+tcMsgClassicLosslessSeqMain        violated skipped incoming seq
+tcMsgClassicLosslessSeqFix         holds
+tcMsgClassicOldMsgWedgeMain        violated RX permanently wedged in READ_MESSAGE_COMPLETE
+tcMsgClassicOldMsgWedgeFix         holds
+tcMsgClassicKeepaliveLostMain      violated send_keepalive() permanently stalled
+tcMsgClassicKeepaliveLostFix       holds
+tcMsgClassicAcceptUnregMain        violated send_server_ident unregistered/faulted live replacing connection
+tcMsgClassicAcceptUnregFix         holds
+tcMsgClassicWriteRaceUafMain       violated Classic write/shutdown hazard:
+tcMsgClassicWriteRaceUafFix        holds
+tcMsgClassicAddrDriftMain          violated _lookup_conn returned dead CLOSED zombie connection
+tcMsgClassicAddrDriftFix           holds
+
+# Crimson Messenger v2 & Cross-Core ProtocolV2 <-> IOHandler (7 pairs)
+tcMsgCrimsonShardCleanupMain       violated ceph_assert_always(maybe_prv_shard_states == nullptr) failed
+tcMsgCrimsonShardCleanupFix        holds
+tcMsgCrimsonProtoConnMain          violated ceph_assert_always(protocol_is_connected == false) failed
+tcMsgCrimsonProtoConnFix           holds
+tcMsgCrimsonSockShutdownMain       violated Crimson socket cross-shard race/abort:
+tcMsgCrimsonSockShutdownFix        holds
+tcMsgCrimsonMarkDownRaceMain       violated ceph_assert_always(this_shard_id == get_shard_id) failed
+tcMsgCrimsonMarkDownRaceFix        holds
+tcMsgCrimsonStaleFaultMain         violated stale notify_out_fault
+tcMsgCrimsonStaleFaultFix          holds
+tcMsgCrimsonReplaceOrderMain       violated trigger_replacing inverted remote_reset/accept order
+tcMsgCrimsonReplaceOrderFix        holds
+tcMsgCrimsonCloseDispatchMain      violated Crimson close/dispatch hazard:
+tcMsgCrimsonCloseDispatchFix       holds
+
+# Classic <-> Crimson Interop & Shared Protocol (2 pairs)
+tcMsgInteropLossyCookieMain        violated Interop lossy cookie/stateless hazard:
+tcMsgInteropLossyCookieFix         holds
+tcMsgSharedStaleCsWaitMain         violated stale connect_seq caused WAIT stall while existing peer is idle in STANDBY
+tcMsgSharedStaleCsWaitFix          holds
+
+# Combined All-Fixed Stress
+tcMsgAllFixedStress                holds
