@@ -57,10 +57,12 @@ fun CfgMain(): tCfg {
     fixNvmeFuaFlush = false,
     fixInplaceConflictGuard = false,
     fixInplaceSafeWrites = false,
+    fixSecondarySegCleaner = true,
     hasVwc = false,
     allowHeaderTear = false,
     allowMultiBlockTear = false,
     tailIncludeAlloc = false,
+    hasSecondarySegmented = false,
     deltaOverwriteEnabled = false,
     batchPendingBeforeFlush = false,
     ioDepthLimit = 5
@@ -78,10 +80,12 @@ fun CfgAllFixed(): tCfg {
     fixNvmeFuaFlush = true,
     fixInplaceConflictGuard = true,
     fixInplaceSafeWrites = true,
+    fixSecondarySegCleaner = true,
     hasVwc = false,
     allowHeaderTear = false,
     allowMultiBlockTear = false,
     tailIncludeAlloc = false,
+    hasSecondarySegmented = false,
     deltaOverwriteEnabled = false,
     batchPendingBeforeFlush = false,
     ioDepthLimit = 5
@@ -788,6 +792,46 @@ machine TestRbmAllFixedStress {
       c.allowMultiBlockTear = true;
       c.deltaOverwriteEnabled = true;
       new Driver((cfg = c, script = ScriptAllFixedStress()));
+    }
+  }
+}
+
+// ============================================================================
+// Historical #75598 (0e0aa500 / fix PR #69153 dc2cf00e89):
+// make_transaction_manager() drops secondary SEGMENTED sms and instantiates
+// stub RBMCleaner instead of SegmentCleaner -> retired secondary segments are
+// never reclaimed -> out-of-space fatal abort!
+// ============================================================================
+fun ScriptT_75598(): seq[seq[tOpReq]] {
+  var sc: seq[seq[tOpReq]];
+  sc += (sizeof(sc), Two(OpCreate(0, 10, 20), OpCreate(1, 30, 40)));
+  sc += (sizeof(sc), Two(OpRemap(0, 2, 11, 21), OpRemap(1, 2, 31, 41)));
+  sc += (sizeof(sc), Two(OpRemap(0, 2, 12, 22), OpRemap(1, 2, 32, 42)));
+  sc += (sizeof(sc), Two(OpRead(0), OpRead(1)));
+  sc += (sizeof(sc), One(OpCrash()));
+  return sc;
+}
+
+machine TestRbmT_75598_Post {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = CfgAllFixed();
+      c.hasSecondarySegmented = true;
+      c.fixSecondarySegCleaner = false;
+      new Driver((cfg = c, script = ScriptT_75598()));
+    }
+  }
+}
+
+machine TestRbmT_75598_Fix {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = CfgAllFixed();
+      c.hasSecondarySegmented = true;
+      c.fixSecondarySegCleaner = true;
+      new Driver((cfg = c, script = ScriptT_75598()));
     }
   }
 }

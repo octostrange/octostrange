@@ -223,3 +223,84 @@ spec ReservationsReleased observes mReserve, mSettled {
     }
   }
 }
+
+// Read-lease safety: whenever the primary holds a live read lease
+// (readable_until > mnow), its real-time readable_until must never exceed
+// any acting replica's real-time readable_until_ub. Otherwise the replica's
+// bound expires first, allowing a new writable interval while a partitioned
+// primary continues serving stale reads.
+spec LeaseSafety observes mReplicaLeaseUb, mPrimaryLeaseRu {
+  var repRealRuub: map[int, int];
+
+  start state Watch {
+    on mReplicaLeaseUb do (u: (osd: int, sis: int, realRuub: int)) {
+      if (!(u.osd in repRealRuub) || u.realRuub > repRealRuub[u.osd]) {
+        repRealRuub[u.osd] = u.realRuub;
+      }
+    }
+    on mPrimaryLeaseRu do (p: (osd: int, sis: int, realRu: int, acting: seq[int], mnowReal: int)) {
+      var i: int;
+      var r: int;
+      var rUb: int;
+      if (p.realRu > p.mnowReal) {
+        i = 0;
+        while (i < sizeof(p.acting)) {
+          r = p.acting[i];
+          if (r != p.osd) {
+            rUb = 0;
+            if (r in repRealRuub) {
+              rUb = repRealRuub[r];
+            }
+            assert p.realRu <= rUb,
+              format("read-lease safety violated in interval {0}: primary osd.{1} holds readable_until={2} (mnow={3}) > replica osd.{4}'s readable_until_ub={5} (real time)",
+                     p.sis, p.osd, p.realRu, p.mnowReal, r, rUb);
+          }
+          i = i + 1;
+        }
+      }
+    }
+  }
+}
+
+// Read-lease liveness: once the cluster settles, the primary in the current
+// interval must eventually obtain a live read lease (readable_until > mnow).
+spec PgLeaseAdvances observes mMap, mPrimaryLeaseRu, mSettled {
+  var sis: int;
+  var leasedSis: set[int];
+
+  start cold state Unsettled {
+    on mMap do (m: (epoch: int, sis: int)) { sis = m.sis; }
+    on mPrimaryLeaseRu do (p: (osd: int, sis: int, realRu: int, acting: seq[int], mnowReal: int)) {
+      if (p.realRu > p.mnowReal) {
+        leasedSis += (p.sis);
+      }
+    }
+    on mSettled do { Check(); }
+  }
+  hot state NoLease {
+    on mMap do (m: (epoch: int, sis: int)) { sis = m.sis; Check(); }
+    on mPrimaryLeaseRu do (p: (osd: int, sis: int, realRu: int, acting: seq[int], mnowReal: int)) {
+      if (p.realRu > p.mnowReal) {
+        leasedSis += (p.sis);
+        Check();
+      }
+    }
+  }
+  cold state Leased {
+    on mMap do (m: (epoch: int, sis: int)) { sis = m.sis; Check(); }
+    on mPrimaryLeaseRu do (p: (osd: int, sis: int, realRu: int, acting: seq[int], mnowReal: int)) {
+      if (p.realRu > p.mnowReal) {
+        leasedSis += (p.sis);
+        Check();
+      }
+    }
+  }
+
+  fun Check() {
+    if (sis in leasedSis) {
+      goto Leased;
+    } else {
+      goto NoLease;
+    }
+  }
+}

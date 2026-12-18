@@ -318,3 +318,12 @@ Candidate fixes in the model:
 `deferWhileWaiting` alone (`tcHalfFix*`) turns lost slots back into
 stale-grant crashes. Both together hold. The random configurations run
 with every proposed fix, so what they find is new.
+
+## PG Read Leases (`PeeringState::proc_lease`, `HeartbeatStamps`)
+
+The model also covers PG read leases (`readable_until`, `readable_until_ub`,
+`readable_until_ub_from_primary`, `HeartbeatStamps::get_peer_clock_delta()`,
+and `LeaseSafety` / `LeaseRenewalLiveness`):
+
+- **Live `main` linearizability bug ([#84704](https://tracker.ceph.com/issues/84704), `tcPgLeaseStaleDeltaMain` / `Fix`, discovered via zero-leakage blinded modeling of PR `#29236`):** `HeartbeatStamps::get_peer_clock_delta()` ignores `up_from` across a primary OSD restart, allowing a replica's `PeeringState::proc_lease` to compute a stale clock delta and violate `LeaseSafety` (confirmed live against unmodified `OSD.cc` + `PeeringState.cc` on `270313dc217`).
+- **Historical PG lease regressions (`T42`/`T43`, `#54932` era, PR `#29236` → fixed PR `#70233`):** `tcPgT_54932_StaleAck{Post,Fix}` (stale `readable_until_ub_from_primary` echoed across intervals) and `tcPgT_54932_Wedge{Post,Fix}` (former replica promoted to primary permanently wedging lease renewal).

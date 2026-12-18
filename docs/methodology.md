@@ -30,7 +30,7 @@ For `PeeringState`, [`pg_statechart/chartgen.py`](../pg_statechart/chartgen.py) 
 
 Before spending simulation or build cycles, `./octostrange` performs three static passes driven by [`classifier.yaml`](../classifier.yaml):
 
-1. **Dual-granularity PR classification (`strange/classifier.py`):** Maps touched files (including pre-Zipper legacy RGW paths) and C++ symbols to **14 risk domains** (`critical`, `high`, `medium`). `parse_diff_hunks()` resolves the true enclosing C++ function from leading unified-diff context rather than trusting `git`'s `@@` hunk header alone, preventing missed routing when a diff lands near function boundaries.
+1. **Dual-granularity PR classification (`strange/classifier.py`):** Maps touched files (including pre-Zipper legacy RGW paths) and C++ symbols to **18 risk domains** (`critical`, `high`, `medium`). `parse_diff_hunks()` resolves the true enclosing C++ function from leading unified-diff context rather than trusting `git`'s `@@` hunk header alone, preventing missed routing when a diff lands near function boundaries.
 2. **Open-PR conflict clustering:** Queries open `ceph/ceph` PRs touching the same risk domains or files so compositional cross-PR regressions (such as `#74065 × #72103/#75026`, `#72118 × #74065`, `#75001 × #72511`, or `#70051 × #72101`) are modeled and stacked together rather than reviewed in isolation.
 3. **Sibling-site & C++ lifetime sweeps (`strange/siblings.py`):** Checks **11 structural rules** across the Ceph tree and PR diff — catching repeated invariants across sibling callsites (e.g., `write_cloud_tier`, `restore_obj_from_cloud`, `handle_obj_expiry`, `rewrite_obj`, `copy_obj` when a PR patches only `transition_obj`) and C++ memory-safety hazards that protocol models cannot see (such as returning `std::optional<RadosObject>` by value, which triggers a shallow copy with `rados_ctx_owned = false` and causes heap UAF).
 
@@ -88,10 +88,10 @@ OctoStrange eliminates that ambiguity with a zero-dependency, RocksDB-`SyncPoint
 
 ## 5. Post-Merge Model Co-Evolution (`./octostrange sync`)
 
-Formal models rot if they drift behind upstream `ceph/ceph` `main`. OctoStrange keeps all 10 models synchronized continuously:
+Formal models rot if they drift behind upstream `ceph/ceph` `main`. OctoStrange keeps all 14 models synchronized continuously:
 
 - **Watermarks (`baseline.yaml`):** Records each model's `synced_commit`, `promoted_prs`, and tracked `known_regressions`. Pre-merge `./octostrange agent` automatically checks `baseline.yaml` and records baseline drift in `state.json`.
-- **Dual-granularity drift scanning (`strange/sync.py`):** Walks first-parent merges in `synced_commit..origin/main` against both `classifier.yaml` domains and **194 `// @ceph-anchor <path>:<symbol>`** annotations embedded in `PSrc/*.p` (with class-qualification guards for generic method leaves like `execute`/`complete`/`abort`). Irrelevant merges fast-forward `synced_commit` at zero LLM or PChecker cost.
+- **Dual-granularity drift scanning (`strange/sync.py`):** Walks first-parent merges in `synced_commit..origin/main` against both `classifier.yaml` domains and **543 `// @ceph-anchor <path>:<symbol>`** annotations embedded in `PSrc/*.p` (with class-qualification guards for generic method leaves like `execute`/`complete`/`abort`). Irrelevant merges fast-forward `synced_commit` at zero LLM or PChecker cost.
 - **Soundness & Post-Merge Regression Gate (`evaluate_sync_gate()`):** Before advancing a watermark, verifies `./octostrange check-names` and PChecker, **blocks silent spec weakening** (refusing to flip an existing `holds` invariant to `violated`), and raises a post-merge regression alert for live `vstart` + SyncPoint verification whenever a landed commit breaks an existing invariant.
 - **Automated CI polling:** [`.github/workflows/post-merge-sync.yml`](../.github/workflows/post-merge-sync.yml) runs every 6 hours to fast-forward clean watermarks and surface relevant drift reports.
 
@@ -111,17 +111,22 @@ Two PRs that each verify clean against an older `main` commit can still introduc
 ## 7. Empirical Validation
 
 ### Historical Replay Benchmark (`replay_cases.yaml`)
-`./octostrange replay` replays **53 real upstream `ceph/ceph` merges (`M^1 -> M`, 2013–2026)** through real `git diff M^1..M` routing and paired PChecker scenarios:
+`./octostrange replay` replays **65 real upstream `ceph/ceph` merges (`M^1 -> M`, 2013–2026)** across **10 models** through real `git diff M^1..M` routing and paired PChecker scenarios:
 
-- **41 bug-introducing merges** (36 RGW merges spanning a 135-bug closed Redmine RGW census + 5 OSD peering regressions `#76751`, `#71493`, `#71010`, `#44248`, `#41255` from a 113-bug peering census) — median **7.25 years** (152.4 cumulative bug-years) hidden on `main` across the 24 original in-scope RGW defects.
-- **12 clean-fix controls** (`C1`–`C12`) verifying zero false alarms when fixes are promoted.
-- **53/53** real diffs route cleanly to their matching domains/models; **2/24** original RGW census bugs (`T1` `#75999`, `T8` `#75375`) were caught out-of-the-box by pre-existing specs before any census extension.
+- **50 bug-introducing merges** (36 RGW merges spanning a 135-bug closed Redmine RGW census + 7 OSD peering/read-lease regressions in `pg_statechart` + 2 `objecter_client` + 1 `msgr_v2` + 2 `crimson_osd_pipeline` + 1 `crimson_seastore_rbm` + 1 `rbd_layering_snap`) — median **7.25 years** (152.4 cumulative bug-years) hidden on `main` across the 24 original in-scope RGW defects, and multi-year residence (1.2–8.9 years) across the non-RGW and RBD historical cases.
+- **15 clean-fix controls** (`C1`–`C15`) verifying zero false alarms when fixes are promoted.
+- **65/65** real diffs route cleanly to their matching domains/models; **2/24** original RGW census bugs (`T1` `#75999`, `T8` `#75375`) were caught out-of-the-box by pre-existing specs before any census extension.
 
-### Zero-Leakage Blinded Predictive Evaluation (26 Cases)
-To measure true prospective bug-finding power without hindsight bias, 26 historical PRs were evaluated in isolated non-git sandboxes containing only `pr_diff.patch`, `ceph_at_M/`, and the pre-existing baseline P model (**0/26** transcript leak violations, 100% PChecker-verified findings):
+### Zero-Leakage Blinded Predictive Evaluation (RGW 26-Case + Cross-Subsystem 22-Case Studies)
+To measure true prospective bug-finding power without hindsight bias, historical PRs were evaluated in hermetically sealed non-git sandboxes containing only `pr_diff.patch`, `ceph_at_M/`, and the pre-existing baseline P model (with Redmine issue IDs, tracker URLs, and git metadata stripped; **0/48** transcript leak violations across both studies, 100% PChecker-verified findings):
 
-- **Manifest Redmine defects caught:** **11/24 (45.8%)** overall (**9/24 = 37.5%** via newly authored blind model extensions + **2/24** baseline out-of-the-box; **11/20 = 55.0%** of introducing PRs; **6/17 = 35.3%** strictly 2026 post-cutoff defects, or **7/17 = 41.2%** including `#75534` caught on PR `#40594`).
-- **Clean-fix controls (6 merged 2026 fixes):** **3/6** returned `CLEAN`, **3/6** uncovered genuine unpatched C++ defects still live on `main` (PR `#67696` missing `cls_lock` cookie & Boost.Asio `stop_renewal` UAF; PR `#66553` missing `try_refresh_bucket_info` on `-ENOENT`; PR `#73916` missed `transition_to_cloud` `std::optional<uint64_t>(0)` sibling), and **0/6** produced spurious counterexamples.
+1. **RGW Retrospective Blind Study (26 cases — `rgw_overwrite`, `rgw_olh`, `rgw_iam_sts`):**
+   - **Manifest Redmine defects caught:** **11/24 (45.8%)** overall (**9/24 = 37.5%** via newly authored blind model extensions + **2/24** baseline out-of-the-box; **11/20 = 55.0%** of introducing PRs; **6/17 = 35.3%** strictly 2026 post-cutoff defects, or **7/17 = 41.2%** including `#75534` caught on PR `#40594`).
+   - **Clean-fix controls (6 merged 2026 fixes):** **3/6** returned `CLEAN`, **3/6** uncovered genuine unpatched C++ defects still live on `main` (PR `#67696`, PR `#66553`, PR `#73916`), and **0/6** produced spurious counterexamples.
+2. **Cross-Subsystem Genetic-Memory Blind Study (22 cases — `objecter_client`, `msgr_v2`, `crimson_osd_pipeline`, `crimson_seastore_rbm`, `pg_statechart`, `rbd_layering_snap`, `rbd_exclusive_lock`):**
+   - **Manifest historical bug-introducing commits caught blindly:** **14/16 (87.5%)** overall (**14/15 = 93.3%** excluding 1 adjacent diff whose root bug lay outside the patch), including a perfect **6/6** on RBD (`rbd_layering_snap` + `rbd_exclusive_lock`).
+   - **Clean-fix controls (6 merged fixes):** **4/6** returned `CLEAN`, **2/6** blindly flagged genuine incomplete fixes that remain live on `main` (PR `#72043` -> [#84674](https://tracker.ceph.com/issues/84674), PR `#70648` -> [#84643](https://tracker.ceph.com/issues/84643)), and **0/22 (0.0%)** produced false positives.
+   - **Bonus brand-new 7-year-old `main` bugs discovered directly by blinded historical modeling:** (1) Classic OSD `PeeringState::proc_lease` / `HeartbeatStamps::get_peer_clock_delta()` ignoring `up_from` across primary OSD restart -> PG read-lease linearizability violation (live C++ confirmed, filed as [#84704](https://tracker.ceph.com/issues/84704)); (2) `librbd::io::CopyupRequest::remove_from_list()` omitting `it->second == this` while `handle_copyup(r < 0)` calls `complete_requests()` twice, evicting an active replacement `CopyupRequest` (live C++ confirmed, filed as [#84726](https://tracker.ceph.com/issues/84726)).
 
 ### Eliminating Multi-Object Races by Construction (`rados_percolator`)
 Beyond finding point races, [`rados_percolator`](../rados_percolator/README.md) (26/26 verified at 20,000 PCT-3 schedules, refined via CEGAR from live 3-OSD failover tests `M1`–`M5`) specifies a multi-RADOS Percolator + Async Commit + 1PC transaction layer. A native Ceph OSD object class (`cls_percolator`) + RGW prototype passed **8/8** live OSD protocol tests and flipped multi-RADOS RGW concurrency/crash reproducers from `REPRODUCED` (`OCTOSTRANGE_PERCOLATOR=0`) to `FIXED` (`OCTOSTRANGE_PERCOLATOR=1`) under `ENFORCED` SyncPoint witnesses (2–58 ms holds).

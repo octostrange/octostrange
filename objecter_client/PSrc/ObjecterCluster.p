@@ -48,6 +48,8 @@ type tOpState = (
   pool: int,
   hobj: int,
   isWrite: bool,
+  isRwOrdered: bool,
+  isFullTry: bool,
   priority: int,
   subsystem: int,
   session: int,            // -1=NONE, 0=homeless, 1=splitop, 2..4=osd
@@ -79,7 +81,11 @@ type tOpState = (
   canceledBySubsys: bool,
   executedOnOsd: bool,
   shouldHaveBeenCanceledByWriteCancel: bool,
-  resentAfterUnblock: bool
+  resentAfterUnblock: bool,
+  ontimeoutEventId: int,
+  forceRedirect: bool,
+  stallAfterResubmit: bool,
+  forceRelockOnResubmit: bool
 );
 
 type tSplitOpState = (
@@ -172,7 +178,8 @@ enum tWorkerKind {
   WK_SUBMIT_COMMAND,
   WK_CMD_REPLY,
   WK_TIMER_FIRE,
-  WK_OP_TIMEOUT_FIRE
+  WK_OP_TIMEOUT_FIRE,
+  WK_OP_TIMEOUT_RESUBMIT
 }
 
 type tWorkerState = (
@@ -880,6 +887,33 @@ machine ObjecterCluster {
     }
   }
 
+  // @ceph-anchor src/osdc/Objecter.h:respects_full
+  fun RespectsFull(op: tOpState): bool {
+    return (op.isWrite || op.isRwOrdered) && !op.isFullTry;
+  }
+
+  // @ceph-anchor src/osdc/Objecter.cc:target_should_be_paused
+  fun TargetShouldBePaused(op: tOpState): bool {
+    var pauserd: bool;
+    var pausewr: bool;
+    pauserd = osdmapPauseRd;
+    if (!cfg.fixTargetPausedRwOrdered) {
+      // Historical #81205 (130596f3): t->respects_full() is placed inside pausewr
+      // and gated by CEPH_OSD_FLAG_WRITE, dropping CEPH_OSD_FLAG_RWORDERED on READ ops!
+      pausewr = osdmapPauseWr || (RespectsFull(op) && osdmapFull);
+      return (!op.isWrite && pauserd) ||
+             (op.isWrite && pausewr) ||
+             (osdmapEpoch < epochBarrier);
+    } else {
+      // Fixed (98e925b7fd / PR #72289): evaluate (t->respects_full() && full) independently of WRITE.
+      pausewr = osdmapPauseWr;
+      return (!op.isWrite && pauserd) ||
+             (op.isWrite && pausewr) ||
+             (RespectsFull(op) && osdmapFull) ||
+             (osdmapEpoch < epochBarrier);
+    }
+  }
+
   // @ceph-anchor src/osdc/Objecter.cc:_calc_target
   // Returns: 0 = NO_ACTION, 1 = NEED_RESEND, 2 = POOL_DNE, 3 = POOL_EIO
   fun CalcTarget(tid: int): int {
@@ -930,16 +964,7 @@ machine ObjecterCluster {
       newOsd = -1;
     }
 
-    paused = false;
-    if (osdmapEpoch < epochBarrier) {
-      paused = true;
-    }
-    if (!op.isWrite && osdmapPauseRd) {
-      paused = true;
-    }
-    if (op.isWrite && (osdmapPauseWr || osdmapFull)) {
-      paused = true;
-    }
+    paused = TargetShouldBePaused(op);
 
     op.targetOsd = newOsd;
     op.targetPaused = paused;
@@ -966,9 +991,63 @@ machine ObjecterCluster {
   }
 
   // @ceph-anchor src/osdc/Objecter.cc:_maybe_arm_op_timeout
+  fun ResubmitMaybeArmOpTimeout(tid: int) {
+    var op: tOpState;
+    var ev: tTimerEvent;
+    var evId: int;
+    var tw: tWorkerState;
+
+    op = ops[tid];
+    if (!op.withTimeout) {
+      return;
+    }
+    if (!cfg.fixOpTimeoutResubmit) {
+      // Historical #80754 (PR #71984):
+      // if (!op->timeout_deadline || op->ontimeout != 0) return;
+      if (op.ontimeoutEventId != 0) {
+        return;
+      }
+    } else {
+      // Fixed (PR #72043 / 5887d39c): cancel stale timer handle when tid changed
+      // and re-arm at the preserved original deadline for the current op->tid.
+      if (op.ontimeoutEventId != 0) {
+        if (op.ontimeoutEventId in timerEvents) {
+          ev = timerEvents[op.ontimeoutEventId];
+          ev.active = false;
+          timerEvents[op.ontimeoutEventId] = ev;
+        }
+        op.ontimeoutEventId = 0;
+      }
+    }
+
+    nextTimerEventId = nextTimerEventId + 1;
+    evId = nextTimerEventId;
+    timerEvents[evId] = (
+      eventId = evId,
+      active = true,
+      isCommand = false,
+      tid = op.tid
+    );
+    op.ontimeoutEventId = evId;
+    op.timeoutTid = op.tid;
+    op.timeoutArmed = true;
+    op.timeoutFired = false;
+    ops[tid] = op;
+
+    tw = DefaultWorker(0, this, WK_OP_TIMEOUT_RESUBMIT);
+    tw.intArg = evId;
+    tw.tid = op.tid;
+    SpawnWorker(tw);
+  }
+
+  // @ceph-anchor src/osdc/Objecter.cc:_maybe_arm_op_timeout
   fun MaybeArmOpTimeout(tid: int) {
     var op: tOpState;
     var w: tWorkerState;
+    if (cfg.enableResubmitTimeoutModel) {
+      ResubmitMaybeArmOpTimeout(tid);
+      return;
+    }
     op = ops[tid];
     if (!op.withTimeout) {
       return;
@@ -1070,6 +1149,12 @@ machine ObjecterCluster {
                tid, osdmapPauseWr, osdmapEpoch, epochBarrier);
     }
 
+    if (osdmapFull && RespectsFull(op)) {
+      announce eObjSpecSafety,
+        format("target_should_be_paused: _send_op transmitted respects_full op tid {0} (isWrite={1}, isRwOrdered={2}) while cluster FULL",
+               tid, op.isWrite, op.isRwOrdered);
+    }
+
     // Check client-side backoff blocking
     if (ClientHasBackoff(op.session - 2, op.pool, op.hobj)) {
       return;
@@ -1098,6 +1183,21 @@ machine ObjecterCluster {
       backoffId = 0,
       afterUnblock = afterUnb
     ));
+  }
+
+  // @ceph-anchor src/osdc/Objecter.cc:_finish_op
+  fun CancelOpTimerIfArmed(tid: int) {
+    var op: tOpState;
+    var ev: tTimerEvent;
+    if (!cfg.enableResubmitTimeoutModel) {
+      return;
+    }
+    op = ops[tid];
+    if (op.ontimeoutEventId != 0 && (op.ontimeoutEventId in timerEvents)) {
+      ev = timerEvents[op.ontimeoutEventId];
+      ev.active = false;
+      timerEvents[op.ontimeoutEventId] = ev;
+    }
   }
 
   // @ceph-anchor src/osdc/Objecter.cc:_finish_op
@@ -1606,6 +1706,10 @@ machine ObjecterCluster {
       StepOpTimeoutFire(wid);
       return;
     }
+    if (w.kind == WK_OP_TIMEOUT_RESUBMIT) {
+      StepOpTimeoutResubmit(wid);
+      return;
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -1620,6 +1724,7 @@ machine ObjecterCluster {
     var op: tOpState;
     var sessId: int;
     var needRelock: bool;
+    var needSend: bool;
     var mw: tWorkerState;
 
     w = workers[wid];
@@ -1636,7 +1741,9 @@ machine ObjecterCluster {
         tid = tid,
         pool = w.pool,
         hobj = w.hobj,
-        isWrite = w.boolC,
+        isWrite = w.boolC && (w.intArg != 2),
+        isRwOrdered = (w.intArg2 == 1),
+        isFullTry = (w.intArg2 == 2),
         priority = w.priority,
         subsystem = w.subsystem,
         session = -1,
@@ -1647,10 +1754,10 @@ machine ObjecterCluster {
         hasCompletion = true,
         inflightAccounted = false,
         completionAccounted = false,
-        forceEagain = w.boolA,
-        forceRelock = w.boolB,
+        forceEagain = ((w.intArg != 2) && w.boolA) || ((w.intArg == 2) && !w.boolA),
+        forceRelock = (w.intArg != 2) && w.boolB,
         asioCancelable = (w.intArg == 1),
-        withTimeout = false,
+        withTimeout = (w.intArg == 2),
         timeoutTid = 0,
         timeoutArmed = false,
         timeoutFired = false,
@@ -1666,7 +1773,11 @@ machine ObjecterCluster {
         canceledBySubsys = false,
         executedOnOsd = false,
         shouldHaveBeenCanceledByWriteCancel = false,
-        resentAfterUnblock = false
+        resentAfterUnblock = false,
+        ontimeoutEventId = 0,
+        forceRedirect = (w.intArg == 2) && w.boolA,
+        stallAfterResubmit = (w.intArg == 2) && w.boolB,
+        forceRelockOnResubmit = (w.intArg == 2) && w.boolC
       );
 
       r = CalcTarget(tid);
@@ -1682,7 +1793,7 @@ machine ObjecterCluster {
         return;
       }
 
-      needRelock = w.boolB || w.checkLatestMap;
+      needRelock = ((w.intArg != 2) && w.boolB) || w.checkLatestMap;
       if (needRelock) {
         // Objecter.cc:2762-2767: drop rwlock shared to upgrade to unique (relock window!)
         w.origEpoch = osdmapEpoch;
@@ -1747,7 +1858,20 @@ machine ObjecterCluster {
       }
 
       op = ops[w.tid];
-      if (!op.targetPaused && sessId >= 2) {
+      needSend = false;
+      if (osdmapEpoch < epochBarrier) {
+        op.targetPaused = true;
+      } else if (op.isWrite && osdmapPauseWr) {
+        op.targetPaused = true;
+      } else if (!op.isWrite && osdmapPauseRd) {
+        op.targetPaused = true;
+      } else if (RespectsFull(op) && osdmapFull) {
+        op.targetPaused = true;
+      } else if (sessId >= 2) {
+        needSend = true;
+      }
+      ops[w.tid] = op;
+      if (needSend) {
         SendOp(w.tid, false);
       } else if (sessId == 0 && !w.checkLatestMap && (op.pool in pools) && pools[op.pool].poolState == POOL_EIO) {
         announce eObjSpecSafety,
@@ -1841,6 +1965,8 @@ machine ObjecterCluster {
         pool = w.pool,
         hobj = w.hobj,
         isWrite = false,
+        isRwOrdered = false,
+        isFullTry = false,
         priority = w.priority,
         subsystem = w.subsystem,
         session = -1,
@@ -1870,7 +1996,11 @@ machine ObjecterCluster {
         canceledBySubsys = false,
         executedOnOsd = false,
         shouldHaveBeenCanceledByWriteCancel = false,
-        resentAfterUnblock = false
+        resentAfterUnblock = false,
+        ontimeoutEventId = 0,
+        forceRedirect = false,
+        stallAfterResubmit = false,
+        forceRelockOnResubmit = false
       );
 
       splitOps[spId] = (
@@ -1971,6 +2101,8 @@ machine ObjecterCluster {
         pool = w.pool,
         hobj = w.hobj,
         isWrite = false,
+        isRwOrdered = false,
+        isFullTry = false,
         priority = w.priority,
         subsystem = 0, // sub-ops do not inherit parent subsystem in SplitOp::create
         session = -1,
@@ -2000,7 +2132,11 @@ machine ObjecterCluster {
         canceledBySubsys = false,
         executedOnOsd = false,
         shouldHaveBeenCanceledByWriteCancel = false,
-        resentAfterUnblock = false
+        resentAfterUnblock = false,
+        ontimeoutEventId = 0,
+        forceRedirect = false,
+        stallAfterResubmit = false,
+        forceRelockOnResubmit = false
       );
       SendOpAccount(subTid);
       SessionOpAssign(sessId, subTid);
@@ -2088,6 +2224,8 @@ machine ObjecterCluster {
         pool = w.pool,
         hobj = w.hobj,
         isWrite = false,
+        isRwOrdered = false,
+        isFullTry = false,
         priority = w.priority,
         subsystem = 0,
         session = -1,
@@ -2117,7 +2255,11 @@ machine ObjecterCluster {
         canceledBySubsys = false,
         executedOnOsd = false,
         shouldHaveBeenCanceledByWriteCancel = false,
-        resentAfterUnblock = false
+        resentAfterUnblock = false,
+        ontimeoutEventId = 0,
+        forceRedirect = false,
+        stallAfterResubmit = false,
+        forceRelockOnResubmit = false
       );
       SendOpAccount(subTid);
       SessionOpAssign(sessId, subTid);
@@ -2165,6 +2307,7 @@ machine ObjecterCluster {
     var blocked: bool;
     var deletingBlocked: bool;
     var op: tOpState;
+    var otherOp: tOpState;
     var p: tPoolInfo;
     var rw: tWorkerState;
 
@@ -2258,6 +2401,24 @@ machine ObjecterCluster {
                op.tid, w.osd);
     }
 
+    // Check RWORDERED safety: READ|RWORDERED must NEVER execute on OSD ahead of an earlier unexecuted/paused WRITE on the same object!
+    if (op.isRwOrdered) {
+      ks = keys(ops);
+      i = 0;
+      while (i < sizeof(ks)) {
+        if (ks[i] < op.tid) {
+          otherOp = ops[ks[i]];
+          if (otherOp.isWrite && otherOp.pool == op.pool && otherOp.hobj == op.hobj &&
+              !otherOp.finished && !otherOp.executedOnOsd) {
+            announce eObjSpecSafety,
+              format("rwordered_violation: READ|RWORDERED tid {0} executed on osd.{1} ahead of paused prior WRITE tid {2}",
+                     op.tid, w.osd, otherOp.tid);
+          }
+        }
+        i = i + 1;
+      }
+    }
+
     // OSD executes op and decides reply: migration REDIRECT, -EAGAIN, or OK!
     op.executedOnOsd = true;
     ops[msg.tid] = op;
@@ -2279,10 +2440,25 @@ machine ObjecterCluster {
       }
     }
 
+    if (op.forceRedirect) {
+      rw.boolB = true; // normal object redirect reply (Objecter.cc:3923)
+      rw.errCode = ERR_OK;
+      op.forceRedirect = false;
+      ops[msg.tid] = op;
+      SpawnWorker(rw);
+      FinishWorker(wid);
+      return;
+    }
+
     if (op.forceEagain) {
       rw.errCode = ERR_EAGAIN;
       op.forceEagain = false; // next attempt on primary succeeds
       ops[msg.tid] = op;
+    } else if (op.stallAfterResubmit) {
+      // Target OSD is stalled / unresponsive on resubmitted attempt:
+      // no reply will arrive, so rados_osd_op_timeout MUST cancel the op.
+      FinishWorker(wid);
+      return;
     } else {
       rw.errCode = ERR_OK;
     }
@@ -2433,8 +2609,8 @@ machine ObjecterCluster {
         return;
       }
 
-      // --- Path B: -EAGAIN resubmit (Objecter.cc:4290-4307) ---
-      if (w.errCode == ERR_EAGAIN && !op.isSplitChild) {
+      // --- Path B: redirect / -EAGAIN resubmit (Objecter.cc:3923-3970,4290-4307) ---
+      if ((w.boolB || w.errCode == ERR_EAGAIN) && !op.isSplitChild) {
         if (!cfg.fixInflightAccounting) {
           // BUG-2: Objecter.cc:4292-4293 decrements num_in_flight while op->inflight_accounted stays true!
           if (op.hasCompletion) {
@@ -2445,7 +2621,7 @@ machine ObjecterCluster {
         ForceUnlockSession(wid, sessId);
         w = workers[wid];
 
-        // Resubmit to primary OSD
+        // Resubmit target calculation
         op = ops[w.tid];
         op.targetOsd = -1;
         ops[w.tid] = op;
@@ -2454,6 +2630,21 @@ machine ObjecterCluster {
           FinishUnsentOp(w.tid);
           UnlockRw(wid);
           FinishWorker(wid);
+          return;
+        }
+        if (cfg.enableResubmitTimeoutModel && w.boolB) {
+          // Object redirect targets another OSD (osd.1)
+          op = ops[w.tid];
+          op.targetOsd = 1;
+          ops[w.tid] = op;
+        }
+        if (cfg.enableResubmitTimeoutModel && ops[w.tid].forceRelockOnResubmit) {
+          // _op_submit() drops shared rwlock while op is detached
+          UnlockRw(wid);
+          w = workers[wid];
+          w.step = 5;
+          workers[wid] = w;
+          send w.actor, eWorkerContinue;
           return;
         }
         w.step = 4;
@@ -2532,6 +2723,7 @@ machine ObjecterCluster {
 
       // complete_op_reply: decrement num_in_flight, _finish_op, unlock s->lock, invoke callback!
       DecNumInFlightOnComplete(w.tid, "complete_op_reply");
+      CancelOpTimerIfArmed(w.tid);
       FinishOpCore(w.tid, false);
       ForceUnlockSession(wid, sessId);
 
@@ -2545,14 +2737,54 @@ machine ObjecterCluster {
       return;
     }
 
+    if (w.step == 5) {
+      // Re-acquire rwlock unique after _op_submit() relock
+      if (!TryLockRwUnique(wid)) {
+        return;
+      }
+      w = workers[wid];
+      w.step = 4;
+      workers[wid] = w;
+      send w.actor, eWorkerContinue;
+      return;
+    }
+
     if (w.step == 4) {
-      // Complete -EAGAIN resubmission under new target session lock
+      // Complete redirect / -EAGAIN resubmission under new target session lock
       op = ops[w.tid];
       newSess = OsdToSess(op.targetOsd);
       if (!TryLockSessUnique(wid, newSess)) {
         return;
       }
       w = workers[wid];
+      if (cfg.enableResubmitTimeoutModel) {
+        // Objecter.cc:3932,3959 reset op->tid = 0; Objecter.cc:2688-2689 assign new op->tid = ++last_tid!
+        lastTid = lastTid + 1;
+        tid2 = lastTid;
+        op2 = op;
+        op2.tid = tid2;
+        op2.session = -1;
+        ops[tid2] = op2;
+        // Retire old tid key (already removed from sessOps; timer holding old tid will miss!)
+        op.finished = true;
+        op.hasCompletion = false;
+        op.inflightAccounted = false;
+        op.completionAccounted = false;
+        ops[w.tid] = op;
+
+        SendOpAccount(tid2);
+        SessionOpAssign(newSess, tid2);
+        // Objecter.cc:2699: _maybe_arm_op_timeout(op) under session lock!
+        ResubmitMaybeArmOpTimeout(tid2);
+        op2 = ops[tid2];
+        if (!op2.targetPaused && newSess >= 2) {
+          SendOp(tid2, false);
+        }
+        ForceUnlockSession(wid, newSess);
+        UnlockRw(wid);
+        FinishWorker(wid);
+        return;
+      }
       SendOpAccount(w.tid);
       SessionOpAssign(newSess, w.tid);
       op = ops[w.tid];
@@ -2879,7 +3111,8 @@ machine ObjecterCluster {
   // ---------------------------------------------------------------------------
   fun ScanRequestsForEpoch(
     needResend: set[int],
-    needResendLinger: seq[int]
+    needResendLinger: seq[int],
+    clusterFull: bool
   ): (needResend: set[int], needResendLinger: seq[int]) {
     var ks: seq[int];
     var i: int;
@@ -2940,8 +3173,9 @@ machine ObjecterCluster {
       op = ops[id];
       if (!op.finished && op.session != -1 && op.session != 1) {
         r = CalcTarget(id);
-        if (r == 1) {
-          // NEED_RESEND
+        op = ops[id];
+        if (r == 1 || (r == 0 && clusterFull && RespectsFull(op))) {
+          // NEED_RESEND (or force_resend_writes && op->target.respects_full(), Objecter.cc:1097)
           SessionOpRemove(op.session, id);
           needResend += (id);
           OpCancelMapCheck(id);
@@ -2983,6 +3217,7 @@ machine ObjecterCluster {
     var lg: tLingerState;
     var r: int;
     var newSess: int;
+    var clusterFull: bool;
 
     w = workers[wid];
 
@@ -3016,6 +3251,7 @@ machine ObjecterCluster {
 
       needResend = default(set[int]);
       needResendLinger = default(seq[int]);
+      clusterFull = osdmapFull;
 
       if (w.mapKind == MAP_BUMP_ONLY) {
         osdmapEpoch = osdmapEpoch + 1;
@@ -3030,7 +3266,8 @@ machine ObjecterCluster {
           }
           pools[w.pool] = p;
         }
-        scanRes = ScanRequestsForEpoch(needResend, needResendLinger);
+        clusterFull = clusterFull || osdmapFull;
+        scanRes = ScanRequestsForEpoch(needResend, needResendLinger, clusterFull);
         needResend = scanRes.needResend;
         needResendLinger = scanRes.needResendLinger;
       } else if (w.mapKind == MAP_DELETE_POOL) {
@@ -3041,7 +3278,8 @@ machine ObjecterCluster {
           p.poolState = POOL_DNE;
           pools[w.pool] = p;
         }
-        scanRes = ScanRequestsForEpoch(needResend, needResendLinger);
+        clusterFull = clusterFull || osdmapFull;
+        scanRes = ScanRequestsForEpoch(needResend, needResendLinger, clusterFull);
         needResend = scanRes.needResend;
         needResendLinger = scanRes.needResendLinger;
       } else if (w.mapKind == MAP_SET_POOL_EIO) {
@@ -3058,7 +3296,8 @@ machine ObjecterCluster {
           p.poolState = POOL_EIO;
           pools[1] = p;
         }
-        scanRes = ScanRequestsForEpoch(needResend, needResendLinger);
+        clusterFull = clusterFull || osdmapFull;
+        scanRes = ScanRequestsForEpoch(needResend, needResendLinger, clusterFull);
         needResend = scanRes.needResend;
         needResendLinger = scanRes.needResendLinger;
       } else if (w.mapKind == MAP_MULTI_RESEND_EIO || w.mapKind == MAP_MULTI_RESEND_DNE) {
@@ -3071,7 +3310,8 @@ machine ObjecterCluster {
           p.actingPrimary = 1;
           pools[w.pool] = p;
         }
-        scanRes = ScanRequestsForEpoch(needResend, needResendLinger);
+        clusterFull = clusterFull || osdmapFull;
+        scanRes = ScanRequestsForEpoch(needResend, needResendLinger, clusterFull);
         needResend = scanRes.needResend;
         needResendLinger = scanRes.needResendLinger;
 
@@ -3087,7 +3327,8 @@ machine ObjecterCluster {
           }
           pools[w.pool] = p;
         }
-        scanRes = ScanRequestsForEpoch(needResend, needResendLinger);
+        clusterFull = clusterFull || osdmapFull;
+        scanRes = ScanRequestsForEpoch(needResend, needResendLinger, clusterFull);
         needResend = scanRes.needResend;
         needResendLinger = scanRes.needResendLinger;
       } else if (w.mapKind == MAP_CLEAR_PAUSEWR) {
@@ -3096,7 +3337,8 @@ machine ObjecterCluster {
         osdmapPauseWr = false;
         osdmapPauseRd = false;
         osdmapFull = false;
-        scanRes = ScanRequestsForEpoch(needResend, needResendLinger);
+        clusterFull = clusterFull || osdmapFull;
+        scanRes = ScanRequestsForEpoch(needResend, needResendLinger, clusterFull);
         needResend = scanRes.needResend;
         needResendLinger = scanRes.needResendLinger;
       } else if (w.mapKind == MAP_RECOVER_HOMELESS) {
@@ -3107,14 +3349,16 @@ machine ObjecterCluster {
           p.actingPrimary = 0;
           pools[w.pool] = p;
         }
-        scanRes = ScanRequestsForEpoch(needResend, needResendLinger);
+        clusterFull = clusterFull || osdmapFull;
+        scanRes = ScanRequestsForEpoch(needResend, needResendLinger, clusterFull);
         needResend = scanRes.needResend;
         needResendLinger = scanRes.needResendLinger;
       } else if (w.mapKind == MAP_CLOSE_OSD0) {
         osdmapEpoch = osdmapEpoch + 1;
         osdmapGen = osdmapGen + 1;
         osdUp[0] = false;
-        scanRes = ScanRequestsForEpoch(needResend, needResendLinger);
+        clusterFull = clusterFull || osdmapFull;
+        scanRes = ScanRequestsForEpoch(needResend, needResendLinger, clusterFull);
         needResend = scanRes.needResend;
         needResendLinger = scanRes.needResendLinger;
         CloseOsdSession(0);
@@ -4250,12 +4494,119 @@ machine ObjecterCluster {
   }
 
   // ---------------------------------------------------------------------------
+  // 25. WK_OP_TIMEOUT_RESUBMIT: ceph::timer firing op_cancel(captured_tid, -ETIMEDOUT)
+  // @ceph-anchor src/osdc/Objecter.cc:_maybe_arm_op_timeout
+  // @ceph-anchor src/osdc/Objecter.cc:op_cancel
+  // @ceph-anchor src/osdc/Objecter.cc:_op_cancel
+  // ---------------------------------------------------------------------------
+  fun StepOpTimeoutResubmit(wid: int) {
+    var w: tWorkerState;
+    var ev: tTimerEvent;
+    var foundSess: int;
+    var sIdx: int;
+    var op: tOpState;
+    var sp: tSplitOpState;
+    var i: int;
+    var subTid: int;
+    var subOp: tOpState;
+
+    w = workers[wid];
+
+    if (w.step == 0) {
+      // ceph::timer pops event under timer.lock, then releases timer.lock before running callback
+      if (!TryLockTimer(wid)) {
+        return;
+      }
+      w = workers[wid];
+      ev = timerEvents[w.intArg];
+      if (!ev.active) {
+        UnlockTimer(wid);
+        FinishWorker(wid);
+        return;
+      }
+      ev.active = false;
+      timerEvents[w.intArg] = ev;
+      UnlockTimer(wid);
+
+      w = workers[wid];
+      w.step = 1;
+      workers[wid] = w;
+      send w.actor, eWorkerContinue;
+      return;
+    }
+
+    if (w.step == 1) {
+      // Objecter.cc:2856: op_cancel(tid, -ETIMEDOUT) acquires unique_lock wl(rwlock)
+      if (!TryLockRwUnique(wid)) {
+        return;
+      }
+      w = workers[wid];
+      w.intArg2 = 0;
+      w.step = 2;
+      workers[wid] = w;
+      send w.actor, eWorkerContinue;
+      return;
+    }
+
+    if (!DrainSessionsUnderRwUnique(wid)) {
+      return;
+    }
+    w = workers[wid];
+
+    // Objecter.cc:2881-2934: _op_cancel scans osd_sessions (2..4), homeless (0), splitop (1)
+    foundSess = -1;
+    sIdx = 0;
+    while (sIdx < 5) {
+      if (w.tid in sessOps[sIdx]) {
+        foundSess = sIdx;
+      }
+      sIdx = sIdx + 1;
+    }
+
+    if (foundSess != -1) {
+      op = ops[w.tid];
+      if (foundSess == 1 && op.isSplitParent && sizeof(op.splitOpTids) > 0) {
+        i = 0;
+        while (i < sizeof(op.splitOpTids)) {
+          subTid = op.splitOpTids[i];
+          if (subTid > 0 && (subTid in ops)) {
+            subOp = ops[subTid];
+            if (!subOp.finished && subOp.session != -1) {
+              DecNumInFlightOnComplete(subTid, "op_cancel(split_child,-ETIMEDOUT)");
+              OpCancelMapCheck(subTid);
+              FinishOpCore(subTid, true);
+              OnSplitChildDone(subTid, ERR_ETIMEDOUT);
+            }
+          }
+          i = i + 1;
+        }
+      } else {
+        if (foundSess == 1 && op.isSplitParent) {
+          sp = splitOps[op.splitId];
+          sp.parentCanceled = true;
+          sp.postCompleteDone = true;
+          splitOps[op.splitId] = sp;
+        }
+        DecNumInFlightOnComplete(w.tid, "op_cancel(-ETIMEDOUT)");
+        OpCancelMapCheck(w.tid);
+        FinishOpCore(w.tid, true);
+      }
+    }
+    // Else: tid not found in any session -> silent no-op (Objecter.cc:2934)!
+
+    UnlockRw(wid);
+    FinishWorker(wid);
+  }
+
+  // ---------------------------------------------------------------------------
   // Quiescence & Deadlock Checker
   // ---------------------------------------------------------------------------
   fun CheckQuiescenceOrDeadlock() {
     var ks: seq[int];
     var i: int;
     var w: tWorkerState;
+    var tid: int;
+    var op: tOpState;
 
     if (!phaseActive) {
       return;
@@ -4263,6 +4614,20 @@ machine ObjecterCluster {
 
     if (activeWorkers == 0) {
       if (checkQuiescent) {
+        if (cfg.enableResubmitTimeoutModel) {
+          ks = keys(ops);
+          i = 0;
+          while (i < sizeof(ks)) {
+            tid = ks[i];
+            op = ops[tid];
+            if (op.withTimeout && !op.finished && op.session != -1) {
+              announce eObjSpecLiveness,
+                format("op_timeout_lost: timed op tid {0} remained permanently stuck in session {1} after timeout fired (ontimeoutEventId={2})",
+                       tid, op.session, op.ontimeoutEventId);
+            }
+            i = i + 1;
+          }
+        }
         if (numInFlight != 0 || inflightOps != 0) {
           announce eObjSpecAccounting,
             format("num_in_flight / inflight_ops leak at quiescence: num_in_flight={0}, inflight_ops={1}",
@@ -4342,7 +4707,7 @@ machine ObjecterCluster {
       osdmapGen = 1;
       osdmapPauseRd = false;
       osdmapPauseWr = cfg.initPauseWr;
-      osdmapFull = false;
+      osdmapFull = cfg.initOsdmapFull;
       epochBarrier = cfg.initEpochBarrier;
       watermarkGen = 0;
 
@@ -4536,6 +4901,39 @@ machine ObjecterCluster {
         } else if (req.kind == ACT_SUBMIT_COMMAND) {
           w = DefaultWorker(0, this, WK_SUBMIT_COMMAND);
           w.osd = req.hobj;
+          SpawnWorker(w);
+        } else if (req.kind == ACT_OP_RESUBMIT_TIMED) {
+          w = DefaultWorker(0, this, WK_OP_SUBMIT);
+          w.pool = req.pool;
+          w.hobj = req.hobj;
+          w.priority = req.priority;
+          w.subsystem = req.subsystem;
+          w.intArg = 2;        // timed op resubmit scenario
+          w.boolA = req.flagA; // true = redirect, false = -EAGAIN
+          w.boolB = req.flagB; // true = stall second attempt
+          w.boolC = req.flagC; // true = relock on resubmit
+          SpawnWorker(w);
+        } else if (req.kind == ACT_OP_READ_RWORDERED) {
+          w = DefaultWorker(0, this, WK_OP_SUBMIT);
+          w.pool = req.pool;
+          w.hobj = req.hobj;
+          w.priority = req.priority;
+          w.subsystem = req.subsystem;
+          w.boolA = false;
+          w.boolB = req.flagB;
+          w.boolC = false; // CEPH_OSD_FLAG_READ (no WRITE)
+          w.intArg2 = 1;   // CEPH_OSD_FLAG_RWORDERED
+          SpawnWorker(w);
+        } else if (req.kind == ACT_OP_WRITE_FULL_TRY) {
+          w = DefaultWorker(0, this, WK_OP_SUBMIT);
+          w.pool = req.pool;
+          w.hobj = req.hobj;
+          w.priority = req.priority;
+          w.subsystem = req.subsystem;
+          w.boolA = false;
+          w.boolB = req.flagB;
+          w.boolC = true;  // CEPH_OSD_FLAG_WRITE
+          w.intArg2 = 2;   // CEPH_OSD_FLAG_FULL_TRY
           SpawnWorker(w);
         }
         i = i + 1;

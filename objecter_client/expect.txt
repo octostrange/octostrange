@@ -31,3 +31,7 @@ tcObjAsioCancelSuccessFix          holds
 tcObjAllFixedStress                holds
 tcObjChaosAllFixed                 holds
 tcObjChaosHeavyMap                 holds
+tcObjT_80754_Post                  violated op_timeout_lost
+tcObjT_80754_Fix                   holds
+tcObjT_81205_Post                  violated target_should_be_paused
+tcObjT_81205_Fix                   holds

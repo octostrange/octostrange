@@ -17,20 +17,20 @@ expiration, a stale OSD notify skips a peering interval's acknowledged writes,
 or power loss hits an NVMe drive mid-journal wrap.
 
 **OctoStrange** pairs formal [P](https://p-org.github.io/P/) models of Ceph
-protocols — across **RGW**, **CephFS**, **Classic OSD**, **Crimson/SeaStore**,
+protocols — across **RGW**, **CephFS**, **RBD**, **Classic OSD**, **Crimson/SeaStore**,
 **Objecter**, **Messenger v2**, and **Multi-RADOS Percolator** — with a PR triage CLI, deterministic
 `SyncPoint` latches, a closed-loop **CEGAR (Counterexample-Guided Abstraction
 Refinement)** agent (`./octostrange`), post-merge model co-evolution, and a
 risk-gated merge queue to surface data-loss, metadata-corruption, and crash
 futures before code lands.
 
-**12 formal P models** · **50,552 P LOC** · **1,031 verified scenarios** (`684` holds / `347` violated) · **324 `@ceph-anchor`s** · **53 historical replay cases**
+**14 formal P models** · **66,733 P LOC** · **1,115 verified scenarios** (`729` holds / `386` violated) · **543 `@ceph-anchor`s** · **65 historical replay cases**
 
 ## Documentation
 
 | Guide | Contents |
 |---|---|
-| **[Models](docs/models.md)** | Catalog of all 12 formal P models, properties, scenario counts, shared `common/` components, and `classifier.yaml` risk domains |
+| **[Models](docs/models.md)** | Catalog of all 14 formal P models, properties, scenario counts, shared `common/` components, and `classifier.yaml` risk domains |
 | **[Quickstart & Usage](docs/quickstart.md)** | Prerequisites, running P models (`run.sh` / `deep.sh` / `./octostrange`), PR triage, CEGAR agent backends, `vstart` + `SyncPoint` helpers, post-merge sync, and merge queue |
 | **[Methodology & Techniques](docs/methodology.md)** | Paired regression witnesses, Smithy/statechart specs, CEGAR loop, deterministic `SyncPoint` soundness gate, post-merge co-evolution, risk-gated merge queue, and empirical replay/blinded results |
 | **[Found Issues](docs/found-issues.md)** | Upstream Ceph bugs, PR-review findings, and protocol defects surfaced across all models, with dedicated **Tracker** and **PR** columns |
@@ -47,7 +47,7 @@ dotnet tool install --global P
 # Run a model against its expect.txt (default: 20,000 PCT-3 schedules)
 ./run.sh rgw_olh 20000 16
 
-# Verify zero P -tc prefix collisions and expect.txt coverage across all 12 models
+# Verify zero P -tc prefix collisions and expect.txt coverage across all 14 models
 ./octostrange check-names
 
 # Triage an upstream Ceph PR or run the closed-loop CEGAR agent
@@ -67,12 +67,14 @@ See [Quickstart & Usage](docs/quickstart.md) for all CLI subcommands, supported 
 | [`rgw_multisite_sync`](rgw_multisite_sync/README.md) | RGW | 18 | Active-active 2-zone OLH convergence, suspended delete-marker sync, OIDC `mdlog`, forwarded IAM/STS |
 | [`cephfs_rados_fsync`](cephfs_rados_fsync/README.md) | CephFS | 20 | "RADOS fsync" ([PR `#70356`](https://github.com/ceph/ceph/pull/70356)): `ObjectCacher`, `Filer::probe`, MDS `Locker`, cap flush ordering |
 | [`pg_peering`](pg_peering/README.md) | Classic OSD | 15 | Replicated PG peering (`GetInfo`/`GetLog`/`GetMissing`, `up_thru`, `maybe_went_rw`, `osd_lost`) |
-| [`pg_statechart`](pg_statechart/README.md) | Classic OSD | 55 | Full `boost::statechart` `PeeringState` (35 states, 184 reactions), recovery/backfill/delete, PG limits, netsplits |
+| [`pg_statechart`](pg_statechart/README.md) | Classic OSD | 61 | Full `boost::statechart` `PeeringState` (35 states, 184 reactions), recovery/backfill/delete, PG read leases, PG limits, netsplits |
 | [`rados_percolator`](rados_percolator/README.md) | RADOS Txn | 26 | Multi-RADOS Percolator + Async Commit / 1PC / `max_ts` failover safety (`cls_percolator`) |
-| [`crimson_seastore_rbm`](crimson_seastore_rbm/README.md) | Crimson | 19 | SeaStore RBM & CBJ power-loss durability, journal headers, NVMe/SPDK VWC, inplace rewrites |
-| [`crimson_osd_pipeline`](crimson_osd_pipeline/README.md) | Crimson | 33 | Crimson OSD Seastar pipeline, OBC locking, replica reads, `pg_committed_to`, OMAP recovery, requeue |
-| [`objecter_client`](objecter_client/README.md) | RADOS Client | 31 | Objecter op/linger/command lifecycles, `SplitOp`, multi-epoch OSDMap, pool EIO/migration, backoffs, cancellation, P chaos |
-| [`msgr_v2`](msgr_v2/README.md) | Messenger v2 | 44 | Classic `AsyncMessenger` + Crimson `crimson::net` msgr2 protocol, cross-worker/cross-core handoffs, Classic↔Crimson interop |
+| [`crimson_seastore_rbm`](crimson_seastore_rbm/README.md) | Crimson | 21 | SeaStore RBM & CBJ power-loss durability, journal headers, NVMe/SPDK VWC, multi-device cleaners, inplace rewrites |
+| [`crimson_osd_pipeline`](crimson_osd_pipeline/README.md) | Crimson | 37 | Crimson OSD Seastar pipeline, OBC locking, replica reads, `pg_committed_to`, OMAP/backfill recovery, requeue |
+| [`objecter_client`](objecter_client/README.md) | RADOS Client | 35 | Objecter op/linger/command lifecycles, `SplitOp`, multi-epoch OSDMap, pool EIO/migration, backoffs, cancellation, P chaos |
+| [`msgr_v2`](msgr_v2/README.md) | Messenger v2 | 46 | Classic `AsyncMessenger` + Crimson `crimson::net` msgr2 protocol, cross-worker/cross-core handoffs, Classic↔Crimson interop |
+| [`rbd_layering_snap`](rbd_layering_snap/README.md) | RBD | 39 | `librbd` + `cls_rbd` layering, v1/v2 clones, snapshots, flatten, copy-up, ObjectMap/`FAST_DIFF`, trim, trash, deep-copy, P chaos |
+| [`rbd_exclusive_lock`](rbd_exclusive_lock/README.md) | RBD | 27 | `librbd` `ManagedLock`/`ExclusiveLock`, `Watcher`/`ImageWatcher`, `ImageState`, forwarded RPCs, `cls_lock` cookie reuse, P chaos |
 
 Full model specifications, P LOC breakdowns, `@ceph-anchor` counts, and shared `common/` components are documented in [docs/models.md](docs/models.md).
 

@@ -1,6 +1,6 @@
 # Formal P Models
 
-OctoStrange maintains **12 formal [P](https://p-org.github.io/P/) 3.1.0 models** (**50,552 P LOC** including `common/`, **1,031 verified scenarios**, and **324 `@ceph-anchor` bindings**) covering Ceph RGW, CephFS, Classic OSD peering/statechart, Multi-RADOS Percolator transactions, Crimson OSD / SeaStore RBM, RADOS Objecter, and Classic/Crimson Messenger v2.
+OctoStrange maintains **14 formal [P](https://p-org.github.io/P/) 3.1.0 models** (**66,733 P LOC** including `common/`, **1,115 verified scenarios**, and **543 `@ceph-anchor` bindings**) covering Ceph RGW, CephFS, RBD, Classic OSD peering/statechart, Multi-RADOS Percolator transactions, Crimson OSD / SeaStore RBM, RADOS Objecter, and Classic/Crimson Messenger v2.
 
 Each model faithfully encodes Ceph's implementation **as it is** behind configuration flags (`tCfg`), alongside toggleable mechanisms and proposed fixes. Every bug scenario is paired: a `violated` configuration proves the model can observe the failure, and a `holds` configuration verifies the fix under thousands of concurrent schedules.
 
@@ -14,14 +14,16 @@ Each model faithfully encodes Ceph's implementation **as it is** behind configur
 | [`rgw_multisite_sync`](../rgw_multisite_sync/README.md) | RGW | 2,670 | 18 (`10` / `8`) | 12 | `e8673cb1f8` |
 | [`cephfs_rados_fsync`](../cephfs_rados_fsync/README.md) | CephFS | 1,225 | 20 (`10` / `10`) | 15 | `e8673cb1f8` |
 | [`pg_peering`](../pg_peering/README.md) | Classic OSD | 2,874 | 15 (`10` / `5`) | 16 | `86c0b88b68` |
-| [`pg_statechart`](../pg_statechart/README.md) | Classic OSD | 8,437 | 55 (`36` / `19`) | 18 | `86c0b88b68` |
+| [`pg_statechart`](../pg_statechart/README.md) | Classic OSD | 8,977 | 61 (`39` / `22`) | 24 | `86c0b88b68` |
 | [`rados_percolator`](../rados_percolator/README.md) | RADOS Txn | 2,374 | 26 (`14` / `12`) | 2 | `e8673cb1f8` |
-| [`crimson_seastore_rbm`](../crimson_seastore_rbm/README.md) | Crimson | 3,719 | 19 (`10` / `9`) | 47 | `270313dc21` |
-| [`crimson_osd_pipeline`](../crimson_osd_pipeline/README.md) | Crimson | 2,304 | 33 (`21` / `12`) | 35 | `270313dc21` |
-| [`objecter_client`](../objecter_client/README.md) | RADOS Client | 5,748 | 31 (`17` / `14`) | 65 | `270313dc21` |
-| [`msgr_v2`](../msgr_v2/README.md) | Messenger v2 | 6,878 | 44 (`24` / `20`) | 65 | `270313dc21` |
+| [`crimson_seastore_rbm`](../crimson_seastore_rbm/README.md) | Crimson | 3,911 | 21 (`11` / `10`) | 53 | `270313dc21` |
+| [`crimson_osd_pipeline`](../crimson_osd_pipeline/README.md) | Crimson | 3,055 | 37 (`23` / `14`) | 43 | `270313dc21` |
+| [`objecter_client`](../objecter_client/README.md) | RADOS Client | 6,273 | 35 (`19` / `16`) | 72 | `270313dc21` |
+| [`msgr_v2`](../msgr_v2/README.md) | Messenger v2 | 7,052 | 46 (`25` / `21`) | 66 | `270313dc21` |
+| [`rbd_layering_snap`](../rbd_layering_snap/README.md) | RBD | 7,275 | 39 (`21` / `18`) | 114 | `270313dc21` |
+| [`rbd_exclusive_lock`](../rbd_exclusive_lock/README.md) | RBD | 6,724 | 27 (`15` / `12`) | 77 | `270313dc21` |
 | [`common/`](../common/) | Shared | 189 | — | — | — |
-| **Total** | — | **50,552** | **1,031 (`684` / `347`)** | **324** | — |
+| **Total** | — | **66,733** | **1,115 (`729` / `386`)** | **543** | — |
 
 Per-model upstream watermarks, promoted PRs, and tracked regressions live in [`baseline.yaml`](../baseline.yaml).
 
@@ -112,14 +114,30 @@ Models Crimson OSD's Seastar-native per-PG / per-OBC pipeline (`ClientRequest`, 
 ### [`objecter_client`](../objecter_client/README.md)
 Models Ceph's RADOS client `Objecter` (`src/osdc/Objecter.{h,cc}`, `SplitOp.{h,cc}`, `ceph_timer.h`), including shared/unique `rwlock` lock-drop windows, `osd_sessions` / `homeless_session` / `splitop_session`, `check_latest_map_ops`, `num_in_flight` accounting, multi-epoch `handle_osd_map()`, pool `FLAG_EIO` & migration watermarks, `MOSDBackoff` priority/pause races, `LingerOp` watch/reconnect/cancel lifecycles, `CommandOp` timeout timers, and Boost.Asio / `subsystem_cancel` / `op_cancel_writes` cancellation.
 
-- **Scope:** 14 paired upstream `Main` vs `Fix` scenarios + 1 all-fixed concurrent stress test + 2 unscripted `choose(...)` chaos exploration scenarios (`31/31` verified; `80,000` chaos schedules across `--sch-random`, `--sch-pct 5`, `--sch-pos`, and `--sch-feedbackpct 5`).
+- **Scope:** 14 paired upstream `Main` vs `Fix` scenarios + 2 historical replay pairs (`T36` `#80754`, `T37` `#81205`) + 1 all-fixed concurrent stress test + 2 unscripted `choose(...)` chaos exploration scenarios (`35/35` verified; `80,000` chaos schedules across `--sch-random`, `--sch-pct 5`, `--sch-pos`, and `--sch-feedbackpct 5`).
 - **Key properties (`ObjecterSafety`):** Crash/assert freedom (`eObjSpecAbort`), lock/lifetime safety (`eObjSpecDataRace`), inflight accounting (`eObjSpecAccounting`), fencing/cancellation/EIO safety (`eObjSpecSafety`), backoff/cancel/timeout liveness (`eObjSpecLiveness`), and watch callback integrity (`eObjSpecCallback`).
 
 ### [`msgr_v2`](../msgr_v2/README.md)
 Models **both** Classic `AsyncMessenger` v2 (`src/msg/async/{ProtocolV2,AsyncConnection,AsyncMessenger}.{h,cc}`) and Crimson Seastar Messenger v2 (`src/crimson/net/{ProtocolV2,io_handler,SocketConnection,SocketMessenger,FrameAssemblerV2,Socket}.{h,cc}`), plus **Classic ↔ Crimson msgr2 wire interoperability**.
 
-- **Scope:** 20 paired upstream `Main` vs `Fix` scenarios (9 Classic, 9 Crimson cross-core `ProtocolV2`↔`IOHandler` including 2 bugs discovered by P chaos, 2 Classic↔Crimson interop & shared protocol) + 1 all-fixed concurrent stress test + 3 unscripted `choose(...)` chaos exploration scenarios (`44/44` verified; `240,000` chaos schedules across all 4 PChecker strategies). Covers `server_cookie` session validation, `lossless_peer` `out_seq` & stale `connect_seq` resets, cross-worker `EventCenter` / `reuse_connection` races, old-message RX wedge, `STANDBY` keepalives, `handle_message_ack` > 128 drain, `STATE_SHUTTING_DOWN`, `peer_addrs` drift zombie connections, Crimson `to_new_sid`/`cleanup_prv_shard`/`protocol_is_connected`/`mark_down`/stale `notify_out_fault`/inverted `trigger_replacing` & `close_io` dispatcher ordering, and Classic `lossy_client` interop.
+- **Scope:** 20 paired upstream `Main` vs `Fix` scenarios (9 Classic, 9 Crimson cross-core `ProtocolV2`↔`IOHandler` including 2 bugs discovered by P chaos, 2 Classic↔Crimson interop & shared protocol) + 1 historical replay pair (`T38` `#55851`) + 1 all-fixed concurrent stress test + 3 unscripted `choose(...)` chaos exploration scenarios (`46/46` verified; `240,000` chaos schedules across all 4 PChecker strategies). Covers `server_cookie` session validation, `lossless_peer` `out_seq` & stale `connect_seq` resets, cross-worker `EventCenter` / `reuse_connection` races, old-message RX wedge, `STANDBY` keepalives, `handle_message_ack` > 128 drain, `STATE_SHUTTING_DOWN`, `peer_addrs` drift zombie connections, Crimson `to_new_sid`/`cleanup_prv_shard`/`protocol_is_connected`/`mark_down`/stale `notify_out_fault`/inverted `trigger_replacing` & `close_io` dispatcher ordering, and Classic `lossy_client` interop.
 - **Key properties (`MsgrV2Safety`):** Crash/abort freedom (`eMsgrSpecAbort`), contiguous per-session sequence & incarnation safety (`eMsgrSpecSeqViolation`), zero silent loss or double-free (`eMsgrSpecMsgLossOrDup`), dispatcher callback ordering (`eMsgrSpecOrderViolation`), RX/keepalive/ACK/reconnect liveness (`eMsgrSpecLiveness`), cross-worker/cross-core memory & socket safety (`eMsgrSpecRaceOrUaf`), and metadata integrity (`eMsgrSpecMetaCorrupt`).
+
+---
+
+## RBD Models
+
+### [`rbd_layering_snap`](../rbd_layering_snap/README.md)
+Models Ceph's `librbd` + `cls_rbd` layering, v1/v2 clones (including 3-level chains `GP -> P -> GC`), snapshots (create, remove, rollback, protect/unprotect, rename, trash, limits), shallow and `DEEP_FLATTEN` flatten, `CopyupRequest`/`ObjectRequest` copy-up, `ObjectMap` & `FAST_DIFF`, resize/trim, trash, mirror-aware image removal, and deep-copy.
+
+- **Scope:** 17 paired upstream `Main` vs `Fix` scenarios (including 3 upstream defects uncovered by unscripted P chaos and 1 live `main` bug uncovered by zero-leakage blinded modeling) + 1 historical replay pair (`T44` `#68998`) + 1 combined stress test + 2 unscripted `choose(...)` chaos suites (`39/39` verified; `40,000` chaos schedules green across `--sch-random`, `--sch-pct 5`, `--sch-pos`, and `--sch-feedbackpct 5`).
+- **Key properties (`RbdLayeringSafety`):** Layered logical data integrity (`eRbdSpecDataCorruption`), `ObjectMap`/`FAST_DIFF` soundness (`eRbdSpecFastDiff`), clone/snapshot referential integrity (`eRbdSpecLayering`), `ObjectMap` memory safety (`eRbdSpecMemory`), write-blocker/`FlushTracker`/trash liveness (`eRbdSpecLiveness`), `snap_limit`/trash metadata integrity (`eRbdSpecMetadata`), and API/copy-up mutual exclusion (`eRbdSpecSafety`).
+
+### [`rbd_exclusive_lock`](../rbd_exclusive_lock/README.md)
+Models Ceph's `librbd` exclusive locking stack (`ManagedLock`, `ExclusiveLock`, `PreAcquireRequest`/`PostAcquireRequest`/`PreReleaseRequest`, `ImageDispatch`, `Watcher`/`ImageWatcher`/`RewatchRequest`/`Notifier`, `ImageState`, `RefreshRequest`/`SetSnapRequest`/`CloseRequest`, `Operations`, `DisableFeaturesRequest`, `cls_lock::set_cookie`, and `Objecter` `LingerOp` cookie reuse / `finish_strand`).
+
+- **Scope:** 12 paired upstream `Main` vs `Fix` scenarios (including 3 upstream defects uncovered by unscripted P chaos) + 1 combined multi-client stress test + 2 unscripted `choose(...)` chaos suites (`27/27` verified; `40,000` chaos schedules green across all 4 PChecker strategies).
+- **Key properties (`RbdLockSafety`):** AB-BA mutex and circular queue deadlock freedom (`eRbdSpecDeadlock`), forwarded-RPC & `STATE_WAITING_FOR_REGISTER` liveness (`eRbdSpecLiveness`), heap UAF/double-free freedom (`eRbdSpecUaf`), exclusive-lock fencing & split-brain freedom (`eRbdSpecSplitBrain`), `ceph_assert` abort freedom (`eRbdSpecAbort`), and FIFO action-queue/watch-handle contract integrity (`eRbdSpecContract`).
 
 ---
 
@@ -132,7 +150,7 @@ P has no generics, so shared files define structural contracts (types and machin
 
 ## Risk Domain Routing (`classifier.yaml`)
 
-[`classifier.yaml`](../classifier.yaml) maps Ceph source paths and C++ symbols across **16 risk domains** (plus **11 static sibling-site / lifetime rules**) to the corresponding P model slices and fault-injection hooks:
+[`classifier.yaml`](../classifier.yaml) maps Ceph source paths and C++ symbols across **18 risk domains** (plus **11 static sibling-site / lifetime rules**) to the corresponding P model slices and fault-injection hooks:
 
 | Domain | Risk | Mapped Model(s) |
 |---|---|---|
@@ -152,3 +170,5 @@ P has no generics, so shared files define structural contracts (types and machin
 | `crimson_osd_pipeline` | Critical | `crimson_osd_pipeline` |
 | `objecter_client` | Critical | `objecter_client` |
 | `msgr_v2` | Critical | `msgr_v2` |
+| `rbd_layering_snap` | Critical | `rbd_layering_snap` |
+| `rbd_exclusive_lock` | Critical | `rbd_exclusive_lock` |

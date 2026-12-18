@@ -590,6 +590,116 @@ domains:
     injection_hooks: []
     sibling_rules: []
 
+  rbd_exclusive_lock:
+    risk: critical
+    description: "RBD ExclusiveLock/ManagedLock state machine, Watcher/ImageWatcher rewatch & notify RPC forwarding, ImageState/Refresh/SetSnap/Close coordination, and exclusive_lock::ImageDispatch lifetime"
+    files:
+      - "src/librbd/ManagedLock.cc"
+      - "src/librbd/ManagedLock.h"
+      - "src/librbd/ExclusiveLock.cc"
+      - "src/librbd/ExclusiveLock.h"
+      - "src/librbd/exclusive_lock/"
+      - "src/librbd/managed_lock/"
+      - "src/librbd/Watcher.cc"
+      - "src/librbd/Watcher.h"
+      - "src/librbd/watcher/"
+      - "src/librbd/ImageWatcher.cc"
+      - "src/librbd/ImageWatcher.h"
+      - "src/librbd/ImageState.cc"
+      - "src/librbd/ImageState.h"
+      - "src/librbd/Operations.cc"
+      - "src/librbd/image/RefreshRequest.cc"
+      - "src/librbd/image/SetSnapRequest.cc"
+      - "src/librbd/image/CloseRequest.cc"
+      - "src/librbd/operation/DisableFeaturesRequest.cc"
+      - "src/cls/lock/cls_lock.cc"
+    symbols:
+      - "ManagedLock"
+      - "ExclusiveLock"
+      - "send_acquire_lock"
+      - "send_reacquire_lock"
+      - "reacquire_lock"
+      - "revert_to_unlock_state"
+      - "post_acquire_lock_handler"
+      - "PreReleaseRequest"
+      - "PostAcquireRequest"
+      - "PreAcquireRequest"
+      - "prepare_async_request"
+      - "notify_async_complete"
+      - "unregister_watch"
+      - "handle_rewatch"
+      - "prepare_lock"
+      - "handle_prepare_lock_complete"
+      - "handle_acquire_lock"
+      - "set_cookie"
+    models:
+      - name: rbd_exclusive_lock
+        prefixes: ["tcRbdLock"]
+    injection_hooks: []
+    sibling_rules: []
+
+  rbd_layering_snap:
+    risk: critical
+    description: "RBD Layering, v1/v2 clones, snapshots (create/remove/rollback/protect/unprotect/limit), flatten, copy-up, ObjectMap/Fast-Diff, Resize/Trim, Trash, DeepCopy, and cls_rbd metadata"
+    files:
+      - "src/librbd/ImageCtx.cc"
+      - "src/librbd/ImageCtx.h"
+      - "src/librbd/ObjectMap.cc"
+      - "src/librbd/ObjectMap.h"
+      - "src/librbd/object_map/"
+      - "src/librbd/operation/SnapshotCreateRequest.cc"
+      - "src/librbd/operation/SnapshotRemoveRequest.cc"
+      - "src/librbd/operation/SnapshotRollbackRequest.cc"
+      - "src/librbd/operation/SnapshotProtectRequest.cc"
+      - "src/librbd/operation/SnapshotUnprotectRequest.cc"
+      - "src/librbd/operation/FlattenRequest.cc"
+      - "src/librbd/operation/ResizeRequest.cc"
+      - "src/librbd/operation/TrimRequest.cc"
+      - "src/librbd/operation/RebuildObjectMapRequest.cc"
+      - "src/librbd/image/CloneRequest.cc"
+      - "src/librbd/image/AttachParentRequest.cc"
+      - "src/librbd/image/DetachParentRequest.cc"
+      - "src/librbd/image/AttachChildRequest.cc"
+      - "src/librbd/image/DetachChildRequest.cc"
+      - "src/librbd/image/RefreshParentRequest.cc"
+      - "src/librbd/image/RemoveRequest.cc"
+      - "src/librbd/image/PreRemoveRequest.cc"
+      - "src/librbd/io/CopyupRequest.cc"
+      - "src/librbd/io/ObjectRequest.cc"
+      - "src/librbd/io/WriteBlockImageDispatch.cc"
+      - "src/librbd/io/FlushTracker.cc"
+      - "src/librbd/deep_copy/"
+      - "src/librbd/trash/"
+      - "src/librbd/api/Trash.cc"
+      - "src/librbd/api/DiffIterate.cc"
+      - "src/cls/rbd/cls_rbd.cc"
+    symbols:
+      - "add_snap"
+      - "update_snap_context"
+      - "detach_child"
+      - "detach_parent"
+      - "SnapshotCreateRequest"
+      - "SnapshotRemoveRequest"
+      - "SnapshotRollbackRequest"
+      - "SnapshotProtectRequest"
+      - "SnapshotUnprotectRequest"
+      - "FlattenRequest"
+      - "CopyupRequest"
+      - "handle_copyup"
+      - "WriteBlockImageDispatch"
+      - "FlushTracker"
+      - "DiffRequest"
+      - "handle_disable_mirror"
+      - "set_protection_status"
+      - "snapshot_add"
+      - "snapshot_remove"
+      - "trash_state_set"
+    models:
+      - name: rbd_layering_snap
+        prefixes: ["tcRbdLayer"]
+    injection_hooks: []
+    sibling_rules: []
+
 sibling_rules:
   null_instance_ctx_copy:
     severity: high

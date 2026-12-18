@@ -122,11 +122,16 @@ type tCfg = (
   // Merge uses bp (not ex->get_bptr()), never overwrites unjournaled unmodified blocks in-place
   fixInplaceSafeWrites: bool,
 
+  // Historical #75598 (0e0aa500 / fix PR #69153 dc2cf00e89):
+  // make_transaction_manager() drops secondary SEGMENTED sms and instantiates RBMCleaner
+  fixSecondarySegCleaner: bool,
+
   // Environment / SeaStore runtime configuration:
   hasVwc: bool,                 // Drive has volatile write cache (SPDK / Kernel PI without O_DSYNC)
   allowHeaderTear: bool,        // Powerloss may tear a single in-place header write
   allowMultiBlockTear: bool,    // Powerloss may tear a multi-block / gap-spanning in-place write
   tailIncludeAlloc: bool,       // Multi-tier mode where alloc_tail lags behind dirty_tail
+  hasSecondarySegmented: bool,  // Multi-tier RBM primary + SEGMENTED secondary_devices in make_transaction_manager
   deltaOverwriteEnabled: bool,  // seastore_data_delta_based_overwrite > 0
   batchPendingBeforeFlush: bool,// RecordSubmitter holds record in pending batch until flush/next submit
   ioDepthLimit: int             // seastore_journal_iodepth_limit (default 5 in Ceph; 2 in model)
@@ -241,6 +246,8 @@ event eOpDone: (opId: int, ok: bool);
 
 // Internal worker completion to SeaStore
 event eWorkerDone: int;
+// Background cleaner tick (ExtentPlacementManager::BackgroundProcess -> AsyncCleaner::clean_space)
+event eBgCleanTick;
 
 // Spec monitor events
 event eSpecQueueExt: (extId: int, present: bool, blk0: int, blk1: int);

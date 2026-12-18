@@ -81,3 +81,14 @@ test tcObjChaosAllFixed [main=TestObjChaosAllFixed]:
 
 test tcObjChaosHeavyMap [main=TestObjChaosHeavyMap]:
   assert ObjecterSafety in (union System, { TestObjChaosHeavyMap });
+
+// Historical replay counterexamples (#80754, #81205)
+test tcObjT_80754_Post [main=TestObjT_80754_Post]:
+  assert ObjecterSafety in (union System, { TestObjT_80754_Post });
+test tcObjT_80754_Fix [main=TestObjT_80754_Fix]:
+  assert ObjecterSafety in (union System, { TestObjT_80754_Fix });
+
+test tcObjT_81205_Post [main=TestObjT_81205_Post]:
+  assert ObjecterSafety in (union System, { TestObjT_81205_Post });
+test tcObjT_81205_Fix [main=TestObjT_81205_Fix]:
+  assert ObjecterSafety in (union System, { TestObjT_81205_Fix });

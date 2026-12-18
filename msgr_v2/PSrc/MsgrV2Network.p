@@ -49,6 +49,12 @@ type tClassicConn = (
   rxBufferedMsgs: seq[tWireFrame],
   acceptWindowActive: bool,   // true in unlocked window after accept_conn() in send_server_ident()
   features: int,
+  peerSupportedRev1: bool,    // HAVE_MSGR2_FEATURE(peer_supported_features, REVISION_1)
+  txIsRev1: bool,             // tx_frame_asm.m_is_rev1
+  rxIsRev1: bool,             // rx_frame_asm.m_is_rev1
+  txDescsCount: int,          // tx_frame_asm.m_descs.size()
+  txAsmInProgress: bool,      // true between assemble_frame() and get_frame_onwire_len()
+  txAssembledRev1: bool,      // m_is_rev1 snapshot used by assemble_frame()
   reconnectAttempts: int,
   deliverCount: int,
   isAnon: bool
@@ -287,6 +293,17 @@ machine MsgrV2Network {
       wQ1 += (sizeof(wQ1), t);
     } else {
       wQ2 += (sizeof(wQ2), t);
+    }
+    KickScheduler();
+  }
+
+  fun EnqueueWorkerHead(lane: int, t: tAsyncTask) {
+    if (lane == 0) {
+      wQ0 += (0, t);
+    } else if (lane == 1) {
+      wQ1 += (0, t);
+    } else {
+      wQ2 += (0, t);
     }
     KickScheduler();
   }
@@ -710,6 +727,12 @@ machine MsgrV2Network {
       rxBufferedMsgs = default(seq[tWireFrame]),
       acceptWindowActive = false,
       features = 1,
+      peerSupportedRev1 = false,
+      txIsRev1 = false,
+      rxIsRev1 = false,
+      txDescsCount = 0,
+      txAsmInProgress = false,
+      txAssembledRev1 = false,
       reconnectAttempts = 0,
       deliverCount = 0,
       isAnon = isAnon
@@ -784,6 +807,12 @@ machine MsgrV2Network {
       rxBufferedMsgs = default(seq[tWireFrame]),
       acceptWindowActive = false,
       features = 1,
+      peerSupportedRev1 = true,
+      txIsRev1 = true,
+      rxIsRev1 = true,
+      txDescsCount = 0,
+      txAsmInProgress = false,
+      txAssembledRev1 = false,
       reconnectAttempts = 0,
       deliverCount = 0,
       isAnon = false
@@ -813,6 +842,9 @@ machine MsgrV2Network {
     }
     c.protoState = CS_SESSION_CONNECTING;
     c.connState = ACS_ESTABLISHED;
+    c.peerSupportedRev1 = true;
+    c.txIsRev1 = true;
+    c.rxIsRev1 = true;
     c.globalSeq = NextGlobalSeq(p, 0);
     // ProtocolV2.cc:1976-1978: lossy client intentionally sends client_cookie = 0!
     if (!PolLossy(c.policy) && c.clientCookie == 0) {
@@ -1211,6 +1243,16 @@ machine MsgrV2Network {
     if (!c.reconnecting) {
       ex.clientCookie = c.clientCookie;
       ex.features = c.features;
+      if (!cfg.fixClassicReuseFrameAsmRace) {
+        // Historical #55851 (PR #35816, ProtocolV2.cc:2648-2650): runs directly on connection->center (Worker B)
+        // while existing->center (Worker A) can be inside unlocked write_message() ->
+        // append_frame() -> Frame::get_buffer(tx_frame_asm)!
+        // FrameAssembler::set_is_rev1() unconditionally calls m_descs.clear()!
+        ex.peerSupportedRev1 = c.peerSupportedRev1;
+        ex.txDescsCount = 0;
+        ex.txIsRev1 = c.txIsRev1;
+        ex.rxIsRev1 = c.rxIsRev1;
+      }
     }
     ex.peerGlobalSeq = c.peerGlobalSeq;
 
@@ -1243,6 +1285,7 @@ machine MsgrV2Network {
     t.arg3 = c.authMeta;
     t.arg4 = c.compMeta;
     t.flag1 = c.reconnecting;
+    t.flag2 = c.txIsRev1;
     EnqueueWorker(ex.center, t);
 
     // Keep sock pointing to newSockId until deactivate_existing installs it
@@ -1272,6 +1315,14 @@ machine MsgrV2Network {
       // FIX #2: assign auth_meta/comp_meta inside deactivate_existing AFTER warped reset_recv_state!
       ex.authMeta = t.arg3;
       ex.compMeta = t.arg4;
+    }
+    if (cfg.fixClassicReuseFrameAsmRace && !t.flag1) {
+      // Fixed #55851 (PR #47301 / c04256bab8): apply peer_supported_features and tx/rx_frame_asm.set_is_rev1()
+      // inside deactivate_existing on existing->center (serialized with write_event/write_message)!
+      ex.peerSupportedRev1 = t.flag2;
+      ex.txDescsCount = 0;
+      ex.txIsRev1 = t.flag2;
+      ex.rxIsRev1 = t.flag2;
     }
 
     if (ex.protoState == CS_NONE) {
@@ -1408,6 +1459,12 @@ machine MsgrV2Network {
         ClassicFault(p, cid);
         return;
       }
+    }
+
+    if (!c.txIsRev1 || !c.rxIsRev1 || !c.peerSupportedRev1) {
+      announce eMsgrSpecMetaCorrupt,
+        "send_server_ident ran with stale rev0 tx/rx_frame_asm or peer_supported_features";
+      return;
     }
 
     f = EmptyFrame(c.sockId, FT_SERVER_IDENT, p);
@@ -1830,6 +1887,58 @@ machine MsgrV2Network {
         ClassicFault(p, cid);
         return;
       }
+    }
+
+    // Frame::get_buffer(tx_frame_asm) step 1 (frames_v2.h:393): assemble_frame() populates m_descs
+    // without holding connection->lock or connection->write_lock!
+    // Enqueue step 2 (frames_v2.h:395: get_frame_onwire_len()) at HEAD of workerId so Worker A
+    // finishes write_message() before dequeuing deactivate_existing, while Worker B can race!
+    c.txDescsCount = 4;
+    c.txAsmInProgress = true;
+    c.txAssembledRev1 = c.txIsRev1;
+    clConns[cid] = c;
+
+    t = EmptyTask(TK_CL_WRITE_MSG_CHECK_LEN, p, cid, workerId);
+    t.arg1 = payloadId;
+    t.arg2 = expectedSockId;
+    EnqueueWorkerHead(workerId, t);
+  }
+
+  // @ceph-anchor src/msg/async/frames_v2.h:get_buffer
+  fun ClassicWriteMessageCheckLen(p: int, cid: int, workerId: int, payloadId: int, expectedSockId: int) {
+    var c: tClassicConn;
+    var f: tWireFrame;
+    var t: tAsyncTask;
+
+    if (!(cid in clConns)) {
+      return;
+    }
+    c = clConns[cid];
+    if (c.center != workerId) {
+      announce eMsgrSpecAbort,
+        format("ceph_assert(center->in_thread()) failed in write_message on stale Worker {0}", workerId);
+      return;
+    }
+
+    // Frame::get_buffer(tx_frame_asm) step 2 (frames_v2.h:395,281):
+    // ceph_assert(bl.length() == tx_frame_asm.get_frame_onwire_len()) -> get_epilogue_onwire_len()
+    // asserts !m_descs.empty()! Runs unconditionally after assemble_frame() with NO locks held!
+    if (c.txDescsCount == 0) {
+      announce eMsgrSpecAbort,
+        "ceph_assert(!m_descs.empty()) failed in tx_frame_asm.get_frame_onwire_len(): cross-worker reuse_connection() called tx_frame_asm.set_is_rev1() during unlocked write_message()";
+      return;
+    }
+    if (c.txIsRev1 != c.txAssembledRev1) {
+      announce eMsgrSpecAbort,
+        "ceph_assert(bl.length() == tx_frame_asm.get_frame_onwire_len()) failed: cross-worker reuse_connection() mutated m_is_rev1 during unlocked write_message()";
+      return;
+    }
+
+    c.txAsmInProgress = false;
+    if (!c.canWrite || c.protoState != CS_READY || c.sockId != expectedSockId) {
+      c.outgoingBlBusyWriter = false;
+      clConns[cid] = c;
+      return;
     }
 
     c.outgoingBlLen = c.outgoingBlLen + 1;
@@ -3034,6 +3143,8 @@ machine MsgrV2Network {
         cl.sentQueue = default(seq[tMsgItem]);
         cl.outgoingBlLen = 0;
         cl.outgoingBlBusyWriter = false;
+        cl.txDescsCount = 0;
+        cl.txAsmInProgress = false;
         cl.pendingReadActive = false;
         cl.throttleHeld = 0;
         cl.rxBufferedMsgs = default(seq[tWireFrame]);
@@ -4155,6 +4266,8 @@ machine MsgrV2Network {
       ClassicWriteEvent(t.peer, t.cid, execLane);
     } else if (t.kind == TK_CL_WRITE_MSG_UNLOCKED) {
       ClassicWriteMessage(t.peer, t.cid, execLane, t.arg1, t.arg2, t.arg3);
+    } else if (t.kind == TK_CL_WRITE_MSG_CHECK_LEN) {
+      ClassicWriteMessageCheckLen(t.peer, t.cid, execLane, t.arg1, t.arg2);
     } else if (t.kind == TK_CL_RESET_RECV_STATE) {
       if (t.cid in clConns) {
         ClassicResetSecurity(t.peer, t.cid);

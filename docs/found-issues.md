@@ -9,16 +9,18 @@ Issues, protocol races, and PR-review defects surfaced by OctoStrange's formal P
 | [`rgw_overwrite`](../rgw_overwrite/README.md) | 16 | 11 | [RGW Overwrites & Multipart](#rgw-overwrites-copies-multipart-dedup--conditional-requests-rgw_overwrite) |
 | [`rgw_olh`](../rgw_olh/README.md) | 2 | 4 | [RGW OLH & Null-Version Duality](#rgw-olh--null-version-duality-rgw_olh) |
 | [`rgw_iam_sts`](../rgw_iam_sts/README.md) | 11 | 6 | [RGW IAM & STS](#rgw-iam--sts-rgw_iam_sts) |
-| [`pg_peering`](../pg_peering/README.md) & [`pg_statechart`](../pg_statechart/README.md) | 7 | — | [Classic OSD Peering & Statechart](#classic-osd-peering--statechart-pg_peering-pg_statechart) |
+| [`pg_peering`](../pg_peering/README.md) & [`pg_statechart`](../pg_statechart/README.md) | 8 | — | [Classic OSD Peering & Statechart](#classic-osd-peering--statechart-pg_peering-pg_statechart) |
 | [`cephfs_rados_fsync`](../cephfs_rados_fsync/README.md) | — | 9 | [CephFS "RADOS fsync"](#cephfs-rados-fsync-pr-review-cephfs_rados_fsync) |
 | [`crimson_seastore_rbm`](../crimson_seastore_rbm/README.md) | 9 | — | [Crimson SeaStore RBM & CBJ](#crimson-seastore-rbm--cbj-crimson_seastore_rbm) |
 | [`crimson_osd_pipeline`](../crimson_osd_pipeline/README.md) | 13 *(live-confirmed)* | — | [Crimson OSD Seastar Pipeline](#crimson-osd-seastar-pipeline-crimson_osd_pipeline) |
 | [`objecter_client`](../objecter_client/README.md) | 16 *(all 16 filed)* | — | [RADOS Client Objecter](#rados-client-objecter-objecter_client) |
 | [`msgr_v2`](../msgr_v2/README.md) | 29 *(all 29 filed)* | — | [Classic & Crimson Messenger v2](#classic--crimson-messenger-v2-msgr_v2) |
+| [`rbd_layering_snap`](../rbd_layering_snap/README.md) | 16 *(all 16 filed)* | — | [RBD Layering, Snapshots & ObjectMap](#rbd-layering-snapshots-objectmap--deep-copy-rbd_layering_snap) |
+| [`rbd_exclusive_lock`](../rbd_exclusive_lock/README.md) | 12 *(all 12 filed)* | — | [RBD Exclusive Lock, Watcher & ImageState](#rbd-exclusive-lock-watcher--imagestate-rbd_exclusive_lock) |
 | [`rados_percolator`](../rados_percolator/README.md) | 6 *(design / CEGAR)* | — | [Multi-RADOS Percolator](#multi-rados-percolator-protocol--osd-integration-rados_percolator) |
-| Blinded evaluation controls | 3 | — | [Unpatched `main` C++ Defects from Blinded Controls](#unpatched-main-c-defects-surfaced-in-blinded-controls) |
+| Blinded evaluation controls | 3 *(RGW)* + 2 *(filed: [#84704](https://tracker.ceph.com/issues/84704), [#84726](https://tracker.ceph.com/issues/84726))* | — | [Unpatched `main` C++ Defects from Blinded Evaluations](#unpatched-main-c-defects-surfaced-in-blinded-evaluations) |
 
-> Historical already-fixed upstream regressions modeled specifically for replay and regression gating (including the 6 multisite bugs in `rgw_multisite_sync` and 5 peering bugs in `pg_statechart`) are listed separately in [Historical Regressions Modeled for Replay](#historical-regressions-modeled-for-replay).
+> Historical already-fixed upstream regressions modeled specifically for replay and regression gating (50 defects across 10 models, including the 6 multisite bugs in `rgw_multisite_sync`, 7 peering/read-lease bugs in `pg_statechart`, and 9 cross-subsystem/RBD regressions `T36`–`T44`) are listed separately in [Historical Regressions Modeled for Replay](#historical-regressions-modeled-for-replay).
 
 ---
 
@@ -122,6 +124,7 @@ Mainline findings are filed on `tracker.ceph.com` (`#81345`–`#81354`).
 | `pg_statechart` | Local/remote reservation preemption dropped while waiting in `WaitRemote*Reserved`, allowing OSD to exceed `osd_max_backfills` (`tcRecSlotLost`, `tcBfSlotLost`) | PChecker witness | — | — |
 | `pg_statechart` | `ToDelete::react(ActMap)` reprioritizing while a `DeleteReserved` grant is queued delivers a second grant in `Deleting` → `Crashed` (`tcDeleteRePriority`) | Confirmed in `unittest_peeringstate` (`DeleteReprioritizedWithGrantQueued`) | — | — |
 | `pg_statechart` | `Wait{Local,Remote}RecoveryReserved::react(AdvMap)` handlers are unregistered dead code, and registering them as written crashes the OSD (`tcFixRecWaitLocalFull`, `tcFixRecWaitRemoteFull`) | PChecker witness | [#70670](https://tracker.ceph.com/issues/70670) | [#63296](https://github.com/ceph/ceph/pull/63296) *(merged)* |
+| `pg_statechart` | *(Blind-eval discovery)* `PeeringState::proc_lease` / `HeartbeatStamps::get_peer_clock_delta()` ignores `up_from` across primary OSD restart → stale clock delta violates PG read-lease `LeaseSafety` (`tcPgLeaseStaleDeltaMain`) | Confirmed live against unmodified `OSD.cc` + `PeeringState.cc` (`270313dc217`) | [#84704](https://tracker.ceph.com/issues/84704) | — |
 
 ---
 
@@ -253,6 +256,52 @@ Surfaced during codebase auditing, formal modeling, unscripted P chaos explorati
 
 ---
 
+## RBD Layering, Snapshots, ObjectMap & Deep-Copy (`rbd_layering_snap`)
+
+Surfaced during codebase auditing, formal P modeling, unscripted P chaos exploration (**40,000 schedules** across all 4 PChecker strategies, discovering 3 new upstream bugs), and zero-leakage blinded historical modeling (discovering `#84726`) on unmodified upstream `ceph/ceph` `main` (`270313dc217`). All **16 defect groups** (`20/20` individual sub-defects) are live-confirmed against unmodified C++ (real `librados.so.2`, ASan UAF, 2-thread rwlock deadlock, and `cls_rbd.cc` probes) and filed on `tracker.ceph.com` (`#84711`–`#84726`). The P suite passes **39 / 39** tests (`17` paired `Main` vs `Fix` + `1` historical replay pair `T44`/`C15` + `1` stress + `2` chaos suites).
+
+| # | Finding | Code Site (`main @ 270313dc217`) | Model Scenario | Tracker | PR |
+|---:|---|---|---|---|---|
+| 1 | `ImageCtx::add_snap()` appends to back of descending `snaps` vector → real `librados.so.2` `selfmanaged_snap_set_write_ctx()` fails `-22 (-EINVAL)` (masked in `TestIoCtxImpl`) & inverts `CopyupRequest` fast-diff | `ImageCtx.cc:511-524`, `SnapshotCreateRequest.cc:420-435`, `CopyupRequest.cc:240-243` | `tcRbdLayerSnapcOrderMain` | [#84711](https://tracker.ceph.com/issues/84711) | — |
+| 2 | `SnapshotRemoveRequest::detach_child()` detaches child from parent BEFORE checking `m_child_attached`, destroying live grandchild's backing parent snapshot | `SnapshotRemoveRequest.cc:143,202-233,253-293,312-319` | `tcRbdLayerSnapRmDetachMain` | [#84712](https://tracker.ceph.com/issues/84712) | — |
+| 3 | `SnapshotRollbackRequest` copies `OBJECT_EXISTS_CLEAN` verbatim over HEAD (breaking fast-diff), drops invalid flags, and overwrites HEAD object map before rolling back objects | `object_map/SnapshotRollbackRequest.cc:80-116`, `operation/SnapshotRollbackRequest.cc:191-283` | `tcRbdLayerRollbackFastDiffMain` | [#84713](https://tracker.ceph.com/issues/84713) | — |
+| 4 | `Operations::m_in_flight_ops` allows concurrent `SNAP_REMOVE` + `SNAP_CREATE` (stale `m_next_snap_id`) and unserialized `FLATTEN`/`RESIZE`; `SnapshotRemoveRequest` omits `RBD_FLAG_FAST_DIFF_INVALID` check | `Operations.cc:443-451`, `object_map/SnapshotRemoveRequest.cc:22-35,80-126` | `tcRbdLayerSnapRmVsCreateMain`, `tcRbdLayerFlattenVsSnapMain` | [#84714](https://tracker.ceph.com/issues/84714) | — |
+| 5 | *(+ P Chaos)* `cls_rbd::set_protection_status()` lacks CAS transitions (v1 clone data-loss race) and allows protecting `SNAPSHOT_NAMESPACE_TYPE_TRASH` snapshots (permanent undeletable trash wedge) | `cls/rbd/cls_rbd.cc:1149-1202`, `SnapshotProtectRequest.cc:94-106`, `SnapshotUnprotectRequest.cc:239-349` | `tcRbdLayerUnprotectRaceMain` | [#84715](https://tracker.ceph.com/issues/84715) | — |
+| 6 | `object_map::SnapshotCreateRequest` error path skips invalidation and returns `0`, chaining with `SnapshotRemoveRequest` ignoring `-ENOENT` into silent fast-diff corruption | `object_map/Request.cc:20-73`, `object_map/SnapshotCreateRequest.cc:47-57`, `object_map/SnapshotRemoveRequest.cc:61-65,111-125` | `tcRbdLayerSnapObjMapErrMain` | [#84716](https://tracker.ceph.com/issues/84716) | — |
+| 7 | `WriteBlockImageDispatch` leaks `m_write_blockers` (permanent write hang) & swallows flush errors; 32-bit `FlushTracker::m_next_flush_tid` wraps at `2^32` IOs | `io/WriteBlockImageDispatch.cc:56-78,252-265`, `SnapshotCreateRequest.cc:131-145`, `io/FlushTracker.h:46` | `tcRbdLayerWriteBlockHangMain` | [#84717](https://tracker.ceph.com/issues/84717) | — |
+| 8 | `ObjectMap::aio_update()` lacks refcount → ASan `heap-use-after-free` (`UpdateRequest.cc:110`) & `AsyncOpTracker.cc:13` `SIGABRT` on `SnapshotRollbackRequest`; `UpdateRequest` mutates in-memory map on OSD error | `ObjectMap.h:94-125`, `object_map/UpdateRequest.cc:74-110`, `SnapshotRollbackRequest.cc:413-421` | `tcRbdLayerCorObjMapUafMain` | [#84718](https://tracker.ceph.com/issues/84718) | — |
+| 9 | *(+ P Chaos)* `object_map::DiffRequest` shrink→snap→grow deterministically returns `DIFF_STATE_HOLE` instead of `DIFF_STATE_HOLE_UPDATED`; HEAD diff racing `SnapCreate` skips writes | `object_map/DiffRequest.cc:100-170,269-362`, `api/DiffIterate.cc:251-258,398-420` | `tcRbdLayerDiffVsSnapCreateMain` | [#84719](https://tracker.ceph.com/issues/84719) | — |
+| 10 | `cls_rbd::snapshot_add()` bypasses `snap_limit == 0`; `snapshot_remove`/`rename`/`trash_add` ignore non-`ENOENT` `read_key()` errors (bypassing protection & `child_count` on `-EIO`) | `cls/rbd/cls_rbd.cc:2376-2400,2484-2489,2535-2538,2640-2643`, `SnapshotCreateRequest.cc:249-251` | `tcRbdLayerClsRbdGuardsMain` | [#84720](https://tracker.ceph.com/issues/84720) | — |
+| 11 | `FlattenRequest::detach_parent()` checks `!image_ctx.parent` instead of `parent_md.spec.pool_id == -1`, leaving unopenable snapshots after shrink-to-0 flatten | `operation/FlattenRequest.cc:163-192,210-239`, `image/RefreshParentRequest.cc:65-77` | `tcRbdLayerFlattenShrinkMain` | [#84721](https://tracker.ceph.com/issues/84721) | — |
+| 12 | *(+ P Chaos)* `handle_copyup(-ERESTART)` skips `pre_write_object_map_update` (fast-diff loss); `CopyupRequest` drops `CREATE_EXCLUSIVE`; concurrent `Write \|\| Discard` hides committed writes behind `OBJECT_NONEXISTENT` | `io/ObjectRequest.cc:440-472,588-661`, `io/CopyupRequest.cc:145-155,349-367,450-457`, `ObjectMap.cc:113-123` | `tcRbdLayerRestartFastDiffMain` | [#84722](https://tracker.ceph.com/issues/84722) | — |
+| 13 | `RemoveRequest::handle_disable_mirror()` overwrites `m_ret_val = -ENOTEMPTY` with `0` in `send_close_image(0)`, deleting image header while snapshots/clones still exist | `image/RemoveRequest.cc:213-244`, `mirror/DisableRequest.cc:352-369` | `tcRbdLayerRemoveMirrorMain` | [#84723](https://tracker.ceph.com/issues/84723) | — |
+| 14 | `deep_copy::ObjectCopyRequest` computes `hide_parent` from `src->parent` (parent resurrection / orphan objects), `SnapshotCopyRequest` passes `overlap=0` (`-EINVAL`), `ObjectListSnapsRequest` ignores parent `-EIO` | `deep_copy/ObjectCopyRequest.cc:316-319,631-634`, `deep_copy/SnapshotCopyRequest.cc:581-591`, `deep_copy/ObjectListSnapsRequest.cc` | `tcRbdLayerDeepCopyCryptoMain` | [#84724](https://tracker.ceph.com/issues/84724) | — |
+| 15 | `api::Trash::move()` sets `TRASH_IMAGE_STATE_NORMAL` on error (live image deletion); `CloneRequest` returns `0` on v1 collision; `RebuildObjectMapRequest` recursively locks `owner_lock` (2-thread deadlock) | `api/Trash.cc:249-267,717-737`, `image/CloneRequest.cc:268-276,314-326`, `operation/RebuildObjectMapRequest.cc:41,131` | `tcRbdLayerTrashAndCloneMain` | [#84725](https://tracker.ceph.com/issues/84725) | — |
+| 16 | *(Blind-eval discovery)* `CopyupRequest::remove_from_list()` omits `it->second == this` check while `handle_copyup(r < 0)` calls `complete_requests()` twice, evicting active replacement `CopyupRequest` | `io/CopyupRequest.cc:519-579` | `tcRbdLayerCopyupEvictMain` | [#84726](https://tracker.ceph.com/issues/84726) | — |
+
+---
+
+## RBD Exclusive Lock, Watcher & ImageState (`rbd_exclusive_lock`)
+
+Surfaced during codebase auditing, formal P modeling, and unscripted P chaos exploration (**40,000 schedules** across all 4 PChecker strategies, discovering 3 new upstream bugs) on unmodified upstream `ceph/ceph` `main` (`270313dc217`). All **12 defect groups** (`15/15` individual sub-defects) are live-confirmed against unmodified C++ (2-thread `ceph::mutex` AB-BA deadlocks, ASan `heap-use-after-free`, Release `SIGABRT`, and real `libcls_lock.so`) and filed on `tracker.ceph.com` (`#84727`–`#84738`). The P suite passes **27 / 27** tests (`12` paired `Main` vs `Fix` + `1` stress + `2` chaos suites).
+
+| # | Finding | Code Site (`main @ 270313dc217`) | Model Scenario | Tracker | PR |
+|---:|---|---|---|---|---|
+| 1 | `ImageWatcher::m_async_complete` permanent hang on retried completed forwarded RPCs (`r == 0`) & tight infinite livelock on cached `-ERESTART` | `ImageWatcher.cc:795-819,935-963`, `Operations.cc:323-342,428-433` | `tcRbdLockRpcCompleteHangMain` | [#84727](https://tracker.ceph.com/issues/84727) | — |
+| 2 | Circular deadlock between `ImageState` and `ManagedLock` action queues, plus broken `ExclusiveLock::shut_down()` in `STATE_WAITING_FOR_LOCK` | `RefreshRequest.cc:1150-1165`, `PreReleaseRequest.cc:104-160`, `ExclusiveLock.cc:173-197,271-279` | `tcRbdLockStateQueueDeadlockMain` | [#84728](https://tracker.ceph.com/issues/84728) | — |
+| 3 | AB-BA mutex deadlock between `ManagedLock::m_lock` and `ImageWatcher::m_owner_client_id_lock` via `send_reacquire_lock()` sync no-op path | `ManagedLock.cc:578-610`, `ImageWatcher.cc:1056-1072` | `tcRbdLockOwnerIdDeadlockMain` | [#84729](https://tracker.ceph.com/issues/84729) | — |
+| 4 | AB-BA mutex deadlock between `ManagedLock::m_lock` and `ImageCtx::owner_lock` in `ExclusiveLock::post_acquire_lock_handler(r < 0)` | `ExclusiveLock.cc:264-268`, `SetSnapRequest.cc:112` | `tcRbdLockOwnerLockDeadlockMain` | [#84730](https://tracker.ceph.com/issues/84730) | — |
+| 5 | Heap UAF (`ASan`) & `SIGABRT` in `exclusive_lock::ImageDispatch::handle_acquire_lock()` racing `ExclusiveLock::shut_down()` | `exclusive_lock/ImageDispatch.cc:241-317`, `io/Dispatcher.h:222-241` | `tcRbdLockDispatchUafMain` | [#84731](https://tracker.ceph.com/issues/84731) | — |
+| 6 | *(+ P Chaos)* `ManagedLock::reacquire_lock()` dropped in `STATE_REACQUIRING`/`PRE_RELEASING`; `LingerOp` cookie reuse skips OSD check (split-brain) or fails `cls_lock::set_cookie(C,C)` (`-EBUSY`) | `ManagedLock.cc:206-233,602-645`, `cls_lock.cc:596-607`, `Objecter.cc:897` | `tcRbdLockRewatchDropMain`, `tcRbdLockCookieReuseMain` | [#84732](https://tracker.ceph.com/issues/84732) | — |
+| 7 | *(+ P Chaos)* `Watcher::unregister_watch()` skips `aio_watch_flush()` when `m_watch_handle == 0` (UAF); `Watcher::handle_error()` omits handle check; `ImageWatcher::handle_error()` wipes `m_owner_client_id` (livelock) | `Watcher.cc:160-188,230-246`, `ImageWatcher.cc:1505-1515`, `RewatchRequest.cc:46-54` | `tcRbdLockUnwatchUafMain` | [#84733](https://tracker.ceph.com/issues/84733) | — |
+| 8 | `PostAcquireRequest::apply()` double-free / ASan UAF on `Journal`/`ObjectMap` & `ManagedLock::revert_to_unlock_state()` split-brain window in `STATE_POST_ACQUIRING` | `PostAcquireRequest.cc:106-136,245,331-359`, `ManagedLock.cc:563-575` | `tcRbdLockPostAcquireRevertMain` | [#84734](https://tracker.ceph.com/issues/84734) | — |
+| 9 | *(+ P Chaos)* `PreReleaseRequest` plugin/cache error → `CloseRequest` `SIGABRT` (unclosed `journal`/`object_map`); `ManagedLock` transitions to `STATE_UNLOCKED` on `-ENOENT`/`-EBLOCKLISTED` without releasing OSD lock | `PreReleaseRequest.cc:183-225`, `ManagedLock.cc:707-732,789-811`, `CloseRequest.cc:165-166` | `tcRbdLockPreReleaseCrashMain` | [#84735](https://tracker.ceph.com/issues/84735) | — |
+| 10 | `CloseRequest` vs `ImageWatcher::notify_async_complete()` / `RemoteProgressContext` aborts on `ceph_assert(m_pending_aio_notifies == 0)` / `AsyncOpTracker` | `CloseRequest.cc:191-207,276-289,325-351`, `ImageWatcher.cc:153-161`, `Notifier.cc:49` | `tcRbdLockCloseNotifyUafMain` | [#84736](https://tracker.ceph.com/issues/84736) | — |
+| 11 | `ManagedLock::shut_down()` permanent hang in `STATE_WAITING_FOR_REGISTER`, `-ENOENT` watch death stall, and `append_context()` out-of-order FIFO coalescing | `ManagedLock.cc:130-146,375-392,482-496`, `Watcher.cc:295-296,332-333` | `tcRbdLockWaitRegHangMain` | [#84737](https://tracker.ceph.com/issues/84737) | — |
+| 12 | `DisableFeaturesRequest` missing `return nullptr` (ASan UAF + `unblock_writes` `SIGABRT`), `RefreshRequest::handle_v2_refresh_parent` `SIGABRT`, and `Operations::prepare_image_update` `unblock_requests` `SIGABRT` | `DisableFeaturesRequest.cc:522-539`, `WriteBlockImageDispatch.cc:88`, `RefreshRequest.cc:877-883,1222`, `Operations.cc:1895-1919` | `tcRbdLockWaitRegHangMain` | [#84738](https://tracker.ceph.com/issues/84738) | — |
+
+---
+
 ## Multi-RADOS Percolator Protocol & OSD Integration (`rados_percolator`)
 
 Protocol and Ceph-OSD integration defects discovered during PChecker verification and live 3-OSD CEGAR testing (`M1`–`M5`), fixed in the model (`26/26` at 20,000 PCT-3 schedules) and the live Ceph prototype PR stack.
@@ -270,21 +319,23 @@ Opt-in RGW Percolator integrations built on `#75316` + `#75344` (eliminating mul
 
 ---
 
-## Unpatched `main` C++ Defects Surfaced in Blinded Controls
+## Unpatched `main` C++ Defects Surfaced in Blinded Evaluations
 
-During the 26-case zero-leakage blinded evaluation, reviewing 6 merged 2026 clean-fix control PRs uncovered **3 genuine unpatched C++ defects** still present on `ceph/ceph` `main`:
+During the two zero-leakage blinded evaluations (the 26-case RGW study and the 22-case 7-subsystem genetic-memory study), reviewing historical PRs and clean-fix controls uncovered **5 genuine unpatched C++ defects** still present on `ceph/ceph` `main` (plus blindly catching 2 still-live incomplete fixes on PR `#72043` -> [#84674](https://tracker.ceph.com/issues/84674) and PR `#70648` -> [#84643](https://tracker.ceph.com/issues/84643)):
 
-| Defect Surfaced | Control PR Context | Tracker | PR |
+| Defect Surfaced | Blinded Case Context | Tracker | PR |
 |---|---|---|---|
-| MPU completion lock renewal omits `cls_lock` cookie verification and has a Boost.Asio `stop_renewal` use-after-free | Follow-up to MPU lock renewal ([#75375](https://tracker.ceph.com/issues/75375)) | — *(relates [#75375](https://tracker.ceph.com/issues/75375))* | [#67696](https://github.com/ceph/ceph/pull/67696) *(merged)* |
-| `guard_reshard` `-ENOENT` retry path omits `try_refresh_bucket_info` | Follow-up to deleted-shard retry ([#74144](https://tracker.ceph.com/issues/74144)) | — *(relates [#74144](https://tracker.ceph.com/issues/74144))* | [#66553](https://github.com/ceph/ceph/pull/66553) *(merged)* |
-| Missed `transition_to_cloud` sibling passing `std::optional<uint64_t>(0)` (same noncurrent promotion bug class as `#83201`) | Sibling of failed-restore fix ([#83201](https://tracker.ceph.com/issues/83201)) | — *(relates [#83201](https://tracker.ceph.com/issues/83201))* | [#73916](https://github.com/ceph/ceph/pull/73916) *(merged)* |
+| MPU completion lock renewal omits `cls_lock` cookie verification and has a Boost.Asio `stop_renewal` use-after-free | Control PR for MPU lock renewal ([#75375](https://tracker.ceph.com/issues/75375)) | — *(relates [#75375](https://tracker.ceph.com/issues/75375))* | [#67696](https://github.com/ceph/ceph/pull/67696) *(merged)* |
+| `guard_reshard` `-ENOENT` retry path omits `try_refresh_bucket_info` | Control PR for deleted-shard retry ([#74144](https://tracker.ceph.com/issues/74144)) | — *(relates [#74144](https://tracker.ceph.com/issues/74144))* | [#66553](https://github.com/ceph/ceph/pull/66553) *(merged)* |
+| Missed `transition_to_cloud` sibling passing `std::optional<uint64_t>(0)` (same noncurrent promotion bug class as `#83201`) | Control PR for failed-restore fix ([#83201](https://tracker.ceph.com/issues/83201)) | — *(relates [#83201](https://tracker.ceph.com/issues/83201))* | [#73916](https://github.com/ceph/ceph/pull/73916) *(merged)* |
+| `PeeringState::proc_lease` / `HeartbeatStamps::get_peer_clock_delta()` ignores `up_from` across primary OSD restart → PG read-lease `LeaseSafety` violation | Blinded modeling of PR `#29236` (`pg_statechart`) | [#84704](https://tracker.ceph.com/issues/84704) *(live-confirmed)* | — |
+| `librbd::io::CopyupRequest::remove_from_list()` omits `it->second == this` while `handle_copyup(r < 0)` calls `complete_requests()` twice, evicting active replacement `CopyupRequest` | Blinded modeling of `31ed673a74` (`rbd_layering_snap`) | [#84726](https://tracker.ceph.com/issues/84726) *(live-confirmed)* | — |
 
 ---
 
 ## Historical Regressions Modeled for Replay
 
-Beyond newly discovered defects, OctoStrange models **41 already-fixed historical upstream regressions** (2013–2026) in [`replay_cases.yaml`](../replay_cases.yaml) to validate routing, expressiveness, and regression gating. Two dedicated subsystems below illustrate these historical cases:
+Beyond newly discovered defects, OctoStrange models **50 already-fixed historical upstream regressions** (2013–2026) alongside **15 clean-fix controls** in [`replay_cases.yaml`](../replay_cases.yaml) (65 cases across 10 models) to validate routing, expressiveness, and regression gating. Representative subsystems:
 
 ### RGW Multisite Active-Active Sync (`rgw_multisite_sync`)
 
@@ -307,4 +358,18 @@ Beyond newly discovered defects, OctoStrange models **41 already-fixed historica
 | Stale `RemoteBackfillReserved` in `WaitLocalBackfillReserved` | Missing discard reaction aborted OSD on stale grant across retries | [#44248](https://tracker.ceph.com/issues/44248) | [#33525](https://github.com/ceph/ceph/pull/33525) *(merged)* |
 | Spurious `backfill_toofull` on revoke | `WaitRemoteBackfillReserved::retry` marked `BACKFILL_TOOFULL` on non-full preemptions | [#41255](https://tracker.ceph.com/issues/41255) | [#29857](https://github.com/ceph/ceph/pull/29857) *(merged)* |
 
-See [`replay_cases.yaml`](../replay_cases.yaml) for the complete 53-case replay manifest (36 RGW defects + 5 OSD peering defects + 12 clean-fix controls).
+### Cross-Subsystem & RBD Genetic-Memory Regressions (`T36`–`T44`)
+
+| Case | Model | Defect | Tracker | Fix PR |
+|---|---|---|---|---|
+| `T36` / `C13` | `objecter_client` | Resubmitted op retains old `tid` in timeout timer lambda, stranding op forever | [#80754](https://tracker.ceph.com/issues/80754) | [#72043](https://github.com/ceph/ceph/pull/72043) *(merged)* |
+| `T37` | `objecter_client` | `target_should_be_paused` gated `respects_full()` behind `CEPH_OSD_FLAG_WRITE`, dropping `RWORDERED` on reads (6.74y) | [#81205](https://tracker.ceph.com/issues/81205) | [#72289](https://github.com/ceph/ceph/pull/72289) *(merged)* |
+| `T38` / `C14` | `msgr_v2` | Cross-worker `reuse_connection` called `tx_frame_asm.set_is_rev1()` during unlocked `write_message` (`SIGABRT`, 2.14y) | [#55851](https://tracker.ceph.com/issues/55851) | [#47301](https://github.com/ceph/ceph/pull/47301) *(merged)* |
+| `T39` | `crimson_osd_pipeline` | `PG::complete_error_log` called `complete_write()` out of version order, advancing `pg_committed_to` (2.59y) | [#72342](https://tracker.ceph.com/issues/72342) | [#70648](https://github.com/ceph/ceph/pull/70648) *(merged)* |
+| `T40` | `crimson_osd_pipeline` | `BackfillState::enqueue_standalone_delete` omitted `maybe_flush()`, stranding ghost/recreated objects (1.23y) | [#70501](https://tracker.ceph.com/issues/70501) | [#67925](https://github.com/ceph/ceph/pull/67925) *(merged)* |
+| `T41` | `crimson_seastore_rbm` | `make_transaction_manager` dropped secondary `SEGMENTED` sms and instantiated stub `RBMCleaner` (3.58y) | [#75598](https://tracker.ceph.com/issues/75598) | [#69153](https://github.com/ceph/ceph/pull/69153) *(merged)* |
+| `T42` | `pg_statechart` | Replica echoed stale `readable_until_ub_from_primary` across intervals, breaking PG read-lease `LeaseSafety` | [#54932](https://tracker.ceph.com/issues/54932) | [#70233](https://github.com/ceph/ceph/pull/70233) *(merged)* |
+| `T43` | `pg_statechart` | Former replica promoted to primary permanently wedged read-lease renewal | [#54932](https://tracker.ceph.com/issues/54932) | [#70233](https://github.com/ceph/ceph/pull/70233) *(merged)* |
+| `T44` / `C15` | `rbd_layering_snap` | `ObjectMap::object_may_not_exist()` treated `OBJECT_EXISTS`/`OBJECT_EXISTS_CLEAN` as guaranteed RADOS existence during flatten (6.27y) | [#68998](https://tracker.ceph.com/issues/68998) | [#61129](https://github.com/ceph/ceph/pull/61129) *(merged)* |
+
+See [`replay_cases.yaml`](../replay_cases.yaml) for the complete 65-case replay manifest (50 defects across 10 models + 15 clean-fix controls).

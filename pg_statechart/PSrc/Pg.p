@@ -43,6 +43,7 @@ event eRecoveryTick: (e: int, inc: int);
 event eFinishRecovery: (e: int, inc: int);
 event eRequeueWrite: (w: tW, inc: int);
 event eRequeueMsg: (m: tMsg, inc: int);
+event eLeaseTick: (ep: int, inc: int);
 // the PG to its OSD, stamped with the process incarnation: what a PG sent
 // before a crash dies with the process
 event eUpThru: (want: int, inc: int);
@@ -147,14 +148,31 @@ machine Pg {
   var recoveryReadMarker: set[int]; // objects backfill found write-locked (rwstate.recovery_read_marker)
   var deleting: bool;
 
+  // PG read lease state (PeeringState.h:1348-1365)
+  var readableUntil: int;
+  var readableUntilUb: int;
+  var readableUntilUbFromPrimary: int;
+  var readableUntilUbSent: int;
+  var actingReadableUntilUb: map[int, int];
+  var realClock: int;
+  var hbUpFrom: map[int, int];
+  var leaseTicksLeft: int;
+
   start state Init {
     entry (p: (cfg: tCfg, me: int, osd: machine, m: tMap)) {
+      var o: int;
       cfg = p.cfg;
       me = p.me;
       osd = p.osd;
       maps[1] = p.m;
       newest = 1;
       pgEpoch = 1;
+      realClock = 1110;
+      o = 0;
+      while (o < cfg.nOsds) {
+        hbUpFrom[o] = 1;
+        o = o + 1;
+      }
       // the PG was created in epoch 1 on its acting set, empty
       if (Contains(ActingSet(p.m), me)) {
         hasPg = true;
@@ -177,7 +195,7 @@ machine Pg {
       goto Run;
     }
     defer ePgMaps, ePgMsg, ePgWrite, ePgCrash, ePgRestart, ePgFull, eQueued, eRecoveryTick, eFinishRecovery,
-          eRequeueWrite, eRequeueMsg, ePgOthers;
+          eRequeueWrite, eRequeueMsg, ePgOthers, eLeaseTick;
   }
 
   state Run {
@@ -279,12 +297,35 @@ machine Pg {
       incarnation = incarnation + 1;
       pendingCreate = false;
       heldWrites = default(seq[tW]);          // the OSD's slot waiters die with it
+      hbUpFrom = default(map[int, int]);      // OSD process died; OSDService::hb_stamps cleared
       ClearMemory();
     }
     on ePgRestart do {
+      var o: int;
       running = true;
       osdActive = false;
+      SyncClock();
+      o = 0;
+      while (o < cfg.nOsds) {
+        hbUpFrom[o] = maps[newest].upFrom[o];
+        o = o + 1;
+      }
       Load();
+    }
+    on eLeaseTick do (t: (ep: int, inc: int)) {
+      if (!running || !hasPg || t.inc != incarnation || !cfg.leases) {
+        return;
+      }
+      if (!IsIn(S_Active) || info.h.sis != t.ep || leaseTicksLeft <= 0) {
+        return;
+      }
+      leaseTicksLeft = leaseTicksLeft - 1;
+      realClock = realClock + 15;
+      Handle(Evt(E_RenewLease));
+      if (leaseTicksLeft > 0) {
+        send this, eLeaseTick, (ep = info.h.sis, inc = incarnation);
+      }
+      AfterEvent();
     }
   }
 
@@ -506,6 +547,9 @@ machine Pg {
     up = UpSet(maps[pgEpoch]);
     acting = ActingSet(maps[pgEpoch]);
     lpr = pgEpoch;
+    if (cfg.leases) {
+      OnNewIntervalLease();
+    }
     EnterState(S_Initial, E_NullEvt);
     Handle(Evt(E_Initialize));
   }
@@ -536,6 +580,12 @@ machine Pg {
     resvRecovery = default(seq[int]);
     resvBackfill = default(seq[int]);
     resvAt = 0;
+    readableUntil = 0;
+    readableUntilUb = 0;
+    readableUntilUbFromPrimary = 0;
+    readableUntilUbSent = 0;
+    actingReadableUntilUb = default(map[int, int]);
+    leaseTicksLeft = 0;
     RecoveryClear();
   }
 
@@ -682,6 +732,10 @@ machine Pg {
       ev = EvtMsg(E_MInfoRec, m);
     } else if (m.kind == K_TRIM) {
       ev = EvtMsg(E_MTrim, m);
+    } else if (m.kind == K_LEASE) {
+      ev = EvtMsg(E_MLease, m);
+    } else if (m.kind == K_LEASE_ACK) {
+      ev = EvtMsg(E_MLeaseAck, m);
     } else if (m.kind == K_REMOVE) {
       ev = EvtMsg(E_DeleteStart, m);
     } else {
@@ -827,6 +881,200 @@ machine Pg {
       Clear(B_CLEAN);
     } else if (IsPrimary()) {
       Clear(B_CLEAN);
+    }
+    if (cfg.leases) {
+      OnNewIntervalLease();
+    }
+  }
+
+  // ================================================================ read leases
+  // @ceph-anchor src/osd/PeeringState.cc:on_new_interval
+  // @ceph-anchor src/osd/PeeringState.h:renew_lease
+  // @ceph-anchor src/osd/PeeringState.cc:recalc_readable_until
+  // @ceph-anchor src/osd/PeeringState.cc:proc_lease
+  // @ceph-anchor src/osd/PeeringState.cc:proc_lease_ack
+  // @ceph-anchor src/osd/OSD.h:get_peer_clock_delta
+
+  fun LEASE_INTERVAL(): int { return 10; }
+
+  fun StartupTimeOf(upFrom: int): int {
+    if (upFrom <= 1) {
+      return 0;
+    }
+    return 1000 + upFrom * 100;
+  }
+
+  fun SyncClock() {
+    var base: int;
+    var minStart: int;
+    base = 1000 + info.h.sis * 100 + 10;
+    minStart = MyStartup() + 10;
+    if (minStart > base) {
+      base = minStart;
+    }
+    if (base > realClock) {
+      realClock = base;
+    }
+  }
+
+  fun MyStartup(): int {
+    return StartupTimeOf(Map().upFrom[me]);
+  }
+
+  fun Mnow(): int {
+    SyncClock();
+    return realClock - MyStartup();
+  }
+
+  fun OnNewIntervalLease() {
+    var i: int;
+    var o: int;
+    SyncClock();
+    leaseTicksLeft = 0;
+    if (!cfg.leaseStaleHb) {
+      i = 0;
+      while (i < sizeof(acting)) {
+        o = acting[i];
+        hbUpFrom[o] = Map().upFrom[o];
+        i = i + 1;
+      }
+    }
+    if (cfg.fixLeaseResetFromPrimary) {
+      readableUntilUbFromPrimary = 0;
+    }
+    actingReadableUntilUb = default(map[int, int]);
+    if (IsPrimary()) {
+      i = 0;
+      while (i < sizeof(acting)) {
+        actingReadableUntilUb[acting[i]] = 0;
+        i = i + 1;
+      }
+      if (cfg.fixLeaseResetWedge) {
+        readableUntil = 0;
+        readableUntilUb = 0;
+      }
+      RenewLease(Mnow());
+    }
+  }
+
+  // PeeringState::renew_lease (PeeringState.h:1945-1951)
+  fun RenewLease(now: int) {
+    var wasMin: bool;
+    wasMin = (readableUntilUb == readableUntil);
+    readableUntilUbSent = now + LEASE_INTERVAL();
+    if (wasMin) {
+      RecalcReadableUntil();
+    }
+    if (IsIn(S_Active)) {
+      announce mPrimaryLeaseRu, (osd = me, sis = info.h.sis, realRu = readableUntil + MyStartup(), acting = acting, mnowReal = realClock);
+    }
+  }
+
+  // PeeringState::recalc_readable_until (PeeringState.cc:1141-1156)
+  fun RecalcReadableUntil() {
+    var mn: int;
+    var i: int;
+    var o: int;
+    assert IsPrimary(), format("osd.{0} recalc_readable_until while not primary", me);
+    mn = readableUntilUbSent;
+    i = 0;
+    while (i < sizeof(acting)) {
+      o = acting[i];
+      if (o != me && o in actingReadableUntilUb && actingReadableUntilUb[o] < mn) {
+        mn = actingReadableUntilUb[o];
+      }
+      i = i + 1;
+    }
+    readableUntil = mn;
+    readableUntilUb = mn;
+  }
+
+  fun SendLeases() {
+    var i: int;
+    var o: int;
+    var m: tMsg;
+    SyncClock();
+    i = 0;
+    while (i < sizeof(acting)) {
+      o = acting[i];
+      if (o != me) {
+        m = Msg(K_LEASE, me, o, pgEpoch, pgEpoch);
+        m.leaseRu = readableUntil;
+        m.leaseRuub = readableUntilUbSent;
+        m.leaseInterval = LEASE_INTERVAL();
+        m.sendReal = realClock;
+        Send(m);
+      }
+      i = i + 1;
+    }
+  }
+
+  // PeeringState::proc_lease (PeeringState.cc:1085-1115)
+  fun ProcLease(m: tMsg) {
+    var pOsd: int;
+    var haveDelta: bool;
+    var delta: int;
+    var deltaLb: int;
+    var deltaUb: int;
+    var ru: int;
+    var ruub: int;
+    SyncClock();
+    if (m.sendReal > realClock) {
+      realClock = m.sendReal;
+    }
+    if (m.leaseRuub > readableUntilUbFromPrimary) {
+      readableUntilUbFromPrimary = m.leaseRuub;
+    }
+    pOsd = Primary();
+    haveDelta = (pOsd in hbUpFrom);
+    if (haveDelta && cfg.fixLeaseUpFromCheck && hbUpFrom[pOsd] != Map().upFrom[pOsd]) {
+      haveDelta = false;
+    }
+    if (haveDelta) {
+      delta = StartupTimeOf(Map().upFrom[me]) - StartupTimeOf(hbUpFrom[pOsd]);
+      deltaLb = delta - 1;
+      deltaUb = delta + 1;
+      ru = m.leaseRu - deltaUb;
+      ruub = m.leaseRuub - deltaLb;
+    } else {
+      ru = 0;
+      ruub = Mnow() + m.leaseInterval;
+    }
+    if (ru > readableUntil) {
+      readableUntil = ru;
+      if (m.leaseRu > 0 && readableUntil > 0) {
+        send env, eNoteRepLease, info.h.sis;
+      }
+    }
+    if (ruub > readableUntilUb) {
+      readableUntilUb = ruub;
+    }
+    announce mReplicaLeaseUb, (osd = me, sis = info.h.sis, realRuub = readableUntilUb + MyStartup());
+  }
+
+  // PeeringState::proc_lease_ack (PeeringState.cc:1117-1139)
+  fun ProcLeaseAck(from: int, ackRuub: int) {
+    var wasMin: bool;
+    var a: int;
+    SyncClock();
+    a = ackRuub;
+    if (cfg.fixLeaseResetFromPrimary && a > readableUntilUbSent) {
+      a = readableUntilUbSent;
+    }
+    wasMin = false;
+    if (from in actingReadableUntilUb && a > actingReadableUntilUb[from]) {
+      if (actingReadableUntilUb[from] == readableUntil ||
+          (cfg.fixLeaseResetWedge && actingReadableUntilUb[from] <= readableUntil)) {
+        wasMin = true;
+      }
+      actingReadableUntilUb[from] = a;
+    }
+    if (wasMin) {
+      RecalcReadableUntil();
+    }
+    announce mPrimaryLeaseRu, (osd = me, sis = info.h.sis, realRu = readableUntil + MyStartup(), acting = acting, mnowReal = realClock);
+    if (readableUntil > Mnow()) {
+      send env, eNoteLease, info.h.sis;
     }
   }
 
@@ -1968,6 +2216,11 @@ machine Pg {
       i = i + 1;
     }
     ReplayPeered();
+    if (cfg.leases) {
+      SendLeases();
+      leaseTicksLeft = 2;
+      send this, eLeaseTick, (ep = info.h.sis, inc = incarnation);
+    }
     return RES_DISCARD;
   }
   fun R_Active_DeferRecovery(ev: tEvt): tResult { return RES_DISCARD; }
@@ -1977,8 +2230,19 @@ machine Pg {
   fun R_Active_RemoteReservationRevokedTooFull(ev: tEvt): tResult { return RES_DISCARD; }
   fun R_Active_RemoteReservationRevoked(ev: tEvt): tResult { return RES_DISCARD; }
   fun R_Active_DoRecovery(ev: tEvt): tResult { return RES_DISCARD; }
-  fun R_Active_RenewLease(ev: tEvt): tResult { return RES_DISCARD; }
-  fun R_Active_MLeaseAck(ev: tEvt): tResult { return RES_DISCARD; }
+  fun R_Active_RenewLease(ev: tEvt): tResult {
+    if (cfg.leases) {
+      RenewLease(Mnow());
+      SendLeases();
+    }
+    return RES_DISCARD;
+  }
+  fun R_Active_MLeaseAck(ev: tEvt): tResult {
+    if (cfg.leases) {
+      ProcLeaseAck(ev.m.src, ev.m.leaseAckRuub);
+    }
+    return RES_DISCARD;
+  }
   fun R_Active_CheckReadable(ev: tEvt): tResult { return RES_DISCARD; }
   fun R_Active_PgCreateEvt(ev: tEvt): tResult { return RES_DISCARD; }
 
@@ -2214,7 +2478,16 @@ machine Pg {
   fun R_ReplicaActive_RemoteRecoveryPreempted(ev: tEvt): tResult { return RES_DISCARD; }
   fun R_ReplicaActive_RecoveryDone(ev: tEvt): tResult { return RES_DISCARD; }
   fun R_ReplicaActive_BackfillTooFull(ev: tEvt): tResult { return RES_DISCARD; }
-  fun R_ReplicaActive_MLease(ev: tEvt): tResult { return RES_DISCARD; }
+  fun R_ReplicaActive_MLease(ev: tEvt): tResult {
+    var m: tMsg;
+    if (cfg.leases) {
+      ProcLease(ev.m);
+      m = Msg(K_LEASE_ACK, me, Primary(), pgEpoch, pgEpoch);
+      m.leaseAckRuub = readableUntilUbFromPrimary;
+      Send(m);
+    }
+    return RES_DISCARD;
+  }
 
   // ================================================================ reservations
 

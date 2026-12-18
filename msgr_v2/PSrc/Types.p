@@ -46,6 +46,7 @@ type tMsgrCfg = (
   fixClassicAcceptUnreg: bool,       // #7: ProtocolV2.cc:3015-3039 only unregister_conn when state==CLOSED, not state==NONE
   fixClassicWriteRaceUaf: bool,      // #8: ProtocolV2.cc:164-179,561-564,615-645,689-712 + AsyncConnection.cc:424-529
   fixClassicAddrDrift: bool,         // #9: ProtocolV2.cc:2190-2198 + AsyncMessenger.cc:872,1207-1216 re-key conns on peer_addrs change
+  fixClassicReuseFrameAsmRace: bool, // Historical #55851 (PR #35816 / fix PR #47301): defer tx/rx_frame_asm.set_is_rev1() & peer_supported_features to deactivate_existing
 
   // Crimson Messenger v2 & Cross-Core ProtocolV2 <-> IOHandler defects (10..18)
   fixCrimsonShardCleanup: bool,      // #10: io_handler.cc:674-685,749-790 await cleanup_prv_shard in to_new_sid
@@ -193,6 +194,7 @@ enum tTaskKind {
   TK_CL_CONNECT_START,
   TK_CL_WRITE_EVENT,
   TK_CL_WRITE_MSG_UNLOCKED,
+  TK_CL_WRITE_MSG_CHECK_LEN,
   TK_CL_READ_EVENT,
   TK_CL_RESET_RECV_STATE,
   TK_CL_DEACTIVATE_EXISTING,

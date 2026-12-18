@@ -118,3 +118,9 @@ test tcMsgChaosCrimson [main=TestMsgChaosCrimson]:
 
 test tcMsgChaosInterop [main=TestMsgChaosInterop]:
   assert MsgrV2Safety in (union System, { TestMsgChaosInterop });
+
+// Historical #55851: Cross-worker reuse_connection() tx_frame_asm.set_is_rev1() race
+test tcMsgT_55851_Post [main=TestMsgT_55851_Post]:
+  assert MsgrV2Safety in (union System, { TestMsgT_55851_Post });
+test tcMsgT_55851_Fix [main=TestMsgT_55851_Fix]:
+  assert MsgrV2Safety in (union System, { TestMsgT_55851_Fix });

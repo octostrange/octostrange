@@ -113,6 +113,18 @@ models:
 
   msgr_v2:
     synced_commit: 270313dc217a6254bfa06d68d50513edf42cf472
-    synced_at: "2026-12-18T04:08:00Z"
+    synced_at: "2026-12-18T08:16:00Z"
+    promoted_prs: []
+    known_regressions: []
+
+  rbd_exclusive_lock:
+    synced_commit: 270313dc217a6254bfa06d68d50513edf42cf472
+    synced_at: "2026-12-18T07:33:00Z"
+    promoted_prs: []
+    known_regressions: []
+
+  rbd_layering_snap:
+    synced_commit: 270313dc217a6254bfa06d68d50513edf42cf472
+    synced_at: "2026-12-18T07:04:00Z"
     promoted_prs: []
     known_regressions: []

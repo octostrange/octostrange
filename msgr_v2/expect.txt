@@ -52,3 +52,5 @@ tcMsgAllFixedStress                holds
 tcMsgChaosClassic                  holds
 tcMsgChaosCrimson                  holds
 tcMsgChaosInterop                  holds
+tcMsgT_55851_Post                  violated ceph_assert(!m_descs.empty()) failed
+tcMsgT_55851_Fix                   holds

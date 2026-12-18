@@ -166,3 +166,23 @@ test tcPgT_41255_Pre [main=TestPgT_41255_Pre]:
 test tcPgT_41255_Fix [main=TestPgT_41255_Fix]:
   assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased
   in (union System, { TestPgT_41255_Fix });
+
+// PG read lease protocol (#54932 historical + live main stale peer_clock_delta bug)
+test tcPgT_54932_StaleAckPost [main=TestPgT_54932_StaleAckPost]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased, LeaseSafety, PgLeaseAdvances
+  in (union System, { TestPgT_54932_StaleAckPost });
+test tcPgT_54932_StaleAckFix [main=TestPgT_54932_StaleAckFix]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased, LeaseSafety, PgLeaseAdvances
+  in (union System, { TestPgT_54932_StaleAckFix });
+test tcPgT_54932_WedgePost [main=TestPgT_54932_WedgePost]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased, LeaseSafety, PgLeaseAdvances
+  in (union System, { TestPgT_54932_WedgePost });
+test tcPgT_54932_WedgeFix [main=TestPgT_54932_WedgeFix]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased, LeaseSafety, PgLeaseAdvances
+  in (union System, { TestPgT_54932_WedgeFix });
+test tcPgLeaseStaleDeltaMain [main=TestPgLeaseStaleDeltaMain]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased, LeaseSafety, PgLeaseAdvances
+  in (union System, { TestPgLeaseStaleDeltaMain });
+test tcPgLeaseStaleDeltaFix [main=TestPgLeaseStaleDeltaFix]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased, LeaseSafety, PgLeaseAdvances
+  in (union System, { TestPgLeaseStaleDeltaFix });

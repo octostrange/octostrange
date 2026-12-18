@@ -50,3 +50,9 @@ test tcRbmInplaceTearFix [main=TestRbmInplaceTearFix]:
 
 test tcRbmAllFixedStress [main=TestRbmAllFixedStress]:
   assert SeastoreRbmSafety in (union System, { TestRbmAllFixedStress });
+
+// Historical #75598: make_transaction_manager drops secondary SEGMENTED sms -> RBMCleaner OOS abort
+test tcRbmT_75598_Post [main=TestRbmT_75598_Post]:
+  assert SeastoreRbmSafety in (union System, { TestRbmT_75598_Post });
+test tcRbmT_75598_Fix [main=TestRbmT_75598_Fix]:
+  assert SeastoreRbmSafety in (union System, { TestRbmT_75598_Fix });

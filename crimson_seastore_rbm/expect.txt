@@ -18,3 +18,5 @@ tcRbmInplaceMutRaceFix             holds
 tcRbmInplaceTearMain               violated inplace-rewrite final_crc
 tcRbmInplaceTearFix                holds
 tcRbmAllFixedStress                holds
+tcRbmT_75598_Post                  violated Secondary segmented device out of space
+tcRbmT_75598_Fix                   holds

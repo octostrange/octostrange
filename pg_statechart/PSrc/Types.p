@@ -68,7 +68,13 @@ type tCfg = (
   bug71493RevokeRace: bool,         // #71493 (PR #67122): Backfilling::react(RemoteReservationRevoked) sets backfill_wait before needs_backfill()
   bug71010DeferRace: bool,          // #71010 (PR #63572): Backfilling::react(DeferBackfill) sets backfill_wait before needs_backfill()
   bug44248NoWaitLocalRbr: bool,     // #44248 (PR #33525): omit RemoteBackfillReserved reaction in WaitLocalBackfillReserved
-  bug41255RevokeSetsTooFull: bool   // #41255 (PR #29857): WaitRemoteBackfillReserved::retry() sets backfill_toofull on non-full revoke
+  bug41255RevokeSetsTooFull: bool,  // #41255 (PR #29857): WaitRemoteBackfillReserved::retry() sets backfill_toofull on non-full revoke
+  // PG read-lease protocol (#54932 historical + live main stale peer_clock_delta bug)
+  leases: bool,
+  fixLeaseResetFromPrimary: bool,   // reset readable_until_ub_from_primary on new interval + clamp in proc_lease_ack
+  fixLeaseResetWedge: bool,         // reset readable_until / recalc unconditionally on new interval + <= in proc_lease_ack
+  fixLeaseUpFromCheck: bool,        // verify hb_stamps[0]->up_from == osdmap->get_up_from(primary) in proc_lease
+  leaseStaleHb: bool                // model heartbeat lag keeping previous up_from in hb_stamps across primary restart
 );
 
 enum tOp {
@@ -77,7 +83,8 @@ enum tOp {
   OP_PG_ADD, OP_PG_DEL,     // another PG is created on / removed from osd
   OP_CUT, OP_CUT1, OP_HEAL, // the cluster link osd<->peer fails (OP_CUT1: osd->peer only), heals
   OP_ISOLATE,               // every cluster link of osd fails
-  OP_WAIT_ACTIVE, OP_WAIT_UP, OP_WAIT_ACKED, OP_WAIT_CLEAN, OP_HOLD_MAPS, OP_RELEASE_MAPS
+  OP_WAIT_ACTIVE, OP_WAIT_UP, OP_WAIT_ACKED, OP_WAIT_CLEAN, OP_HOLD_MAPS, OP_RELEASE_MAPS,
+  OP_WAIT_LEASE, OP_WAIT_REP_LEASE
 }
 type tStep = (op: tOp, osd: int, st: tS, peer: int);   // st: OP_WAIT_STATE's state; peer: OP_CUT*
 
@@ -144,7 +151,9 @@ enum tKind {
   K_SCAN_DIGEST,            // MOSDPGScan OP_SCAN_DIGEST
   K_RESERVE,                // MRecoveryReserve / MBackfillReserve (see tRes)
   K_REMOVE,                 // MOSDPGRemove
-  K_BACKFILL_REMOVE         // MOSDPGBackfillRemove
+  K_BACKFILL_REMOVE,        // MOSDPGBackfillRemove
+  K_LEASE,                  // MOSDPGLease
+  K_LEASE_ACK               // MOSDPGLeaseAck
 }
 
 // MRecoveryReserve and MBackfillReserve ops
@@ -181,7 +190,13 @@ type tMsg = (
   begin: int,               // scan: where the scan starts
   backfill: bool,           // reservation: backfill (MBackfillReserve) or recovery
   res: tRes,
-  prio: int
+  prio: int,
+  // PG read lease payloads
+  leaseRu: int,
+  leaseRuub: int,
+  leaseInterval: int,
+  leaseAckRuub: int,
+  sendReal: int
 );
 
 // ------------------------------------------------------------- events
@@ -259,6 +274,8 @@ event eHbGrace: (peer: int, gen: int);                 // the OSD to itself: hea
 event eFailure: (reporter: int, raddr: int, target: int, taddr: int, epoch: int, alive: bool);  // MOSDFailure
 event eNoteExit: int;       // an OSD shut itself down (marked down too often)
 event eNoteState: (osd: int, st: tS);
+event eNoteLease: int;      // primary received lease ack in interval sis
+event eNoteRepLease: int;   // replica received non-zero readable_until in interval sis
 
 // monitor-only
 event mMap: (epoch: int, sis: int);
@@ -273,6 +290,8 @@ event mObj: (osd: int, oid: int, obj: tObjv, valid: bool);   // an OSD's copy of
 event mCrashed: (osd: int, where: string, ev: tE);
 event mDeleted: int;
 event mReserve: (osd: int, pgOsd: int, local: bool, held: bool);
+event mReplicaLeaseUb: (osd: int, sis: int, realRuub: int);
+event mPrimaryLeaseRu: (osd: int, sis: int, realRu: int, acting: seq[int], mnowReal: int);
 
 // ------------------------------------------------------------- helpers
 

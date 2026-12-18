@@ -55,6 +55,10 @@ fun OsdCfgAllFixed(): tOsdCfg {
     fixUnloadedAndPushLockExcl = true,
     fixRecoveringMapLeaks = true,
     fixStaleEpochAndLcod = true,
+    fixErrorLogInterruptible = true,
+    fixErrorLogSubmitCaptures = true,
+    fixStandaloneDeleteFlush = true,
+    fixRecoverObjectEnoent = true,
     replicaIsBackfillTarget = false
   );
 }
@@ -641,6 +645,84 @@ machine TestOsdAllFixedStress {
       c = OsdCfgAllFixed();
       c.replicaIsBackfillTarget = true;
       new OsdDriver((cfg = c, script = ScriptOsdAllFixedStress()));
+    }
+  }
+}
+
+// ============================================================================
+// Historical #72342 (b44c41f0 / fix PR #70648 50dedec41e):
+// PG::complete_error_log() invokes peering_state.complete_write(v, lc) out of
+// order ahead of an earlier uncommitted ReplicatedBackend write, advancing
+// pg_committed_to past uncommitted versions!
+// ============================================================================
+fun ScriptT_72342(): seq[seq[tOsdReq]] {
+  var sc: seq[seq[tOsdReq]];
+  sc += (sizeof(sc), O2(
+    R(OSD_OP_WRITE, 0, 111, 82, 0),
+    R(OSD_OP_ERROR_LOG_PRIMARY, 2, 0, 83, 0)
+  ));
+  return sc;
+}
+
+machine TestOsdT_72342_Post {
+  start state Init {
+    entry {
+      var c: tOsdCfg;
+      c = OsdCfgAllFixed();
+      c.fixCommittedToWatermark = false;
+      new OsdDriver((cfg = c, script = ScriptT_72342()));
+    }
+  }
+}
+
+machine TestOsdT_72342_Fix {
+  start state Init {
+    entry {
+      var c: tOsdCfg;
+      c = OsdCfgAllFixed();
+      new OsdDriver((cfg = c, script = ScriptT_72342()));
+    }
+  }
+}
+
+// ============================================================================
+// Historical #70501 (360e6503 / fix PR #67925 011f9d6c9c):
+// BackfillState::enqueue_standalone_delete omits maybe_flush() -> delayed
+// MOSDPGBackfillRemove strands ghost object or fires after subsequent recreate
+// push on multi-chunk backfill -> silent data loss on active+clean!
+// ============================================================================
+fun ScriptT_70501(): seq[seq[tOsdReq]] {
+  var sc: seq[seq[tOsdReq]];
+  sc += (sizeof(sc), O1(R(OSD_OP_BACKFILL_INIT, 0, 1, 210, 0)));
+  sc += (sizeof(sc), O3(
+    R(OSD_OP_BACKFILL_DELETE, 0, 0, 211, 0),
+    R(OSD_OP_BACKFILL_RECREATE, 0, 333, 212, 0),
+    R(OSD_OP_BACKFILL_START, 0, 0, 213, 0)
+  ));
+  sc += (sizeof(sc), O1(R(OSD_OP_BACKFILL_VERIFY, 0, 0, 214, 0)));
+  return sc;
+}
+
+machine TestOsdT_70501_Post {
+  start state Init {
+    entry {
+      var c: tOsdCfg;
+      c = OsdCfgAllFixed();
+      c.fixStandaloneDeleteFlush = false;
+      c.fixRecoverObjectEnoent = true;
+      new OsdDriver((cfg = c, script = ScriptT_70501()));
+    }
+  }
+}
+
+machine TestOsdT_70501_Fix {
+  start state Init {
+    entry {
+      var c: tOsdCfg;
+      c = OsdCfgAllFixed();
+      c.fixStandaloneDeleteFlush = true;
+      c.fixRecoverObjectEnoent = true;
+      new OsdDriver((cfg = c, script = ScriptT_70501()));
     }
   }
 }

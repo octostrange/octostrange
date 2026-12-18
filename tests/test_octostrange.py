@@ -1111,6 +1111,8 @@ class PostMergeSyncAndReplayTests(unittest.TestCase):
             "crimson_osd_pipeline",
             "objecter_client",
             "msgr_v2",
+            "rbd_exclusive_lock",
+            "rbd_layering_snap",
         }
         self.assertEqual(models_with_anchors, expected_models)
         self.assertGreaterEqual(len(anchors), 100)

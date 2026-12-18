@@ -16,6 +16,9 @@ type tPendingTxn = (
   oid: int,
   cloneOid: int,
   hasClone: bool,
+  isDelete: bool,
+  toPushDelete: bool,
+  ownerFiberId: int,
   val: int,
   reply: machine,
   opId: int
@@ -113,6 +116,22 @@ machine CrimsonCluster {
   var errorLogReplies: map[int, machine];
   var errorLogOpIds: map[int, int];
 
+  // Primary submit_error_log -> complete_error_log tracking (#72342)
+  // @ceph-anchor src/crimson/osd/pg.cc:submit_error_log
+  // @ceph-anchor src/crimson/osd/pg.cc:complete_error_log
+  var projectedLastUpdate: int;
+  var errLogTracked: map[int, bool];
+  var errLogInserted: map[int, int];          // tid -> entry atVersion (in log_entry_update_waiting_on)
+  var errLogWaitPrimary: map[int, bool];      // pg_whoami in waiting_on
+  var errLogWaitReplica: map[int, bool];      // replica in waiting_on
+  var errLogAwaitingShared: map[int, bool];   // complete_error_log awaiting all_committed.get_shared_future()
+  var errLogCapturedVer: map[int, int];       // version passed into complete_error_log
+  var errLogCapturedLc: map[int, int];        // last_complete captured in complete_error_log
+  var errLogReplyMap: map[int, machine];
+  var errLogOpIdMap: map[int, int];
+  var errLogPrimaryPersisted: map[int, bool]; // atVersion -> primary wrote non-empty txn to disk
+  var errLogReplicaPersisted: map[int, bool]; // atVersion -> replica wrote txn to disk
+
   // Active SeaStore in-flight commits (nondeterministic out-of-order completion queue)
   var storeQueue: seq[tStoreOp];
 
@@ -127,6 +146,204 @@ machine CrimsonCluster {
   var ackedPresent: seq[bool];
   var ackedVer: seq[int];
   var ackedVal: seq[int];
+
+  // BackfillState / PGRecovery state for standalone delete verification (#70501)
+  // @ceph-anchor src/crimson/osd/backfill_state.cc:enqueue_standalone_delete
+  // @ceph-anchor src/crimson/osd/pg.cc:enqueue_delete_for_backfill
+  // @ceph-anchor src/crimson/osd/replicated_backend.cc:submit_transaction
+  var hasBackfillState: bool;
+  var bfHasMoreChunks: bool;
+  var bfChunk1Enqueued: bool;
+  var bfChunk2Enqueued: bool;
+  var bfLastBackfillStarted: int;
+  var bfPeerLastBackfill: int;
+  var bfProgressTracker: map[int, int]; // 1=enqueued_push, 2=enqueued_drop, 3=completed_push
+  var bfDropRequests: seq[int];         // PGRecovery::backfill_drop_requests[bt]
+  var bfPeerMissing: seq[bool];         // PeeringState::peer_missing[bt]
+  var bfFinishSent: bool;
+  var bfDone: bool;
+  var bfStartReply: machine;
+  var bfStartOpId: int;
+  var bfStartReplyPending: bool;
+  var bfWriteLockOwner: int;
+  var bfWriteWaiters: seq[int];
+  var bfRecoverWaiting: bool;
+  var bfRecoverHoldingReadLock: bool;
+  var bfRecoverObjRunning: map[int, bool];
+  var bfProjectedPresent: seq[bool];    // PG::projected_log
+
+  fun PgShouldSendOp(oid: int): bool {
+    // @ceph-anchor src/crimson/osd/pg.cc:should_send_op
+    if (oid <= bfPeerLastBackfill) {
+      return true;
+    }
+    if (hasBackfillState && oid <= bfLastBackfillStarted && !bfPeerMissing[oid]) {
+      return true;
+    }
+    return false;
+  }
+
+  fun PgRecoveryEnqueueDrop(oid: int) {
+    // @ceph-anchor src/crimson/osd/pg_recovery.cc:enqueue_drop
+    // Buffers MOSDPGBackfillRemove without sending until maybe_flush()!
+    bfDropRequests += (sizeof(bfDropRequests), oid);
+  }
+
+  fun PgRecoveryMaybeFlush() {
+    // @ceph-anchor src/crimson/osd/pg_recovery.cc:maybe_flush
+    var i: int;
+    i = 0;
+    while (i < sizeof(bfDropRequests)) {
+      send this, eNetBackfillRemove, (epoch = mapEpoch, oid = bfDropRequests[i]);
+      i = i + 1;
+    }
+    bfDropRequests = default(seq[int]);
+  }
+
+  fun ProgressTrackerEnqueuePush(oid: int) {
+    if (!(oid in bfProgressTracker)) {
+      bfProgressTracker[oid] = 1;
+    }
+  }
+
+  fun ProgressTrackerEnqueueDrop(oid: int) {
+    if (!(oid in bfProgressTracker)) {
+      bfProgressTracker[oid] = 2;
+    }
+  }
+
+  fun ProgressTrackerCompleteTo(oid: int) {
+    var newLast: int;
+    var cur: int;
+    if (!(oid in bfProgressTracker)) {
+      announce eOsdSpecAbort,
+        format("ProgressTracker::complete_to: completing untracked object {0}", oid);
+      return;
+    }
+    bfProgressTracker[oid] = 3;
+    newLast = bfPeerLastBackfill;
+    cur = 0;
+    while (cur < 3) {
+      if (cur in bfProgressTracker) {
+        if (bfProgressTracker[cur] == 1) {
+          cur = 3;
+        } else {
+          bfProgressTracker -= (cur);
+          if (cur <= newLast) {
+            announce eOsdSpecAbort,
+              format("ProgressTracker::complete_to assert(soid > new_last_backfill) failed: soid={0} <= {1}",
+                     cur, newLast);
+          }
+          newLast = cur;
+          cur = cur + 1;
+        }
+      } else {
+        cur = cur + 1;
+      }
+    }
+    if (newLast > bfPeerLastBackfill) {
+      bfPeerLastBackfill = newLast;
+    }
+  }
+
+  fun PgEnqueueDeleteForBackfill(oid: int) {
+    if (!hasBackfillState) {
+      announce eOsdSpecAbort,
+        "PG::enqueue_delete_for_backfill assert(recovery_handler->backfill_state) failed";
+      return;
+    }
+    ProgressTrackerEnqueueDrop(oid);
+    PgRecoveryEnqueueDrop(oid);
+    if (cfg.fixStandaloneDeleteFlush) {
+      // Fixed (#70501 / PR #67925): flush standalone delete immediately so
+      // removal is sent before ObjectPushed / OP_BACKFILL_FINISH / subsequent push!
+      PgRecoveryMaybeFlush();
+    }
+  }
+
+  fun PgRecoveryEnqueuePush(oid: int) {
+    bfPeerMissing[oid] = true;
+    if (recoveringMap[oid]) {
+      return;
+    }
+    recoveringMap[oid] = true;
+    bfRecoverObjRunning[oid] = true;
+    send this, eBackfillRecoverObj, oid;
+  }
+
+  fun BackfillReleaseWriteLock() {
+    var nextFid: int;
+    bfWriteLockOwner = -1;
+    if (sizeof(bfWriteWaiters) > 0) {
+      nextFid = bfWriteWaiters[0];
+      bfWriteWaiters -= (0);
+      bfWriteLockOwner = nextFid;
+      send this, eAsyncResume, nextFid;
+      return;
+    }
+    if (bfRecoverWaiting) {
+      bfRecoverWaiting = false;
+      send this, eBackfillRecoverObj, 0;
+    }
+  }
+
+  fun BackfillEnqueuingStep() {
+    if (!bfChunk1Enqueued) {
+      bfChunk1Enqueued = true;
+      if (bfProjectedPresent[0]) {
+        ProgressTrackerEnqueuePush(0);
+        PgRecoveryEnqueuePush(0);
+        bfLastBackfillStarted = 0;
+        PgRecoveryMaybeFlush();
+        return;
+      } else {
+        PgRecoveryEnqueueDrop(0);
+        bfLastBackfillStarted = 0;
+        bfPeerLastBackfill = 0;
+        PgRecoveryMaybeFlush();
+      }
+    }
+    if (bfHasMoreChunks && !bfChunk2Enqueued) {
+      bfChunk2Enqueued = true;
+      ProgressTrackerEnqueuePush(2);
+      PgRecoveryEnqueuePush(2);
+      bfLastBackfillStarted = 2;
+      PgRecoveryMaybeFlush();
+      return;
+    }
+    if (sizeof(bfProgressTracker) == 0 && !bfFinishSent) {
+      bfLastBackfillStarted = 999;
+      bfFinishSent = true;
+      send this, eNetBackfillFinish, mapEpoch;
+    }
+  }
+
+  fun FinishPendingTxn(p: tPendingTxn) {
+    CompleteWrite(p.atVersion, lastComplete[0]);
+    if (p.isDelete) {
+      ackedPresent[p.oid] = false;
+      ackedVer[p.oid] = p.atVersion;
+      ackedVal[p.oid] = 0;
+    } else {
+      ackedPresent[p.oid] = true;
+      ackedVer[p.oid] = p.atVersion;
+      ackedVal[p.oid] = p.val;
+    }
+    if (p.hasClone) {
+      ackedPresent[p.cloneOid] = true;
+      ackedVer[p.cloneOid] = p.atVersion;
+      ackedVal[p.cloneOid] = diskObj[Idx(0, p.cloneOid)].val;
+    }
+    if (p.toPushDelete) {
+      PgEnqueueDeleteForBackfill(p.oid);
+    }
+    if (p.ownerFiberId >= 0) {
+      BackfillReleaseWriteLock();
+    }
+    send p.reply, eOsdOpDone, (
+      opId = p.opId, ok = true, rval = 0, version = p.atVersion, val = p.val, outCount = 1
+    );
+  }
 
   fun Idx(shard: int, oid: int): int {
     return shard * 3 + oid;
@@ -152,6 +369,14 @@ machine CrimsonCluster {
     while (i < sizeof(ks)) {
       if (errorLogWaiting[ks[i]] < minV) {
         minV = errorLogWaiting[ks[i]];
+      }
+      i = i + 1;
+    }
+    ks = keys(errLogInserted);
+    i = 0;
+    while (i < sizeof(ks)) {
+      if (errLogInserted[ks[i]] < minV) {
+        minV = errLogInserted[ks[i]];
       }
       i = i + 1;
     }
@@ -240,6 +465,7 @@ machine CrimsonCluster {
     var c: tDiskObj;
     var p: tPendingTxn;
     var replyLcod: int;
+    var retVer: int;
 
     if (op.applyData) {
       dIdx = Idx(op.shard, op.oid);
@@ -288,11 +514,59 @@ machine CrimsonCluster {
 
     if (op.isErrorLog) {
       if (op.shard == 1) {
+        errLogReplicaPersisted[op.atVersion] = true;
         send this, eNetUpdateLogMissingReply, (
           epoch = op.epoch,
           tid = op.tid,
           fromShard = op.shard
         );
+        return;
+      }
+      // Primary local do_transaction in PG::submit_error_log -> PG::complete_error_log (#72342)
+      if (op.shard == 0 && (op.tid in errLogTracked)) {
+        if (op.applyData) {
+          errLogPrimaryPersisted[op.atVersion] = true;
+        }
+        if (cfg.fixErrorLogInterruptible && op.epoch < lastPeeringReset) {
+          return;
+        }
+        if (!cfg.fixErrorLogSubmitCaptures) {
+          retVer = projectedLastUpdate;
+        } else {
+          retVer = op.atVersion;
+        }
+        if (!(op.tid in errLogInserted)) {
+          announce eOsdSpecAbort,
+            format("PG::complete_error_log ceph_assert(log_entry_update_waiting_on.contains(rep_tid={0})) failed after PG::on_change cleared log_entry_update_waiting_on",
+                   op.tid);
+          if (op.tid in errLogReplyMap) {
+            send errLogReplyMap[op.tid], eOsdOpDone, (opId = errLogOpIdMap[op.tid], ok = false, rval = 0, version = 0, val = 0, outCount = 0);
+            errLogReplyMap -= (op.tid);
+            errLogOpIdMap -= (op.tid);
+          }
+          return;
+        }
+        errLogWaitPrimary[op.tid] = false;
+        if (!errLogWaitReplica[op.tid]) {
+          errLogInserted -= (op.tid);
+          errLogWaitPrimary -= (op.tid);
+          errLogWaitReplica -= (op.tid);
+          if (!errLogPrimaryPersisted[op.atVersion] || !errLogReplicaPersisted[op.atVersion]) {
+            announce eOsdSpecDataLoss,
+              format("PG::complete_error_log acknowledged ONDISK error log v{0} without durability (primaryPersisted={1}, replicaPersisted={2})",
+                     op.atVersion, errLogPrimaryPersisted[op.atVersion], errLogReplicaPersisted[op.atVersion]);
+          }
+          CompleteWrite(retVer, lastComplete[0]);
+          if (op.tid in errLogReplyMap) {
+            send errLogReplyMap[op.tid], eOsdOpDone, (opId = errLogOpIdMap[op.tid], ok = true, rval = -2, version = retVer, val = 0, outCount = 0);
+            errLogReplyMap -= (op.tid);
+            errLogOpIdMap -= (op.tid);
+          }
+        } else {
+          errLogAwaitingShared[op.tid] = true;
+          errLogCapturedVer[op.tid] = retVer;
+          errLogCapturedLc[op.tid] = lastComplete[0];
+        }
       }
       return;
     }
@@ -303,19 +577,7 @@ machine CrimsonCluster {
       p.pending = p.pending - 1;
       if (p.pending == 0) {
         pendingTrans -= (op.tid);
-        CompleteWrite(p.atVersion, lastComplete[0]);
-        // Record ground-truth acknowledged write
-        ackedPresent[p.oid] = true;
-        ackedVer[p.oid] = p.atVersion;
-        ackedVal[p.oid] = p.val;
-        if (p.hasClone) {
-          ackedPresent[p.cloneOid] = true;
-          ackedVer[p.cloneOid] = p.atVersion;
-          ackedVal[p.cloneOid] = diskObj[Idx(0, p.cloneOid)].val;
-        }
-        send p.reply, eOsdOpDone, (
-          opId = p.opId, ok = true, rval = 0, version = p.atVersion, val = p.val, outCount = 1
-        );
+        FinishPendingTxn(p);
       } else {
         pendingTrans[op.tid] = p;
       }
@@ -843,6 +1105,77 @@ machine CrimsonCluster {
         return;
       }
     }
+
+    // -------------------------------------------------------------------------
+    // 9. OSD_OP_BACKFILL_DELETE & OSD_OP_BACKFILL_RECREATE (#70501)
+    // -------------------------------------------------------------------------
+    if (f.kind == OSD_OP_BACKFILL_DELETE || f.kind == OSD_OP_BACKFILL_RECREATE) {
+      if (f.step == 0) {
+        if (bfWriteLockOwner != -1 || bfRecoverHoldingReadLock) {
+          bfWriteWaiters += (sizeof(bfWriteWaiters), fid);
+          f.step = 1;
+          fibers[fid] = f;
+          return;
+        }
+        bfWriteLockOwner = fid;
+        f.step = 1;
+        fibers[fid] = f;
+        send this, eAsyncResume, fid;
+        return;
+      }
+      if (f.step == 1) {
+        bfProjectedPresent[f.oid] = (f.kind != OSD_OP_BACKFILL_DELETE);
+        nextVersion = nextVersion + 1;
+        atVer = nextVersion;
+        nextTid = nextTid + 1;
+        tid = nextTid;
+        lastUpdate[0] = atVer;
+        lastComplete[0] = atVer;
+        projectedLastUpdate = atVer;
+
+        sendOpToReplica = PgShouldSendOp(f.oid);
+        pendingTrans[tid] = (
+          tid = tid,
+          atVersion = atVer,
+          pending = 2,
+          oid = f.oid,
+          cloneOid = -1,
+          hasClone = false,
+          isDelete = (f.kind == OSD_OP_BACKFILL_DELETE),
+          toPushDelete = (!sendOpToReplica && bfPeerMissing[f.oid] && (f.kind == OSD_OP_BACKFILL_DELETE)),
+          ownerFiberId = fid,
+          val = f.val,
+          reply = f.reply,
+          opId = f.opId
+        );
+
+        send this, eNetRepOp, (
+          epoch = mapEpoch,
+          tid = tid,
+          oid = f.oid,
+          cloneOid = -1,
+          hasClone = false,
+          atVersion = atVer,
+          val = f.val,
+          sendOp = sendOpToReplica,
+          isDelete = (f.kind == OSD_OP_BACKFILL_DELETE),
+          pgCommittedTo = pgCommittedTo[0]
+        );
+
+        nextCommitId = nextCommitId + 1;
+        cid = nextCommitId;
+        SubmitStoreTxn((
+          commitId = cid, shard = 0, epoch = mapEpoch, tid = tid,
+          oid = f.oid, cloneOid = -1, hasClone = false,
+          atVersion = atVer, val = f.val, applyData = true,
+          isDelete = (f.kind == OSD_OP_BACKFILL_DELETE), isReplicaRepop = false,
+          isErrorLog = false, lcodAtSubmit = lastComplete[0]
+        ));
+
+        fibers -= (fid);
+        return;
+      }
+    }
   }
 
   start state Active {
@@ -916,8 +1249,46 @@ machine CrimsonCluster {
       errorLogWaiting = default(map[int, int]);
       errorLogReplies = default(map[int, machine]);
       errorLogOpIds = default(map[int, int]);
+      projectedLastUpdate = 1;
+      errLogTracked = default(map[int, bool]);
+      errLogInserted = default(map[int, int]);
+      errLogWaitPrimary = default(map[int, bool]);
+      errLogWaitReplica = default(map[int, bool]);
+      errLogAwaitingShared = default(map[int, bool]);
+      errLogCapturedVer = default(map[int, int]);
+      errLogCapturedLc = default(map[int, int]);
+      errLogReplyMap = default(map[int, machine]);
+      errLogOpIdMap = default(map[int, int]);
+      errLogPrimaryPersisted = default(map[int, bool]);
+      errLogReplicaPersisted = default(map[int, bool]);
       storeQueue = default(seq[tStoreOp]);
       fibers = default(map[int, tAsyncFiber]);
+
+      hasBackfillState = false;
+      bfHasMoreChunks = false;
+      bfChunk1Enqueued = false;
+      bfChunk2Enqueued = false;
+      bfLastBackfillStarted = -1;
+      bfPeerLastBackfill = -1;
+      bfProgressTracker = default(map[int, int]);
+      bfDropRequests = default(seq[int]);
+      bfPeerMissing = default(seq[bool]);
+      bfProjectedPresent = default(seq[bool]);
+      i = 0;
+      while (i < 3) {
+        bfPeerMissing += (i, false);
+        bfProjectedPresent += (i, (i == 0 || i == 1));
+        i = i + 1;
+      }
+      bfFinishSent = false;
+      bfDone = false;
+      bfStartOpId = 0;
+      bfStartReplyPending = false;
+      bfWriteLockOwner = -1;
+      bfWriteWaiters = default(seq[int]);
+      bfRecoverWaiting = false;
+      bfRecoverHoldingReadLock = false;
+      bfRecoverObjRunning = default(map[int, bool]);
     }
 
     on eOsdRunOp do (ev: (reply: machine, opId: int, req: tOsdReq)) {
@@ -948,6 +1319,7 @@ machine CrimsonCluster {
 
         lastUpdate[0] = atVer;
         lastComplete[0] = atVer;
+        projectedLastUpdate = atVer;
         if (ev.req.reqId > 0) {
           reqIdToVersion[ev.req.reqId] = atVer;
         }
@@ -959,6 +1331,9 @@ machine CrimsonCluster {
           oid = ev.req.oid,
           cloneOid = 1,
           hasClone = hasClone,
+          isDelete = false,
+          toPushDelete = false,
+          ownerFiberId = -1,
           val = ev.req.val,
           reply = ev.reply,
           opId = ev.opId
@@ -977,6 +1352,7 @@ machine CrimsonCluster {
           atVersion = atVer,
           val = ev.req.val,
           sendOp = sendOp,
+          isDelete = false,
           pgCommittedTo = pgCommittedTo[0]
         );
 
@@ -1001,6 +1377,7 @@ machine CrimsonCluster {
         tid = nextTid;
         lastUpdate[0] = atVer;
         lastComplete[0] = atVer;
+        projectedLastUpdate = atVer;
         if (ev.req.reqId > 0) {
           reqIdToVersion[ev.req.reqId] = atVer;
         }
@@ -1010,6 +1387,57 @@ machine CrimsonCluster {
         send this, eNetUpdateLogMissing, (
           epoch = mapEpoch, tid = tid, oid = ev.req.oid, atVersion = atVer
         );
+        return;
+      }
+
+      // 2b. ERROR_LOG_PRIMARY: Full primary submit_error_log -> do_transaction -> complete_error_log (#72342)
+      if (ev.req.kind == OSD_OP_ERROR_LOG_PRIMARY) {
+        nextVersion = nextVersion + 1;
+        atVer = nextVersion;
+        nextTid = nextTid + 1;
+        tid = nextTid;
+        projectedLastUpdate = atVer;
+        lastUpdate[0] = atVer;
+        lastComplete[0] = atVer;
+        if (ev.req.reqId > 0) {
+          reqIdToVersion[ev.req.reqId] = atVer;
+        }
+        errLogTracked[tid] = true;
+        errLogReplyMap[tid] = ev.reply;
+        errLogOpIdMap[tid] = ev.opId;
+        errLogPrimaryPersisted[atVer] = false;
+        errLogReplicaPersisted[atVer] = false;
+        errLogInserted[tid] = atVer;
+        errLogWaitPrimary[tid] = true;
+        if (!cfg.fixErrorLogSubmitCaptures) {
+          errLogWaitReplica[tid] = false;
+          send this, eNetUpdateLogMissing, (
+            epoch = mapEpoch, tid = tid, oid = ev.req.oid, atVersion = atVer
+          );
+          nextCommitId = nextCommitId + 1;
+          cid = nextCommitId;
+          SubmitStoreTxn((
+            commitId = cid, shard = 0, epoch = mapEpoch, tid = tid,
+            oid = ev.req.oid, cloneOid = -1, hasClone = false,
+            atVersion = atVer, val = 0, applyData = false,
+            isDelete = false, isReplicaRepop = false, isErrorLog = true,
+            lcodAtSubmit = lastComplete[0]
+          ));
+        } else {
+          errLogWaitReplica[tid] = true;
+          send this, eNetUpdateLogMissing, (
+            epoch = mapEpoch, tid = tid, oid = ev.req.oid, atVersion = atVer
+          );
+          nextCommitId = nextCommitId + 1;
+          cid = nextCommitId;
+          SubmitStoreTxn((
+            commitId = cid, shard = 0, epoch = mapEpoch, tid = tid,
+            oid = ev.req.oid, cloneOid = -1, hasClone = false,
+            atVersion = atVer, val = 0, applyData = true,
+            isDelete = false, isReplicaRepop = false, isErrorLog = true,
+            lcodAtSubmit = lastComplete[0]
+          ));
+        }
         return;
       }
 
@@ -1120,6 +1548,39 @@ machine CrimsonCluster {
         errorLogWaiting = default(map[int, int]);
         errorLogReplies = default(map[int, machine]);
         errorLogOpIds = default(map[int, int]);
+
+        // PG::on_change -> PG::clear_log_entry_maps() (#72342)
+        ks = keys(errLogInserted);
+        i = 0;
+        while (i < sizeof(ks)) {
+          tid = ks[i];
+          if (!cfg.fixErrorLogInterruptible) {
+            if (tid in errLogAwaitingShared) {
+              announce eOsdSpecAbort,
+                format("PG::clear_log_entry_maps destroyed unfulfilled all_committed shared_promise for rep_tid={0} without set_exception(actingset_changed) -> seastar::broken_promise",
+                       tid);
+              if (tid in errLogReplyMap) {
+                send errLogReplyMap[tid], eOsdOpDone, (opId = errLogOpIdMap[tid], ok = false, rval = 0, version = 0, val = 0, outCount = 0);
+                errLogReplyMap -= (tid);
+                errLogOpIdMap -= (tid);
+              }
+            }
+          } else {
+            if (tid in errLogReplyMap) {
+              send errLogReplyMap[tid], eOsdOpDone, (opId = errLogOpIdMap[tid], ok = false, rval = 0, version = 0, val = 0, outCount = 0);
+              errLogReplyMap -= (tid);
+              errLogOpIdMap -= (tid);
+            }
+          }
+          i = i + 1;
+        }
+        errLogInserted = default(map[int, int]);
+        errLogWaitPrimary = default(map[int, bool]);
+        errLogWaitReplica = default(map[int, bool]);
+        errLogAwaitingShared = default(map[int, bool]);
+        errLogCapturedVer = default(map[int, int]);
+        errLogCapturedLc = default(map[int, int]);
+
         send ev.reply, eOsdOpDone, (opId = ev.opId, ok = true, rval = 0, version = 0, val = 0, outCount = 0);
         return;
       }
@@ -1137,6 +1598,74 @@ machine CrimsonCluster {
             }
           }
           i = i + 1;
+        }
+        send ev.reply, eOsdOpDone, (opId = ev.opId, ok = true, rval = 0, version = 0, val = 0, outCount = 0);
+        return;
+      }
+
+      // 7b. BACKFILL_INIT: prepare backfill target with stale oid 0@v0 (and optional chunk 2 oid 2)
+      if (ev.req.kind == OSD_OP_BACKFILL_INIT) {
+        hasBackfillState = true;
+        bfHasMoreChunks = (ev.req.val == 1);
+        bfChunk1Enqueued = false;
+        bfChunk2Enqueued = false;
+        bfLastBackfillStarted = -1;
+        bfPeerLastBackfill = -1;
+        bfFinishSent = false;
+        bfDone = false;
+        diskObj[Idx(1, 0)] = (present = true, version = 0, val = 50, omapEmptyKey = false, omapKeyCount = 0);
+        bfProjectedPresent[0] = true;
+        if (bfHasMoreChunks) {
+          diskObj[Idx(0, 2)] = (present = true, version = 1, val = 777, omapEmptyKey = false, omapKeyCount = 0);
+          diskObj[Idx(1, 2)] = (present = false, version = 0, val = 0, omapEmptyKey = false, omapKeyCount = 0);
+          bfProjectedPresent[2] = true;
+        }
+        send ev.reply, eOsdOpDone, (opId = ev.opId, ok = true, rval = 0, version = 0, val = 0, outCount = 0);
+        return;
+      }
+
+      // 7c. BACKFILL_START: trigger BackfillState::Initial -> Enqueuing
+      if (ev.req.kind == OSD_OP_BACKFILL_START) {
+        bfStartReply = ev.reply;
+        bfStartOpId = ev.opId;
+        bfStartReplyPending = true;
+        BackfillEnqueuingStep();
+        return;
+      }
+
+      // 7d. BACKFILL_VERIFY: check post-backfill (active+clean) safety & consistency invariants (#70501)
+      if (ev.req.kind == OSD_OP_BACKFILL_VERIFY) {
+        if (!diskObj[Idx(0, 0)].present && diskObj[Idx(1, 0)].present) {
+          announce eOsdSpecDataLoss,
+            format("Backfill finished active+clean with deleted oid 0 still present on backfill target (ver={0}, val={1}); unsent MOSDPGBackfillRemove stranded in backfill_drop_requests (count={2})",
+                   diskObj[Idx(1, 0)].version, diskObj[Idx(1, 0)].val, sizeof(bfDropRequests));
+        }
+        if (diskObj[Idx(0, 0)].present &&
+            (!diskObj[Idx(1, 0)].present ||
+             diskObj[Idx(1, 0)].version != diskObj[Idx(0, 0)].version ||
+             diskObj[Idx(1, 0)].val != diskObj[Idx(0, 0)].val)) {
+          announce eOsdSpecDataLoss,
+            format("Backfill finished active+clean with silent data loss on oid 0: primary(present={0},ver={1},val={2}) vs backfill_target(present={3},ver={4},val={5})",
+                   diskObj[Idx(0, 0)].present, diskObj[Idx(0, 0)].version, diskObj[Idx(0, 0)].val,
+                   diskObj[Idx(1, 0)].present, diskObj[Idx(1, 0)].version, diskObj[Idx(1, 0)].val);
+        }
+        if (bfHasMoreChunks) {
+          if (diskObj[Idx(0, 2)].present &&
+              (!diskObj[Idx(1, 2)].present || diskObj[Idx(1, 2)].val != diskObj[Idx(0, 2)].val)) {
+            announce eOsdSpecDataLoss,
+              format("Backfill finished active+clean with missing oid 2 on backfill target (present={0})",
+                     diskObj[Idx(1, 2)].present);
+          }
+        }
+        if (sizeof(bfDropRequests) > 0) {
+          announce eOsdSpecRecoveryViolation,
+            format("PGRecovery::on_pg_clean completed with {0} unsent MOSDPGBackfillRemove stranded in backfill_drop_requests",
+                   sizeof(bfDropRequests));
+        }
+        if (recoveringMap[0] || bfPeerMissing[0]) {
+          announce eOsdSpecRecoveryViolation,
+            format("Backfill completed with leaked recovery state on deleted oid 0 (recovering={0}, peer_missing={1}) -> subsequent client ops hang forever",
+                   recoveringMap[0], bfPeerMissing[0]);
         }
         send ev.reply, eOsdOpDone, (opId = ev.opId, ok = true, rval = 0, version = 0, val = 0, outCount = 0);
         return;
@@ -1177,7 +1706,7 @@ machine CrimsonCluster {
     // -------------------------------------------------------------------------
     on eNetRepOp do (msg: (
       epoch: int, tid: int, oid: int, cloneOid: int, hasClone: bool,
-      atVersion: int, val: int, sendOp: bool, pgCommittedTo: int
+      atVersion: int, val: int, sendOp: bool, isDelete: bool, pgCommittedTo: int
     )) {
       var txnNonEmpty: bool;
       var transactionApplied: bool;
@@ -1249,7 +1778,7 @@ machine CrimsonCluster {
         commitId = cid, shard = 1, epoch = msg.epoch, tid = msg.tid,
         oid = msg.oid, cloneOid = msg.cloneOid, hasClone = msg.hasClone,
         atVersion = msg.atVersion, val = msg.val, applyData = msg.sendOp,
-        isDelete = false, isReplicaRepop = true, isErrorLog = false,
+        isDelete = msg.isDelete, isReplicaRepop = true, isErrorLog = false,
         lcodAtSubmit = lastComplete[1]
       ));
     }
@@ -1269,18 +1798,7 @@ machine CrimsonCluster {
       p.pending = p.pending - 1;
       if (p.pending == 0) {
         pendingTrans -= (rep.tid);
-        CompleteWrite(p.atVersion, lastComplete[0]);
-        ackedPresent[p.oid] = true;
-        ackedVer[p.oid] = p.atVersion;
-        ackedVal[p.oid] = p.val;
-        if (p.hasClone) {
-          ackedPresent[p.cloneOid] = true;
-          ackedVer[p.cloneOid] = p.atVersion;
-          ackedVal[p.cloneOid] = diskObj[Idx(0, p.cloneOid)].val;
-        }
-        send p.reply, eOsdOpDone, (
-          opId = p.opId, ok = true, rval = 0, version = p.atVersion, val = p.val, outCount = 1
-        );
+        FinishPendingTxn(p);
       } else {
         pendingTrans[rep.tid] = p;
       }
@@ -1306,6 +1824,37 @@ machine CrimsonCluster {
       var r: machine;
       var opId: int;
       var atVer: int;
+      if (rep.tid in errLogTracked) {
+        if (cfg.fixStaleEpochAndLcod && rep.epoch < lastPeeringReset) {
+          return;
+        }
+        if (rep.tid in errLogInserted) {
+          errLogWaitReplica[rep.tid] = false;
+          if (!errLogWaitPrimary[rep.tid]) {
+            atVer = errLogInserted[rep.tid];
+            errLogInserted -= (rep.tid);
+            errLogWaitPrimary -= (rep.tid);
+            errLogWaitReplica -= (rep.tid);
+            if (rep.tid in errLogAwaitingShared) {
+              errLogAwaitingShared -= (rep.tid);
+              if (!errLogPrimaryPersisted[atVer] || !errLogReplicaPersisted[atVer]) {
+                announce eOsdSpecDataLoss,
+                  format("PG::complete_error_log acknowledged ONDISK error log v{0} without durability (primaryPersisted={1}, replicaPersisted={2})",
+                         atVer, errLogPrimaryPersisted[atVer], errLogReplicaPersisted[atVer]);
+              }
+              CompleteWrite(errLogCapturedVer[rep.tid], errLogCapturedLc[rep.tid]);
+              errLogCapturedVer -= (rep.tid);
+              errLogCapturedLc -= (rep.tid);
+              if (rep.tid in errLogReplyMap) {
+                send errLogReplyMap[rep.tid], eOsdOpDone, (opId = errLogOpIdMap[rep.tid], ok = true, rval = -2, version = atVer, val = 0, outCount = 0);
+                errLogReplyMap -= (rep.tid);
+                errLogOpIdMap -= (rep.tid);
+              }
+            }
+          }
+        }
+        return;
+      }
       if (cfg.fixStaleEpochAndLcod && rep.epoch < lastPeeringReset) {
         // FIX-12a: discard stale-epoch reply via can_discard_replica_op
         return;
@@ -1361,6 +1910,91 @@ machine CrimsonCluster {
 
     on eAsyncResume do (fid: int) {
       StepFiber(fid);
+    }
+
+    // -------------------------------------------------------------------------
+    // BackfillState / PGRecovery / ReplicatedRecoveryBackend handlers (#70501)
+    // -------------------------------------------------------------------------
+    on eBackfillRecoverObj do (oid: int) {
+      var pd: tDiskObj;
+      if (!(oid in bfRecoverObjRunning)) {
+        return;
+      }
+      if (oid == 0 && (bfWriteLockOwner != -1 || sizeof(bfWriteWaiters) > 0)) {
+        bfRecoverWaiting = true;
+        return;
+      }
+      bfRecoverWaiting = false;
+      pd = diskObj[Idx(0, oid)];
+      if (!pd.present) {
+        bfRecoverObjRunning -= (oid);
+        if (cfg.fixRecoverObjectEnoent) {
+          bfPeerMissing[oid] = false;
+          recoveringMap[oid] = false;
+        }
+        send this, eBackfillObjectPushed, oid;
+        return;
+      }
+      if (oid == 0) {
+        bfRecoverHoldingReadLock = true;
+      }
+      send this, eNetBackfillPush, (epoch = mapEpoch, oid = oid, version = pd.version, val = pd.val);
+    }
+
+    on eNetBackfillRemove do (msg: (epoch: int, oid: int)) {
+      if (msg.epoch < lastPeeringReset) {
+        return;
+      }
+      diskObj[Idx(1, msg.oid)] = (present = false, version = 0, val = 0, omapEmptyKey = false, omapKeyCount = 0);
+    }
+
+    on eNetBackfillPush do (msg: (epoch: int, oid: int, version: int, val: int)) {
+      if (msg.epoch < lastPeeringReset) {
+        return;
+      }
+      diskObj[Idx(1, msg.oid)] = (present = true, version = msg.version, val = msg.val, omapEmptyKey = false, omapKeyCount = 0);
+      send this, eNetBackfillPushReply, (epoch = msg.epoch, oid = msg.oid);
+    }
+
+    on eNetBackfillPushReply do (rep: (epoch: int, oid: int)) {
+      if (rep.epoch < lastPeeringReset) {
+        return;
+      }
+      bfPeerMissing[rep.oid] = false;
+      recoveringMap[rep.oid] = false;
+      if (rep.oid in bfRecoverObjRunning) {
+        bfRecoverObjRunning -= (rep.oid);
+      }
+      if (rep.oid == 0) {
+        bfRecoverHoldingReadLock = false;
+        BackfillReleaseWriteLock();
+      }
+      send this, eBackfillObjectPushed, rep.oid;
+    }
+
+    on eBackfillObjectPushed do (oid: int) {
+      ProgressTrackerCompleteTo(oid);
+      BackfillEnqueuingStep();
+    }
+
+    on eNetBackfillFinish do (epoch: int) {
+      if (epoch < lastPeeringReset) {
+        return;
+      }
+      send this, eNetBackfillFinishAck, epoch;
+    }
+
+    on eNetBackfillFinishAck do (epoch: int) {
+      if (epoch < lastPeeringReset) {
+        return;
+      }
+      hasBackfillState = false;
+      bfPeerLastBackfill = 999;
+      bfDone = true;
+      if (bfStartReplyPending) {
+        bfStartReplyPending = false;
+        send bfStartReply, eOsdOpDone, (opId = bfStartOpId, ok = true, rval = 0, version = 0, val = 0, outCount = 0);
+      }
     }
   }
 }

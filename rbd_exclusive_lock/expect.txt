@@ -1,0 +1,29 @@
+# Expected results for rbd_exclusive_lock (ceph/ceph main @ 270313dc217a6254bfa06d68d50513edf42cf472)
+# 12 paired Main (violated) / Fix (holds) scenarios + 1 combined stress + 2 unscripted P chaos suites = 27 test cases.
+tcRbdLockRpcCompleteHangMain       violated rpc_complete_hang
+tcRbdLockRpcCompleteHangFix        holds
+tcRbdLockStateQueueDeadlockMain    violated state_queue_deadlock
+tcRbdLockStateQueueDeadlockFix     holds
+tcRbdLockOwnerIdDeadlockMain       violated owner_id_deadlock
+tcRbdLockOwnerIdDeadlockFix        holds
+tcRbdLockOwnerLockDeadlockMain     violated owner_lock_deadlock
+tcRbdLockOwnerLockDeadlockFix      holds
+tcRbdLockDispatchUafMain           violated dispatch_uaf
+tcRbdLockDispatchUafFix            holds
+tcRbdLockRewatchDropMain           violated rewatch_drop
+tcRbdLockRewatchDropFix            holds
+tcRbdLockCookieReuseMain           violated cookie_reuse
+tcRbdLockCookieReuseFix            holds
+tcRbdLockUnwatchUafMain            violated unwatch_uaf
+tcRbdLockUnwatchUafFix             holds
+tcRbdLockPostAcquireRevertMain     violated post_acquire_revert
+tcRbdLockPostAcquireRevertFix      holds
+tcRbdLockPreReleaseCrashMain       violated pre_release_crash
+tcRbdLockPreReleaseCrashFix        holds
+tcRbdLockCloseNotifyUafMain        violated close_notify_uaf
+tcRbdLockCloseNotifyUafFix         holds
+tcRbdLockWaitRegHangMain           violated wait_reg_hang
+tcRbdLockWaitRegHangFix            holds
+tcRbdLockAllFixedStress            holds
+tcRbdLockChaosSingle               holds
+tcRbdLockChaosMulti                holds

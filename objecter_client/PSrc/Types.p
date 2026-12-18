@@ -53,7 +53,10 @@ enum tObjActionKind {
   ACT_TICK,
   ACT_BACKOFF_SEQ,
   ACT_MIGRATION_REDIRECT,
-  ACT_SUBMIT_COMMAND
+  ACT_SUBMIT_COMMAND,
+  ACT_OP_RESUBMIT_TIMED,
+  ACT_OP_READ_RWORDERED,
+  ACT_OP_WRITE_FULL_TRY
 }
 
 // Map update kinds for ACT_OSD_MAP_UPDATE
@@ -112,11 +115,19 @@ type tObjCfg = (
   // Defect 14: Objecter.cc:200-202,2711-2718,2894,3056-3096 (op_cancellation positive +125 -> SUCCESS; op_cancel_writes skips homeless_session)
   fixAsioAndHomelessCancel: bool,
 
+  // Historical #80754 (PR #71984 / fix PR #72043): _maybe_arm_op_timeout() on redirect/-EAGAIN tid change
+  enableResubmitTimeoutModel: bool,
+  fixOpTimeoutResubmit: bool,
+
+  // Historical #81205 (PR #33020 / fix PR #72289): target_should_be_paused() drops CEPH_OSD_FLAG_RWORDERED when full
+  fixTargetPausedRwOrdered: bool,
+
   // Initial cluster state parameters
   initPauseWr: bool,
   initPool1Migrating: bool,
   initPool1Eio: bool,
-  initEpochBarrier: int
+  initEpochBarrier: int,
+  initOsdmapFull: bool
 );
 
 type tObjReq = (

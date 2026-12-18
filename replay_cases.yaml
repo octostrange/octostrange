@@ -602,3 +602,133 @@ cases:
     pre_test: tcPgT_76751_Pre
     post_test: tcPgT_76751_Fix
     summary: "Clean-fix control (pg_statechart): adding BackfillTooFull discard/transition reactions flips violated -> holds"
+
+  # --- Blinded zero-leakage historical replay promotions across 5 models (T36-T43 + C13-C14) ---
+  - id: T36-tr80754-pr71984-obj-resubmit-timeout
+    kind: incomplete_fix
+    pr: 71984
+    commit: d6896376028b54fd185f8730d04be96e3d76ccb5
+    title: "osdc/Objecter: _maybe_arm_op_timeout skips re-arming after redirect/-EAGAIN tid change (tracker #80754)"
+    model: objecter_client
+    post_test: tcObjT_80754_Post
+    fix_test: tcObjT_80754_Fix
+    fix_pr: 72043
+    summary: "Redirect and -EAGAIN clear op->tid so resubmission allocates a new tid, while _maybe_arm_op_timeout() skips re-arming when op->ontimeout != 0, leaving timed ops stuck forever (#80754)"
+
+  - id: T37-tr81205-obj-full-rwordered
+    kind: incomplete_fix
+    pr: 33020
+    commit: 130596f321d21c2a57134e1a2b0daed4fbf287eb
+    title: "osdc/Objecter: target_should_be_paused gates respects_full() behind CEPH_OSD_FLAG_WRITE (tracker #81205)"
+    model: objecter_client
+    post_test: tcObjT_81205_Post
+    fix_test: tcObjT_81205_Fix
+    fix_pr: 72289
+    summary: "Placing respects_full() inside pausewr gated by CEPH_OSD_FLAG_WRITE dropped CEPH_OSD_FLAG_RWORDERED on reads for 6.74 years, letting reads bypass paused writes on a full pool (#81205)"
+
+  - id: T38-tr55851-pr35816-msgr-frame-asm-thread
+    kind: incomplete_fix
+    pr: 35816
+    commit: 0195fd53f1c6b720c29ee978dc31fb1303494072
+    title: "msg/async: cross-worker reuse_connection calls tx_frame_asm.set_is_rev1() during unlocked write_message (tracker #55851)"
+    model: msgr_v2
+    post_test: tcMsgT_55851_Post
+    fix_test: tcMsgT_55851_Fix
+    fix_pr: 47301
+    summary: "PR #35816 called exproto->tx_frame_asm.set_is_rev1() (clearing m_descs) on connection->center while existing->center ran unlocked write_message(), crashing ceph_assert(!m_descs.empty()) for 2.14 years (#55851)"
+
+  - id: T39-tr72342-crimson-error-log-pct
+    kind: initial_bug
+    pr: 54765
+    commit: b44c41f08c2c2196197a5ce535466c94bb09398a
+    title: "crimson/osd/pg: submit_error_log / complete_error_log out-of-order complete_write advances pg_committed_to (tracker #72342)"
+    model: crimson_osd_pipeline
+    post_test: tcOsdT_72342_Post
+    fix_test: tcOsdT_72342_Fix
+    fix_pr: 70648
+    summary: "PG::complete_error_log called peering_state.complete_write() directly out of version order ahead of uncommitted writes for 2.59 years, violating pg_committed_to monotonicity (#72342)"
+
+  - id: T40-tr70501-crimson-backfill-drop-flush
+    kind: initial_bug
+    pr: 60803
+    commit: 360e6503135e015b9d9a96972707260b8c5b50d1
+    title: "crimson/osd: BackfillState::enqueue_standalone_delete omits maybe_flush() (tracker #70501)"
+    model: crimson_osd_pipeline
+    post_test: tcOsdT_70501_Post
+    fix_test: tcOsdT_70501_Fix
+    fix_pr: 67925
+    summary: "enqueue_standalone_delete buffered MOSDPGBackfillRemove without calling maybe_flush(), stranding ghost objects or deleting recreated objects after push for 1.23 years (#70501)"
+
+  - id: T41-tr75598-seastore-rbm-cleaner-sms
+    kind: initial_bug
+    pr: 47969
+    commit: 0e0aa50000c82e56c68302471d01d798863ad659
+    title: "crimson/os/seastore: make_transaction_manager drops secondary SEGMENTED sms and creates stub RBMCleaner (tracker #75598)"
+    model: crimson_seastore_rbm
+    post_test: tcRbmT_75598_Post
+    fix_test: tcRbmT_75598_Fix
+    fix_pr: 69153
+    summary: "make_transaction_manager checked only primary journal_type==SEGMENTED, discarding secondary SEGMENTED sms and instantiating stub RBMCleaner -> out-of-space abort for 3.58 years (#75598)"
+
+  - id: T42-tr54932-osd-lease-stale-ack
+    kind: initial_bug
+    pr: 29236
+    commit: 19d770832b022f14401a0cc60cbdebc21a1a07d5
+    title: "osd/PeeringState: stale readable_until_ub_from_primary echoed across intervals breaks read-lease safety (tracker #54932 era)"
+    model: pg_statechart
+    post_test: tcPgT_54932_StaleAckPost
+    fix_test: tcPgT_54932_StaleAckFix
+    fix_pr: 70233
+    summary: "Replica never reset readable_until_ub_from_primary across intervals/primary restarts, echoing stale larger timestamps accepted unvalidated by proc_lease_ack and violating LeaseSafety"
+
+  - id: T43-tr54932-osd-lease-wedge
+    kind: initial_bug
+    pr: 29236
+    commit: 19d770832b022f14401a0cc60cbdebc21a1a07d5
+    title: "osd/PeeringState: former replica becoming primary wedges read-lease renewal permanently (tracker #54932 era)"
+    model: pg_statechart
+    post_test: tcPgT_54932_WedgePost
+    fix_test: tcPgT_54932_WedgeFix
+    fix_pr: 70233
+    summary: "Replica proc_lease left readable_until_ub > readable_until > 0; after promotion to primary, renew_lease and proc_lease_ack equality checks permanently wedged readable_until"
+
+  - id: C13-pr72043-fix-obj-resubmit-timeout
+    kind: fix
+    pr: 72043
+    commit: 5887d39c8e888c4f5007bb92f8e2ad531c87ff1d
+    title: "osdc/Objecter: re-point the op timeout at the new tid on resubmit (tracker #80754)"
+    model: objecter_client
+    pre_test: tcObjT_80754_Post
+    post_test: tcObjT_80754_Fix
+    summary: "Clean-fix control (objecter_client): cancelling stale timer event and re-arming for the new op->tid flips violated -> holds with zero regressions"
+
+  - id: C14-pr47301-fix-msgr-frame-asm-thread
+    kind: fix
+    pr: 47301
+    commit: c04256bab85ebf97daa8805daacdea17013381b7
+    title: "msg: reset ProtocolV2's frame assembler in appropriate thread (tracker #55851)"
+    model: msgr_v2
+    pre_test: tcMsgT_55851_Post
+    post_test: tcMsgT_55851_Fix
+    summary: "Clean-fix control (msgr_v2): deferring tx/rx_frame_asm.set_is_rev1() to deactivate_existing on existing->center flips violated -> holds with zero regressions"
+
+  - id: T44-tr68998-rbd-flatten-objmap
+    kind: initial_bug
+    pr: 23941
+    commit: 4c86bccf07b8cce6180b378220c3a28dc576f627
+    title: "librbd: flatten operation uses ObjectMap::object_may_not_exist() causing silent data loss on inconsistent object map (tracker #68998)"
+    model: rbd_layering_snap
+    post_test: tcRbdLayerT_68998_Post
+    fix_test: tcRbdLayerT_68998_Fix
+    fix_pr: 61129
+    summary: "PR #23941 treated OBJECT_EXISTS/OBJECT_EXISTS_CLEAN as guaranteed RADOS existence in ObjectMap::object_may_not_exist(), letting FlattenRequest skip copyup and detach parent for 6.27 years (#68998)"
+
+  - id: C15-pr61129-fix-tr68998-rbd-flatten-objmap
+    kind: fix
+    pr: 61129
+    commit: 97ed3fced13dd48520ec9c165537ff0bbc7cbb64
+    title: "librbd: stop consulting ObjectMap::object_may_not_exist() during flatten (tracker #68998)"
+    model: rbd_layering_snap
+    pre_test: tcRbdLayerT_68998_Post
+    post_test: tcRbdLayerT_68998_Fix
+    summary: "Clean-fix control (rbd_layering_snap): removing object_may_not_exist() reliance during flatten flips violated -> holds with zero regressions"

@@ -83,3 +83,10 @@ tcPgT_44248_Pre            violated RemoteBackfillReserved in Started/
 tcPgT_44248_Fix            holds
 tcPgT_41255_Pre            violated spurious backfill_toofull
 tcPgT_41255_Fix            holds
+# PG read leases: historical #54932 era + brand-new live main stale peer_clock_delta bug
+tcPgT_54932_StaleAckPost   violated read-lease safety violated
+tcPgT_54932_StaleAckFix    holds
+tcPgT_54932_WedgePost      violated hot state 'NoLease'
+tcPgT_54932_WedgeFix       holds
+tcPgLeaseStaleDeltaMain    violated read-lease safety violated
+tcPgLeaseStaleDeltaFix     holds

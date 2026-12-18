@@ -12,7 +12,9 @@ fun Base(): tCfg {
        grantFromCheck = false, deferWhileWaiting = false, pendingKeepsUp = false, twiddleFix = false,
        slotCheck = true,
        bug76751NoRepBfTooFull = false, bug71493RevokeRace = false, bug71010DeferRace = false,
-       bug44248NoWaitLocalRbr = false, bug41255RevokeSetsTooFull = false);
+       bug44248NoWaitLocalRbr = false, bug41255RevokeSetsTooFull = false,
+       leases = false, fixLeaseResetFromPrimary = true, fixLeaseResetWedge = true,
+       fixLeaseUpFromCheck = false, leaseStaleHb = false);
   return c;
 }
 
@@ -684,6 +686,123 @@ machine TestPgT_41255_Fix {
     entry {
       var c: tCfg;
       c = Fixed(Scripted(Bf2StaleGrantScript())); c.size = 3;
+      new Main(c);
+    }
+  }
+}
+
+// ------------------------------------------------ PG read leases (#54932 + live main stale delta)
+
+// Historical #54932 era (19d77083): replica never resets readable_until_ub_from_primary across
+// intervals / primary restart; primary proc_lease_ack accepts stale larger timestamp unvalidated
+// -> primary self-renews read lease beyond replica's local readable_until_ub.
+fun LeaseStaleAckScript(): seq[tStep] {
+  var s: seq[tStep];
+  s += (sizeof(s), Step(OP_WAIT_CLEAN, 0));
+  s += (sizeof(s), Step(OP_WAIT_LEASE, 0));
+  s += (sizeof(s), Step(OP_CRASH, 0));
+  s += (sizeof(s), Step(OP_DETECT, 0));
+  s += (sizeof(s), Step(OP_RESTART, 0));
+  s += (sizeof(s), Step(OP_WAIT_CLEAN, 0));
+  return s;
+}
+machine TestPgT_54932_StaleAckPost {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Fixed(Scripted(LeaseStaleAckScript()));
+      c.leases = true;
+      c.fixLeaseResetFromPrimary = false;
+      c.fixLeaseResetWedge = true;
+      c.fixLeaseUpFromCheck = true;
+      new Main(c);
+    }
+  }
+}
+machine TestPgT_54932_StaleAckFix {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Fixed(Scripted(LeaseStaleAckScript()));
+      c.leases = true;
+      c.fixLeaseResetFromPrimary = true;
+      c.fixLeaseResetWedge = true;
+      c.fixLeaseUpFromCheck = true;
+      new Main(c);
+    }
+  }
+}
+
+// Historical #54932 era (19d77083): replica proc_lease leaves readable_until_ub > readable_until > 0;
+// when that former replica becomes primary in the next interval, renew_lease checks
+// readable_until_ub == readable_until (false) and proc_lease_ack checks
+// acting_readable_until_ub[i] == readable_until (0 == old > 0, false), permanently wedging
+// readable_until at the expired interval-1 timestamp.
+fun LeaseWedgeScript(): seq[tStep] {
+  var s: seq[tStep];
+  s += (sizeof(s), Step(OP_WAIT_CLEAN, 0));
+  s += (sizeof(s), Step(OP_WAIT_REP_LEASE, 0));
+  s += (sizeof(s), Step(OP_CRASH, 0));
+  s += (sizeof(s), Step(OP_DETECT, 0));
+  s += (sizeof(s), Step(OP_OUT, 0));
+  s += (sizeof(s), Step(OP_WAIT_CLEAN, 0));
+  return s;
+}
+machine TestPgT_54932_WedgePost {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Fixed(Scripted(LeaseWedgeScript()));
+      c.leases = true;
+      c.fixLeaseResetFromPrimary = true;
+      c.fixLeaseResetWedge = false;
+      c.fixLeaseUpFromCheck = true;
+      new Main(c);
+    }
+  }
+}
+machine TestPgT_54932_WedgeFix {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Fixed(Scripted(LeaseWedgeScript()));
+      c.leases = true;
+      c.fixLeaseResetFromPrimary = true;
+      c.fixLeaseResetWedge = true;
+      c.fixLeaseUpFromCheck = true;
+      new Main(c);
+    }
+  }
+}
+
+// Live main @ 270313dc217 bug: HeartbeatStamps::get_peer_clock_delta() / PeeringState::proc_lease
+// ignores hb_stamps[0]->up_from across primary OSD restart; subtracting the previous incarnation's
+// peer_clock_delta_lb from the restarted primary's smaller mnow yields a local readable_until_ub
+// far in the past while still acking the primary's live read lease!
+machine TestPgLeaseStaleDeltaMain {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Fixed(Scripted(LeaseStaleAckScript()));
+      c.leases = true;
+      c.leaseStaleHb = true;
+      c.fixLeaseResetFromPrimary = true;
+      c.fixLeaseResetWedge = true;
+      c.fixLeaseUpFromCheck = false;
+      new Main(c);
+    }
+  }
+}
+machine TestPgLeaseStaleDeltaFix {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Fixed(Scripted(LeaseStaleAckScript()));
+      c.leases = true;
+      c.leaseStaleHb = true;
+      c.fixLeaseResetFromPrimary = true;
+      c.fixLeaseResetWedge = true;
+      c.fixLeaseUpFromCheck = true;
       new Main(c);
     }
   }

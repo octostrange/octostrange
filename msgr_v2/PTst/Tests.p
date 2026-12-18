@@ -48,6 +48,7 @@ fun MsgrCfgAllFixed(
     fixClassicAcceptUnreg = true,
     fixClassicWriteRaceUaf = true,
     fixClassicAddrDrift = true,
+    fixClassicReuseFrameAsmRace = true,
     fixCrimsonShardCleanup = true,
     fixCrimsonProtoConn = true,
     fixCrimsonSockShutdown = true,
@@ -1320,6 +1321,58 @@ machine TestMsgChaosInterop {
                             POL_LOSSY_CLIENT, POL_STATEFUL_SERVER, POL_STATELESS_SERVER);
       }
       new MsgrChaosDriver((cfg = c, mode = 2, bidir = bidir, isLossy0 = lossy0, phases = 3));
+    }
+  }
+}
+
+// ============================================================================
+// Historical #55851 (PR #35816 / fix PR #47301 c04256bab8):
+// Cross-worker reuse_connection() calls exproto->tx_frame_asm.set_is_rev1()
+// (which clears m_descs) directly on connection->center (Worker 1) while
+// existing->center (Worker 0) is inside unlocked write_event() ->
+// write_message() -> append_frame() -> Frame::get_buffer(tx_frame_asm),
+// crashing on ceph_assert(!m_descs.empty())!
+// ============================================================================
+fun ScriptT_55851(): seq[seq[tMsgrOp]] {
+  var sc: seq[seq[tMsgrOp]];
+  // Phase 0: Establish lossless_peer session; Peer 1 accepts existing on Worker 0
+  sc += (sizeof(sc), P1(
+    Op(OP_CONNECT, 0, 1, 0, 0, 0, false, false)
+  ));
+  // Phase 1: Peer 1 actively writes a message on Worker 0 (unlocked write_message ->
+  // Frame::get_buffer(tx_frame_asm)) concurrently with Peer 0 restarting and sending a fresh
+  // CLIENT_IDENT accepted on Peer 1 Worker 1 -> cross-worker reuse_connection(!reconnecting)!
+  sc += (sizeof(sc), P2(
+    Op(OP_SEND_MSG, 1, 0, 0, 5001, 0, false, false),
+    Op(OP_FORCE_REPLACE_CONN, 0, 1, 0, 1, 0, true, false)
+  ));
+  // Phase 2: Verify subsequent message delivery on replaced session
+  sc += (sizeof(sc), P2(
+    Op(OP_SEND_MSG, 1, 0, 0, 5002, 0, false, false),
+    Op(OP_CHECK_QUIESCE_LIVENESS, 0, 1, 4, 5002, 0, false, false)
+  ));
+  return sc;
+}
+
+machine TestMsgT_55851_Post {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CLASSIC, IMPL_CLASSIC, IMPL_CLASSIC,
+                          POL_LOSSLESS_PEER, POL_LOSSLESS_PEER, POL_LOSSLESS_PEER);
+      c.fixClassicReuseFrameAsmRace = false;
+      new MsgrDriver((cfg = c, script = ScriptT_55851()));
+    }
+  }
+}
+
+machine TestMsgT_55851_Fix {
+  start state Init {
+    entry {
+      var c: tMsgrCfg;
+      c = MsgrCfgAllFixed(IMPL_CLASSIC, IMPL_CLASSIC, IMPL_CLASSIC,
+                          POL_LOSSLESS_PEER, POL_LOSSLESS_PEER, POL_LOSSLESS_PEER);
+      new MsgrDriver((cfg = c, script = ScriptT_55851()));
     }
   }
 }

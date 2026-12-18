@@ -1,0 +1,41 @@
+# Expected results for rbd_layering_snap (ceph/ceph main @ 270313dc217a6254bfa06d68d50513edf42cf472)
+# 17 paired Main (violated) / Fix (holds) scenarios + 1 historical replay pair + 1 combined stress + 2 chaos drivers = 39 test cases.
+tcRbdLayerSnapcOrderMain           violated snapc_order
+tcRbdLayerSnapcOrderFix            holds
+tcRbdLayerSnapRmDetachMain         violated snap_rm_detach
+tcRbdLayerSnapRmDetachFix          holds
+tcRbdLayerRollbackFastDiffMain     violated fast_diff
+tcRbdLayerRollbackFastDiffFix      holds
+tcRbdLayerSnapRmVsCreateMain       violated fast_diff
+tcRbdLayerSnapRmVsCreateFix        holds
+tcRbdLayerUnprotectRaceMain        violated unprotect_race
+tcRbdLayerUnprotectRaceFix         holds
+tcRbdLayerSnapObjMapErrMain        violated snap_objmap_err
+tcRbdLayerSnapObjMapErrFix         holds
+tcRbdLayerWriteBlockHangMain       violated write_block_hang
+tcRbdLayerWriteBlockHangFix        holds
+tcRbdLayerCorObjMapUafMain         violated cor_objmap_uaf
+tcRbdLayerCorObjMapUafFix          holds
+tcRbdLayerDiffVsSnapCreateMain     violated fast_diff
+tcRbdLayerDiffVsSnapCreateFix      holds
+tcRbdLayerClsRbdGuardsMain         violated cls_rbd_guards
+tcRbdLayerClsRbdGuardsFix          holds
+tcRbdLayerFlattenShrinkMain        violated flatten_shrink
+tcRbdLayerFlattenShrinkFix         holds
+tcRbdLayerRestartFastDiffMain      violated fast_diff
+tcRbdLayerRestartFastDiffFix       holds
+tcRbdLayerFlattenVsSnapMain        violated flatten_vs_snap
+tcRbdLayerFlattenVsSnapFix         holds
+tcRbdLayerRemoveMirrorMain         violated remove_mirror
+tcRbdLayerRemoveMirrorFix          holds
+tcRbdLayerDeepCopyCryptoMain       violated deep_copy_crypto
+tcRbdLayerDeepCopyCryptoFix        holds
+tcRbdLayerTrashAndCloneMain        violated trash_and_clone
+tcRbdLayerTrashAndCloneFix         holds
+tcRbdLayerAllFixedStress           holds
+tcRbdLayerChaosSingle              holds
+tcRbdLayerChaosClones              holds
+tcRbdLayerCopyupEvictMain          violated copyup_remove_guard
+tcRbdLayerCopyupEvictFix           holds
+tcRbdLayerT_68998_Post             violated data_corruption
+tcRbdLayerT_68998_Fix              holds

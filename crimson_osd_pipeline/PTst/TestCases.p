@@ -85,3 +85,14 @@ test tcOsdPrematureLcodFix [main=TestOsdPrematureLcodFix]:
 
 test tcOsdAllFixedStress [main=TestOsdAllFixedStress]:
   assert CrimsonOsdSafety in (union System, { TestOsdAllFixedStress });
+
+// Historical replay counterexamples (#72342, #70501)
+test tcOsdT_72342_Post [main=TestOsdT_72342_Post]:
+  assert CrimsonOsdSafety in (union System, { TestOsdT_72342_Post });
+test tcOsdT_72342_Fix [main=TestOsdT_72342_Fix]:
+  assert CrimsonOsdSafety in (union System, { TestOsdT_72342_Fix });
+
+test tcOsdT_70501_Post [main=TestOsdT_70501_Post]:
+  assert CrimsonOsdSafety in (union System, { TestOsdT_70501_Post });
+test tcOsdT_70501_Fix [main=TestOsdT_70501_Fix]:
+  assert CrimsonOsdSafety in (union System, { TestOsdT_70501_Fix });

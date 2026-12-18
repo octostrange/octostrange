@@ -12,8 +12,15 @@ enum tPaddrState {
   PADDR_FREE,
   PADDR_ALLOC_UNCOMMITTED,
   PADDR_ALLOC_COMMITTED,
-  PADDR_DEFERRED_FREE
+  PADDR_DEFERRED_FREE,
+  PADDR_SEG_CLOSED_DEAD
 }
+
+type tCleanWaitOp = (
+  reply: machine,
+  opId: int,
+  req: tOpReq
+);
 
 type tCacheExt = (
   present: bool,
@@ -130,6 +137,12 @@ machine SeaStoreRbm {
   var spaceWaiters: seq[int];
   // Pending flush waiters (when fixCbjFlush waits for in-flight J IOs)
   var flushWaiters: seq[int];
+  // AsyncCleaner selection & secondary segmented tier cleaner state (#75598)
+  // @ceph-anchor src/crimson/os/seastore/transaction_manager.cc:make_transaction_manager
+  // @ceph-anchor src/crimson/os/seastore/async_cleaner.cc:RBMCleaner
+  var cleanerIsRbm: bool;
+  var bgCleanScheduled: bool;
+  var cleanWaiters: seq[tCleanWaitOp];
   // @ceph-anchor circular_bounded_journal.cc:127 (write_pipeline->finalize):
   // OrderedExclusive stage ensuring journal completions finalize in strict submission order!
   var finalizeOrder: seq[int];
@@ -197,6 +210,14 @@ machine SeaStoreRbm {
     rollWaiters = default(seq[int]);
     spaceWaiters = default(seq[int]);
     flushWaiters = default(seq[int]);
+    // @ceph-anchor src/crimson/os/seastore/transaction_manager.cc:make_transaction_manager
+    if (cfg.hasSecondarySegmented && cfg.fixSecondarySegCleaner) {
+      cleanerIsRbm = false;
+    } else {
+      cleanerIsRbm = true;
+    }
+    bgCleanScheduled = false;
+    cleanWaiters = default(seq[tCleanWaitOp]);
     finalizeOrder = default(seq[int]);
     journalDoneSet = default(map[int, bool]);
     hasPendingRead = false;
@@ -215,8 +236,65 @@ machine SeaStoreRbm {
     return -1;
   }
 
+  fun FreePaddrCount(): int {
+    var i: int;
+    var cnt: int;
+    cnt = 0;
+    i = 0;
+    while (i < 4) {
+      if (paddrState[i] == PADDR_FREE) {
+        cnt = cnt + 1;
+      }
+      i = i + 1;
+    }
+    return cnt;
+  }
+
+  fun HasReclaimableSegment(): bool {
+    var i: int;
+    i = 0;
+    while (i < 4) {
+      if (paddrState[i] == PADDR_SEG_CLOSED_DEAD) {
+        return true;
+      }
+      i = i + 1;
+    }
+    return false;
+  }
+
+  // @ceph-anchor src/crimson/os/seastore/async_cleaner.h:should_clean_space
+  fun ShouldCleanSpace(): bool {
+    if (cleanerIsRbm) {
+      return false; // RBMCleaner::should_clean_space() always returns false
+    }
+    return HasReclaimableSegment();
+  }
+
+  // @ceph-anchor src/crimson/os/seastore/async_cleaner.h:should_block_io_on_clean
+  fun ShouldBlockIoOnClean(): bool {
+    if (cleanerIsRbm) {
+      return false; // RBMCleaner::should_block_io_on_clean() always returns false
+    }
+    return HasReclaimableSegment() && FreePaddrCount() <= 1;
+  }
+
+  fun MaybeWakeBgCleaner() {
+    if (cfg.hasSecondarySegmented && !bgCleanScheduled && ShouldCleanSpace()) {
+      bgCleanScheduled = true;
+      send this, eBgCleanTick;
+    }
+  }
+
   fun MarkSpaceFree(p: int) {
     if (p < 0 || p >= 4) {
+      return;
+    }
+    if (cfg.hasSecondarySegmented) {
+      // Secondary SEGMENTED device: retiring an extent leaves the closed segment dead
+      // until SegmentCleaner::mark_space_free + clean_space() -> release_segment() reclaims it.
+      // Under RBMCleaner (Post), mark_space_free() is a no-op and should_clean_space() == false.
+      paddrState[p] = PADDR_SEG_CLOSED_DEAD;
+      MaybeWakeBgCleaner();
       return;
     }
     if (cfg.fixInplaceConflictGuard && inplaceIoCount[p] > 0) {
@@ -1524,8 +1602,16 @@ machine SeaStoreRbm {
 
       // Handle OP_CREATE_EXT
       if (op.req.kind == OP_CREATE_EXT) {
+        if (cfg.hasSecondarySegmented && ShouldBlockIoOnClean()) {
+          cleanWaiters += (sizeof(cleanWaiters), (reply = op.reply, opId = op.opId, req = op.req));
+          MaybeWakeBgCleaner();
+          return;
+        }
         paddr = AllocPaddr();
         if (paddr < 0) {
+          if (cfg.hasSecondarySegmented) {
+            announce eSpecAbort, "Secondary segmented device out of space: make_transaction_manager dropped sms and instantiated RBMCleaner instead of SegmentCleaner";
+          }
           send op.reply, eOpDone, (opId = op.opId, ok = false);
           return;
         }
@@ -1597,8 +1683,16 @@ machine SeaStoreRbm {
           send op.reply, eOpDone, (opId = op.opId, ok = false);
           return;
         }
+        if (cfg.hasSecondarySegmented && ShouldBlockIoOnClean()) {
+          cleanWaiters += (sizeof(cleanWaiters), (reply = op.reply, opId = op.opId, req = op.req));
+          MaybeWakeBgCleaner();
+          return;
+        }
         paddr = AllocPaddr();
         if (paddr < 0) {
+          if (cfg.hasSecondarySegmented) {
+            announce eSpecAbort, "Secondary segmented device out of space: make_transaction_manager dropped sms and instantiated RBMCleaner instead of SegmentCleaner";
+          }
           send op.reply, eOpDone, (opId = op.opId, ok = false);
           return;
         }
@@ -1759,6 +1853,9 @@ machine SeaStoreRbm {
           // Remap rewrite path
           paddr = AllocPaddr();
           if (paddr < 0) {
+            if (cfg.hasSecondarySegmented) {
+              announce eSpecAbort, "Secondary segmented device out of space: make_transaction_manager dropped sms and instantiated RBMCleaner instead of SegmentCleaner";
+            }
             send op.reply, eOpDone, (opId = op.opId, ok = false);
             return;
           }
@@ -1978,6 +2075,39 @@ machine SeaStoreRbm {
       send pendingReadReply, eOpDone, (opId = pendingReadOpId, ok = true);
     }
 
+    // @ceph-anchor src/crimson/os/seastore/async_cleaner.cc:clean_space
+    on eBgCleanTick do {
+      var i: int;
+      var waiters: seq[tCleanWaitOp];
+      bgCleanScheduled = false;
+      if (inPowerLoss || !cfg.hasSecondarySegmented || cleanerIsRbm) {
+        return;
+      }
+      // Reclaim one closed dead segment on the secondary SEGMENTED device
+      i = 0;
+      while (i < 4) {
+        if (paddrState[i] == PADDR_SEG_CLOSED_DEAD) {
+          paddrState[i] = PADDR_FREE;
+          break;
+        }
+        i = i + 1;
+      }
+      if (sizeof(cleanWaiters) > 0 && !ShouldBlockIoOnClean()) {
+        waiters = cleanWaiters;
+        cleanWaiters = default(seq[tCleanWaitOp]);
+        i = 0;
+        while (i < sizeof(waiters)) {
+          send this, eRunOp, (
+            reply = waiters[i].reply,
+            opId = waiters[i].opId,
+            req = waiters[i].req
+          );
+          i = i + 1;
+        }
+      }
+      MaybeWakeBgCleaner();
+    }
+
     on eDevPowerLossDone do (snap: (
       hdrA: tCbjHeader,
       hdrB: tCbjHeader,
@@ -1994,6 +2124,11 @@ machine SeaStoreRbm {
       while (i < sizeof(ks)) {
         tx = txns[ks[i]];
         send tx.reply, eOpDone, (opId = tx.opId, ok = false);
+        i = i + 1;
+      }
+      i = 0;
+      while (i < sizeof(cleanWaiters)) {
+        send cleanWaiters[i].reply, eOpDone, (opId = cleanWaiters[i].opId, ok = false);
         i = i + 1;
       }
 

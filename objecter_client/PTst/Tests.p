@@ -55,10 +55,14 @@ fun ObjCfgAllFixed(): tObjCfg {
     fixMigrationRelock = true,
     fixTimerRawPtr = true,
     fixAsioAndHomelessCancel = true,
+    enableResubmitTimeoutModel = false,
+    fixOpTimeoutResubmit = true,
+    fixTargetPausedRwOrdered = true,
     initPauseWr = false,
     initPool1Migrating = false,
     initPool1Eio = false,
-    initEpochBarrier = 0
+    initEpochBarrier = 0,
+    initOsdmapFull = false
   );
 }
 
@@ -924,6 +928,107 @@ machine TestObjChaosHeavyMap {
       c.initPool1Eio = false;
       if ($) { c.initEpochBarrier = 3; }
       new ObjChaosDriver((cfg = c, phases = 4, heavyMap = true));
+    }
+  }
+}
+
+// ============================================================================
+// Historical #80754 (PR #71984 / fix PR #72043):
+// Redirect & -EAGAIN clear op->tid = 0 so resubmission assigns a new tid, but
+// _maybe_arm_op_timeout() skips re-arming when op->ontimeout != 0, leaving the
+// timer pointing at the retired tid so the resubmitted op never times out!
+// ============================================================================
+fun ScriptT_80754(): seq[tObjPhase] {
+  var sc: seq[tObjPhase];
+  sc += (sizeof(sc), P2(
+    // Op 1: redirect reply -> op->tid = 0 -> new tid on osd.1 (stalled)
+    Req(ACT_OP_RESUBMIT_TIMED, 1, 1, 0, 0, MAP_BUMP_ONLY, true, true, false),
+    // Op 2: -EAGAIN reply -> op->tid = 0 -> new tid on osd.0 (stalled)
+    Req(ACT_OP_RESUBMIT_TIMED, 1, 2, 0, 0, MAP_BUMP_ONLY, false, true, false),
+    true
+  ));
+  return sc;
+}
+
+machine TestObjT_80754_Post {
+  start state Init {
+    entry {
+      var c: tObjCfg;
+      c = ObjCfgAllFixed();
+      c.enableResubmitTimeoutModel = true;
+      c.fixOpTimeoutResubmit = false;
+      new ObjDriver((cfg = c, script = ScriptT_80754()));
+    }
+  }
+}
+
+machine TestObjT_80754_Fix {
+  start state Init {
+    entry {
+      var c: tObjCfg;
+      c = ObjCfgAllFixed();
+      c.enableResubmitTimeoutModel = true;
+      c.fixOpTimeoutResubmit = true;
+      new ObjDriver((cfg = c, script = ScriptT_80754()));
+    }
+  }
+}
+
+// ============================================================================
+// Historical #81205 (130596f3 / fix PR #72289 98e925b7fd):
+// target_should_be_paused() gates respects_full() behind CEPH_OSD_FLAG_WRITE,
+// dropping CEPH_OSD_FLAG_RWORDERED on READ ops and letting them bypass a
+// paused WRITE while the cluster/pool is FULL!
+// ============================================================================
+fun ScriptT_81205(): seq[tObjPhase] {
+  var sc: seq[tObjPhase];
+  // Phase 1: Submit WRITE while cluster is FULL -> paused in osd.0 session
+  sc += (sizeof(sc), P1(
+    Req(ACT_OP_WRITE, 1, 1, 0, 0, MAP_BUMP_ONLY, false, false, false),
+    false
+  ));
+  // Phase 2: Submit READ|RWORDERED to same object (paused by _op_submit via respects_full())
+  //          and WRITE|FULL_TRY to another object (must NOT pause; completes while FULL!)
+  sc += (sizeof(sc), P2(
+    Req(ACT_OP_READ_RWORDERED, 1, 1, 0, 0, MAP_BUMP_ONLY, false, false, false),
+    Req(ACT_OP_WRITE_FULL_TRY, 1, 2, 0, 0, MAP_BUMP_ONLY, false, false, false),
+    false
+  ));
+  // Phase 3: Unrelated OSDMap epoch bump while cluster is STILL FULL ->
+  //          Post: target_should_be_paused returns false for READ|RWORDERED, unpausing & sending it ahead of paused WRITE!
+  //          Fix: keeps both WRITE and READ|RWORDERED paused while FULL!
+  sc += (sizeof(sc), P1(
+    Req(ACT_OSD_MAP_UPDATE, 1, 0, 0, 0, MAP_BUMP_ONLY, false, false, false),
+    false
+  ));
+  // Phase 4: Clear FULL -> both unpause and execute in strict RW order, reaching clean quiescence
+  sc += (sizeof(sc), P1(
+    Req(ACT_OSD_MAP_UPDATE, 1, 0, 0, 0, MAP_CLEAR_PAUSEWR, false, false, false),
+    true
+  ));
+  return sc;
+}
+
+machine TestObjT_81205_Post {
+  start state Init {
+    entry {
+      var c: tObjCfg;
+      c = ObjCfgAllFixed();
+      c.fixTargetPausedRwOrdered = false;
+      c.initOsdmapFull = true;
+      new ObjDriver((cfg = c, script = ScriptT_81205()));
+    }
+  }
+}
+
+machine TestObjT_81205_Fix {
+  start state Init {
+    entry {
+      var c: tObjCfg;
+      c = ObjCfgAllFixed();
+      c.fixTargetPausedRwOrdered = true;
+      c.initOsdmapFull = true;
+      new ObjDriver((cfg = c, script = ScriptT_81205()));
     }
   }
 }

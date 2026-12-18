@@ -53,6 +53,8 @@ machine Env {
   var unacked: set[int];
   var fulls: set[int];
   var seenClean: int;
+  var seenLease: int;
+  var seenRepLease: int;
   var others: map[int, int];   // other PGs on each OSD
   var cuts: set[(a: int, b: int)];   // cluster links down, a -> b
   var settling: bool;
@@ -92,6 +94,24 @@ machine Env {
       if (sis > seenClean) {
         seenClean = sis;
         if (isWaiting && waiting == OP_WAIT_CLEAN) {
+          isWaiting = false;
+          send this, eStep;
+        }
+      }
+    }
+    on eNoteLease do (sis: int) {
+      if (sis > seenLease) {
+        seenLease = sis;
+        if (isWaiting && waiting == OP_WAIT_LEASE) {
+          isWaiting = false;
+          send this, eStep;
+        }
+      }
+    }
+    on eNoteRepLease do (sis: int) {
+      if (sis > seenRepLease) {
+        seenRepLease = sis;
+        if (isWaiting && waiting == OP_WAIT_REP_LEASE) {
           isWaiting = false;
           send this, eStep;
         }
@@ -157,7 +177,7 @@ machine Env {
   }
 
   state Done {
-    ignore eStep, eNoteActive, eNoteUp, eNoteAcked, eNoteClean, eNoteState;
+    ignore eStep, eNoteActive, eNoteUp, eNoteAcked, eNoteClean, eNoteState, eNoteLease, eNoteRepLease;
     on eNoteExit do (o: int) {
       if (!cfg.keepCuts) {
         send osds[o], eRestart;
@@ -174,8 +194,16 @@ machine Env {
     s = cfg.script[step];
     step = step + 1;
     if (s.op == OP_WAIT_ACTIVE || s.op == OP_WAIT_UP || s.op == OP_WAIT_ACKED || s.op == OP_WAIT_CLEAN ||
-        s.op == OP_WAIT_STATE) {
+        s.op == OP_WAIT_STATE || s.op == OP_WAIT_LEASE || s.op == OP_WAIT_REP_LEASE) {
       if (s.op == OP_WAIT_ACKED && sizeof(unacked) == 0) {
+        send this, eStep;
+        return;
+      }
+      if (s.op == OP_WAIT_LEASE && seenLease > 0 && seenLease >= seenSis) {
+        send this, eStep;
+        return;
+      }
+      if (s.op == OP_WAIT_REP_LEASE && seenRepLease > 0 && seenRepLease >= seenSis) {
         send this, eStep;
         return;
       }

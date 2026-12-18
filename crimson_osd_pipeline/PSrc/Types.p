@@ -30,6 +30,7 @@ enum tOsdOpKind {
   OSD_OP_BALANCE_READ,   // Replica read (BALANCE_READS) directed to replica OSD
   OSD_OP_DUP_REQ,        // Duplicate client reqid hitting PG::already_complete -> request_committed
   OSD_OP_ERROR_LOG_WRITE,// Write failing with logged error (PG::submit_error_log -> MOSDPGUpdateLogMissing)
+  OSD_OP_ERROR_LOG_PRIMARY,// Primary submit_error_log -> do_transaction -> complete_error_log path (#72342)
   OSD_OP_SNAPTRIM_CLONE, // SnapTrimObjSubEvent mutating head snapset + deleting clone (RWWRITE)
   OSD_OP_CLONE_READ,     // Concurrent client snap read on clone (RWREAD)
   OSD_OP_RECOVERY_OMAP,  // Multi-chunk OMAP recovery (read_omap_for_push_op)
@@ -38,7 +39,12 @@ enum tOsdOpKind {
   OSD_OP_RECOVERY_LEAK,  // Urgent recovery racing with delete (!obc->obs.exists && !has_pushes)
   OSD_OP_CLONE_OVERLAP,  // commit_clone_overlap_plan calling try_lock_cached_obc_for_read
   OSD_OP_INTERVAL_CHANGE,// Same-primary peering interval change (requeue + epoch bump)
-  OSD_OP_PRIMARY_FAILOVER// Primary crash -> promote replica/backfill target and verify durability
+  OSD_OP_PRIMARY_FAILOVER,// Primary crash -> promote replica/backfill target and verify durability
+  OSD_OP_BACKFILL_INIT,  // Initialize backfill target with outdated oid 0 (val=0: 1 chunk; val=1: 2 chunks)
+  OSD_OP_BACKFILL_START, // Trigger BackfillState FSM on backfill target
+  OSD_OP_BACKFILL_DELETE,// Client DELETE racing with BackfillState::Enqueuing::update_on_peers
+  OSD_OP_BACKFILL_RECREATE,// Client CREATE/WRITE queued behind DELETE before recover_object acquires RWREAD
+  OSD_OP_BACKFILL_VERIFY // Verify replica disk consistency & recovery state after backfill completes
 }
 
 // Configuration toggles: false = upstream Ceph main @ 270313dc217, true = fixed
@@ -72,6 +78,14 @@ type tOsdCfg = (
 
   // OSD BUG-12 & BUG-13: logmissing_request_reply.cc:59-77 + pgpct_request.cc:54-73 + pg.cc:1589-1595
   fixStaleEpochAndLcod: bool,
+
+  // Historical #72342 (b44c41f0 / fix PR #70648 50dedec41e): submit_error_log / complete_error_log
+  fixErrorLogInterruptible: bool,
+  fixErrorLogSubmitCaptures: bool,
+
+  // Historical #70501 (360e6503 / fix PR #67925 011f9d6c9c): BackfillState::enqueue_standalone_delete missing maybe_flush()
+  fixStandaloneDeleteFlush: bool,
+  fixRecoverObjectEnoent: bool,
 
   // Topology: replica is a backfill target (receives empty repop on clone write)
   replicaIsBackfillTarget: bool
@@ -124,6 +138,7 @@ event eNetRepOp: (
   atVersion: int,
   val: int,
   sendOp: bool,
+  isDelete: bool,
   pgCommittedTo: int
 );
 event eNetRepOpReply: (
@@ -153,6 +168,15 @@ event eStoreCommit: (
   commitId: int
 );
 event eAsyncResume: int; // generic Seastar continuation yield (fiberId)
+
+// BackfillState / PGRecovery async events (#70501)
+event eBackfillObjectPushed: int;
+event eNetBackfillRemove: (epoch: int, oid: int);
+event eNetBackfillPush: (epoch: int, oid: int, version: int, val: int);
+event eNetBackfillPushReply: (epoch: int, oid: int);
+event eNetBackfillFinish: int;
+event eNetBackfillFinishAck: int;
+event eBackfillRecoverObj: int;
 
 // Safety monitor events
 event eOsdSpecAbort: string;
