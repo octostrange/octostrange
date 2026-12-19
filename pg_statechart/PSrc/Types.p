@@ -83,7 +83,30 @@ type tCfg = (
   fixLeaseSentPingUpFrom: bool,     // check hb_stamps[peer].up_from == upFrom[peer] in sent_ping + up_from in got_ping_reply + lb<=ub guard
   fixLeasePruubMerge: bool,         // fix pg_history_t::merge min-clobber on equal lis + restore persisted pruub in init()/load
   fixLeaseBootPruub: bool,          // initialize conservative prior_readable_until_ub = mnow + readable_interval on fast OSD restart
-  fixLeaseDeferClearPruub: bool     // defer clear_prior_readable_until_ub in check_prior_readable_down_osds until activate()/Active
+  fixLeaseDeferClearPruub: bool,    // defer clear_prior_readable_until_ub in check_prior_readable_down_osds until activate()/Active
+  // Open upstream Ceph trackers (#84777, #77096, #77753, #84289, #81632) & pool-migration statechart
+  poolMigrationTarget: bool,        // target PG accepts pool migration reservation requests
+  poolMigrationSource: bool,        // source PG runs pool migration after recovery/backfill
+  pmChaos: bool,                    // enable unscripted Env pool-migration chaos actions
+  pmAllowRetryLeak: bool,           // allow StopTargetPoolMigration to race with WaitRemotePoolMigrationReserved::retry()
+  leaseInitZeroInterval: bool,      // #84289: faithful PeeringState.h:1722 readable_interval = 0 until advance_map (PeeringState.cc:614)
+  fixLeaseInitInterval: bool,       // #84289 fix: initialize readable_interval in PeeringState constructor
+  pendingMerge: bool,               // #81632: pool.info.is_pending_merge(pgid) is true (sets PEERED|PREMERGE, not ACTIVE)
+  minRecoveryPriority: int,         // AsyncReserver::min_priority (osd_min_recovery_priority, AsyncReserver.h:98)
+  fix81632PremergePrio: bool,       // #81632 fix: give PREMERGE PG inactive backfill priority (220) in get_backfill_priority()
+  fix84777RepWaitPmRevoked: bool,   // #84777 fix: discard RemotePoolMigrationRevoked in ReplicaActive / RepWaitPoolMigrationReserved
+  fix77096WaitLocalBfTooFull: bool, // #77096 fix: discard RemoteReservationRejectedTooFull in WaitLocalBackfillReserved / Active
+  fix77753WaitDelInterrupted: bool, // #77753 fix: discard DeleteInterrupted in ToDelete / WaitDeleteReserved
+  // Brand-new live main @ 270313dc217 fixes (regression + pool-migration bugs)
+  fixWaitLocalBfRbr: bool,          // restore custom_reaction<RemoteBackfillReserved> in WaitLocalBackfillReserved (899f7e6d97e regression)
+  fixPmActiveReserved: bool,        // discard stale RemotePoolMigrationReserved in Active + validate sender shard in WaitRemotePoolMigrationReserved
+  fixPmRetryStopLeak: bool,         // drop retry()-scheduled StartTargetPoolMigration if StopTargetPoolMigration cleared request
+  fixPmClearTargetReq: bool,        // clear pool_migration_target_reservation_requested on suspend (DoRecovery/Revoked/RejectedTooFull)
+  fixPmActiveDoMigration: bool,     // discard stale/duplicate DoPoolMigration in Active (matching DoRecovery)
+  fixPmReplicaStale: bool,          // discard stale RemotePoolMigration* events in ReplicaActive / tag reserver callbacks
+  fixPmOnChangeUnreserve: bool,     // unreserve_recovery_space() unconditionally in PrimaryLogPG::on_change (not just if granted)
+  fixPmEmptyTargetRelease: bool,    // release reservations in on_pool_migration_target_reserved() when pending ops is empty
+  asyncFinisher: bool               // route AsyncReserver callbacks via separate Finisher machine (OSDService::async_recovery_finisher)
 );
 
 enum tOp {
@@ -94,7 +117,17 @@ enum tOp {
   OP_ISOLATE,               // every cluster link of osd fails
   OP_WAIT_ACTIVE, OP_WAIT_UP, OP_WAIT_ACKED, OP_WAIT_CLEAN, OP_HOLD_MAPS, OP_RELEASE_MAPS,
   OP_WAIT_LEASE, OP_WAIT_REP_LEASE,
-  OP_HB_PING, OP_CLOCK_TICK, OP_RENEW_LEASE
+  OP_HB_PING, OP_CLOCK_TICK, OP_RENEW_LEASE,
+  // pool-migration & targeted event triggers
+  OP_PM_TARGET_START,       // source PG sends CEPH_OSD_OP_PG_POOL_MIGRATION_RESERVE -> StartTargetPoolMigration
+  OP_PM_TARGET_STOP,        // source PG sends CEPH_OSD_OP_PG_POOL_MIGRATION_RELEASE -> StopTargetPoolMigration
+  OP_PM_SRC_REVOKED,        // target PG suspended (ECANCELED) -> PoolMigrationStoppedRevoked
+  OP_PM_SRC_TOOFULL,        // target PG too full (ENOSPC) -> PoolMigrationStoppedTooFull
+  OP_PM_SRC_UNFOUND,        // fatal ENOENT -> PoolMigrationStoppedUnfound
+  OP_PM_SRC_MARK_LOST,      // mark_unfound_lost while MIGRATION_UNFOUND -> DoPoolMigration (PrimaryLogPG.cc:13755)
+  OP_PM_SRC_DONE,           // source migration finished -> PoolMigrationDone
+  OP_DO_RECOVERY,           // trigger DoRecovery on primary (e.g. MLogRec / repair / missing found)
+  OP_PENDING_MERGE          // #81632: mark pool.info.is_pending_merge(pgid) = true on all OSDs
 }
 type tStep = (op: tOp, osd: int, st: tS, peer: int);   // st: OP_WAIT_STATE's state; peer: OP_CUT*
 
@@ -165,6 +198,7 @@ enum tKind {
   K_SCAN,                   // MOSDPGScan OP_SCAN_GET_DIGEST
   K_SCAN_DIGEST,            // MOSDPGScan OP_SCAN_DIGEST
   K_RESERVE,                // MRecoveryReserve / MBackfillReserve (see tRes)
+  K_PM_RESERVE,             // MPoolMigrationReserve (see tRes)
   K_REMOVE,                 // MOSDPGRemove
   K_BACKFILL_REMOVE,        // MOSDPGBackfillRemove
   K_LEASE,                  // MOSDPGLease
@@ -234,7 +268,8 @@ type tEvt = (
   newEpoch: int,
   a: int,                   // Activate / ActivateCommitted: activation epoch; *Prio: priority
   fromResv: bool,           // an AsyncReserver callback (grant or preempt)
-  rseq: int                 // ... for the PG's request with this number
+  rseq: int,                // ... for the PG's request with this number
+  isRetry: bool             // StartTargetPoolMigration scheduled by WaitRemotePoolMigrationReserved::retry()
 );
 
 // a client write waiting in the PG
@@ -306,6 +341,10 @@ event eClockTick: int;      // Env -> Osd -> Pg: advance local realClock by delt
 event eLeaseRenewReq;       // Env -> Osd -> Pg: trigger RenewLease on primary
 event eFlushLeaseDelay;     // Osd self-event: deliver one delayed lease/hb message
 event eSettleLeases;        // Env -> Osd -> Pg: flush delayed lease/hb msgs & settle WAIT/leases
+event ePmEvent: tOp;        // Env -> Osd -> Pg: pool migration / DoRecovery trigger
+event eDelayPmMsg;          // Osd self-event: deliver one delayed reservation message (pmChaos)
+event ePmRetryTick: (evt: tEvt, ep: int, inc: int, tries: int); // Pg self-event: bounded timer for osd_pool_migration_retry_interval
+event eSettlePm;            // Env -> Osd -> Pg: flush delayed reservation msgs & stop target migration on settle
 
 // monitor-only
 event mMap: (epoch: int, sis: int);
@@ -320,6 +359,7 @@ event mObj: (osd: int, oid: int, obj: tObjv, valid: bool);   // an OSD's copy of
 event mCrashed: (osd: int, where: string, ev: tE);
 event mDeleted: int;
 event mReserve: (osd: int, pgOsd: int, local: bool, held: bool);
+event mSpaceReserve: (osd: int, held: bool);
 event mReplicaLeaseUb: (osd: int, sis: int, realRuub: int);
 event mPrimaryLeaseRu: (osd: int, sis: int, realRu: int, acting: seq[int], mnowReal: int);
 event mReplicaLeaseRu: (osd: int, sis: int, realRu: int, mnowReal: int);

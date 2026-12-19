@@ -7,6 +7,11 @@
 // @ceph-anchor src/librbd/Watcher.cc:unregister_watch
 // @ceph-anchor src/librbd/ImageWatcher.cc:handle_operation_request
 // @ceph-anchor src/librbd/ImageState.cc:prepare_lock
+// @ceph-anchor src/librbd/ImageState.cc:is_closed
+// @ceph-anchor src/librbd/exclusive_lock/PreReleaseRequest.cc:handle_prepare_lock
+// @ceph-anchor src/librbd/exclusive_lock/PreAcquireRequest.cc:handle_prepare_lock
+// @ceph-anchor src/librbd/image/RefreshRequest.cc:send_v2_open_object_map
+// @ceph-anchor src/librbd/image/RefreshRequest.cc:send_v2_open_journal
 // @ceph-anchor src/librbd/Operations.cc:handle_remote_request
 // @ceph-anchor src/cls/lock/cls_lock.cc:set_cookie
 // @ceph-anchor src/osdc/Objecter.cc:_linger_by_cookie
@@ -96,7 +101,8 @@ enum tLockWaitKind {
   LW_IMG_ACTION,
   LW_CHILD,
   LW_NOTIFIER_FLUSH,
-  LW_DISPATCH_OPS
+  LW_DISPATCH_OPS,
+  LW_ASYNC_REQS
 }
 
 // Test driver actions
@@ -116,6 +122,7 @@ enum tRbdActionKind {
   ACT_REOPEN,                // reopen closed client cleanly (for multi-phase chaos)
   ACT_DISABLE_FEATURES,      // client runs DisableFeaturesRequest on OSD header
   ACT_OSD_DISABLE_FEAT,      // update OSD header features (e.g. disable EXCLUSIVE_LOCK/OBJMAP/JOURNAL)
+  ACT_OSD_ENABLE_FEAT,       // update OSD header features (e.g. dynamically enable EXCLUSIVE_LOCK/OBJMAP/JOURNAL)
   ACT_OSD_REMOVE_HEADER,     // remove header object on OSD (next rewatch fails -ENOENT)
   ACT_EXT_BREAK_LOCK,        // peer runs BreakRequest (flagA = forceBreak, flagB = withoutBlocklist)
   ACT_OWNER_START_OP,        // thread holds owner_lock(shared) -> exclusive_lock->start_op (m_lock)
@@ -161,6 +168,29 @@ type tRbdCfg = (
 
   // Defect 12: ManagedLock.cc:130-146, 375-392, 482-496; DisableFeaturesRequest.cc:526-539
   fixWaitRegAndCoalesce: bool,
+
+  // Defect 13 (#81663 Assertion 1 + journal/blocked_writes siblings):
+  // PreReleaseRequest.cc:116-126,163-168; ImageState.cc:627-641,719-725;
+  // RefreshRequest.cc:57,931-977,1037-1077,1458-1471; CloseRequest.cc:165-166
+  fixRefreshReopen: bool,
+
+  // Defect 14 (NEW P-chaos discovery): ~PreReleaseRequest() (PreReleaseRequest.cc:51,55-59,357-360)
+  // calls ImageState::handle_prepare_lock_complete() synchronously BEFORE async m_on_finish
+  // (ManagedLock::handle_pre_release_lock, ManagedLock.cc:698-705) transitions STATE_PRE_RELEASING ->
+  // STATE_RELEASING (is_lock_owner() still true!), allowing a queued RefreshRequest to reopen
+  // object_map/journal even when prepare_lock() succeeded with r==0 (no CloseRequest racing)!
+  fixPreReleaseEarlyUnlock: bool,
+
+  // Defect 15 (NEW sibling): PreAcquireRequest.cc:59-64 ignores -ESHUTDOWN -> PostAcquireRequest
+  // races concurrent RefreshRequest ([REFRESH, CLOSE] in ImageState) -> PostAcquireRequest.cc:334,337
+  // / RefreshRequest.cc:1222 / CloseRequest.cc:165-166 SIGABRT + Journal UAF
+  fixPreAcquireClose: bool,
+
+  // Defect 16 (NEW sibling + P-chaos discovery): DisableFeaturesRequest.cc:66-75,132-155,621 +
+  // EnableFeaturesRequest.cc:62-71 async_requests <-> ImageState::prepare_lock circular deadlock
+  // with SetSnapRequest/RefreshRequest, plus DisableFeaturesRequest self/circular deadlock calling
+  // acquire_lock()/release_lock() while registered in async_requests & holding STATE_PREPARING_LOCK
+  fixFeatPrepDeadlock: bool,
 
   // Initial cluster parameters
   numClients: int,                 // 1 or 2

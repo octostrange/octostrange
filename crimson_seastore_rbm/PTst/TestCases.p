@@ -1,7 +1,8 @@
 // Test cases for Crimson SeaStore RBM + CBJ powerloss & concurrency model
 // Every test name is strictly non-prefix of every other test name.
 
-module System = { BlockDevice, SeaStoreRbm, Driver, SeqFiber, FiberDriver, RbmChaosDriver };
+module System = { BlockDevice, SeaStoreRbm, Driver, SeqFiber, FiberDriver, RbmChaosDriver, RbmShutdownCloneChaosDriver };
+module CacheSystem = { CacheLifecycle, CacheOpActor, CacheDriver, CacheSeqFiber, CacheFiberDriver, CacheChaosDriver };
 
 test tcRbmHdrOrderMain [main=TestRbmHdrOrderMain]:
   assert SeastoreRbmSafety in (union System, { TestRbmHdrOrderMain });
@@ -68,3 +69,57 @@ test tcRbmChaosPowerloss [main=TestRbmChaosPowerloss]:
   assert SeastoreRbmSafety in (union System, { TestRbmChaosPowerloss });
 test tcRbmChaosInplaceDelta [main=TestRbmChaosInplaceDelta]:
   assert SeastoreRbmSafety in (union System, { TestRbmChaosInplaceDelta });
+test tcRbmChaosShutdownClone [main=TestRbmChaosShutdownClone]:
+  assert SeastoreRbmSafety in (union System, { TestRbmChaosShutdownClone });
+
+// #83624: SIGTERM umount -> RecordSubmitter::close() ceph_assert(state == IDLE) (+ RBM-BUG-4 flush no-op)
+test tcRbmUmountIdleMain [main=TestRbmUmountIdleMain]:
+  assert SeastoreRbmSafety in (union System, { TestRbmUmountIdleMain });
+test tcRbmUmountIdleFix [main=TestRbmUmountIdleFix]:
+  assert SeastoreRbmSafety in (union System, { TestRbmUmountIdleFix });
+test tcRbmFlushUmountMain [main=TestRbmFlushUmountMain]:
+  assert SeastoreRbmSafety in (union System, { TestRbmFlushUmountMain });
+test tcRbmFlushUmountFix [main=TestRbmFlushUmountFix]:
+  assert SeastoreRbmSafety in (union System, { TestRbmFlushUmountFix });
+
+// NEW Bug #1a & #1b (from #71268 replacement audit): ObjectDataHandler::get_edge_handle_policy() omits OP_CLONERANGE -> silent zero corruption!
+test tcRbmCloneDeltaZeroMain [main=TestRbmCloneDeltaZeroMain]:
+  assert SeastoreRbmSafety in (union System, { TestRbmCloneDeltaZeroMain });
+test tcRbmCloneDeltaZeroFix [main=TestRbmCloneDeltaZeroFix]:
+  assert SeastoreRbmSafety in (union System, { TestRbmCloneDeltaZeroFix });
+test tcRbmClonePendZeroMain [main=TestRbmClonePendZeroMain]:
+  assert SeastoreRbmSafety in (union System, { TestRbmClonePendZeroMain });
+test tcRbmClonePendZeroFix [main=TestRbmClonePendZeroFix]:
+  assert SeastoreRbmSafety in (union System, { TestRbmClonePendZeroFix });
+
+// Cache / LinkedTree / laddr_index / ExtentCommitter lifecycle tests (#84577, #84539, #82533, NEW Bugs #2/#3/#4)
+test tcCacheOmapInvalidMain [main=TestCacheOmapInvalidMain]:
+  assert SeastoreCacheSafety in (union CacheSystem, { TestCacheOmapInvalidMain });
+test tcCacheOmapInvalidFix [main=TestCacheOmapInvalidFix]:
+  assert SeastoreCacheSafety in (union CacheSystem, { TestCacheOmapInvalidFix });
+test tcCacheOmapUafMain [main=TestCacheOmapUafMain]:
+  assert SeastoreCacheSafety in (union CacheSystem, { TestCacheOmapUafMain });
+test tcCacheOmapUafFix [main=TestCacheOmapUafFix]:
+  assert SeastoreCacheSafety in (union CacheSystem, { TestCacheOmapUafFix });
+test tcCacheLaddrReplayMain [main=TestCacheLaddrReplayMain]:
+  assert SeastoreCacheSafety in (union CacheSystem, { TestCacheLaddrReplayMain });
+test tcCacheLaddrReplayFix [main=TestCacheLaddrReplayFix]:
+  assert SeastoreCacheSafety in (union CacheSystem, { TestCacheLaddrReplayFix });
+test tcCacheLaddrRelocMain [main=TestCacheLaddrRelocMain]:
+  assert SeastoreCacheSafety in (union CacheSystem, { TestCacheLaddrRelocMain });
+test tcCacheLaddrRelocFix [main=TestCacheLaddrRelocFix]:
+  assert SeastoreCacheSafety in (union CacheSystem, { TestCacheLaddrRelocFix });
+test tcCacheLogExistMutMain [main=TestCacheLogExistMutMain]:
+  assert SeastoreCacheSafety in (union CacheSystem, { TestCacheLogExistMutMain });
+test tcCacheLogExistMutFix [main=TestCacheLogExistMutFix]:
+  assert SeastoreCacheSafety in (union CacheSystem, { TestCacheLogExistMutFix });
+test tcCachePromoteCleanMain [main=TestCachePromoteCleanMain]:
+  assert SeastoreCacheSafety in (union CacheSystem, { TestCachePromoteCleanMain });
+test tcCachePromoteCleanFix [main=TestCachePromoteCleanFix]:
+  assert SeastoreCacheSafety in (union CacheSystem, { TestCachePromoteCleanFix });
+test tcCacheDemoteCleanMain [main=TestCacheDemoteCleanMain]:
+  assert SeastoreCacheSafety in (union CacheSystem, { TestCacheDemoteCleanMain });
+test tcCacheDemoteCleanFix [main=TestCacheDemoteCleanFix]:
+  assert SeastoreCacheSafety in (union CacheSystem, { TestCacheDemoteCleanFix });
+test tcCacheChaosLifecycle [main=TestCacheChaosLifecycle]:
+  assert SeastoreCacheSafety in (union CacheSystem, { TestCacheChaosLifecycle });

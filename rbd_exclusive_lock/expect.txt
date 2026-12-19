@@ -1,5 +1,5 @@
 # Expected results for rbd_exclusive_lock (ceph/ceph main @ 270313dc217a6254bfa06d68d50513edf42cf472)
-# 12 paired Main (violated) / Fix (holds) scenarios + 1 combined stress + 2 unscripted P chaos suites = 27 test cases.
+# 16 paired Main (violated) / Fix (holds) scenarios + 1 combined stress + 2 unscripted P chaos suites = 35 test cases.
 tcRbdLockRpcCompleteHangMain       violated rpc_complete_hang
 tcRbdLockRpcCompleteHangFix        holds
 tcRbdLockStateQueueDeadlockMain    violated state_queue_deadlock
@@ -24,6 +24,14 @@ tcRbdLockCloseNotifyUafMain        violated close_notify_uaf
 tcRbdLockCloseNotifyUafFix         holds
 tcRbdLockWaitRegHangMain           violated wait_reg_hang
 tcRbdLockWaitRegHangFix            holds
+tcRbdLockRefreshReopenMain         violated refresh_reopen_close_abort
+tcRbdLockRefreshReopenFix          holds
+tcRbdLockPreReleaseUnlockMain      violated pre_release_early_unlock
+tcRbdLockPreReleaseUnlockFix       holds
+tcRbdLockPreAcquireCloseMain       violated pre_acquire_close_race
+tcRbdLockPreAcquireCloseFix        holds
+tcRbdLockFeatPrepDeadlockMain      violated feat_prep_deadlock
+tcRbdLockFeatPrepDeadlockFix       holds
 tcRbdLockAllFixedStress            holds
 tcRbdLockChaosSingle               holds
 tcRbdLockChaosMulti                holds

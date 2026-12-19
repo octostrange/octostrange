@@ -224,6 +224,40 @@ spec ReservationsReleased observes mReserve, mSettled {
   }
 }
 
+// Once the environment settles, every OSD's tentative recovery space
+// reservation (PG::primary_num_bytes / try_reserve_recovery_space) must
+// have been released via unreserve_recovery_space().
+spec SpaceReleased observes mSpaceReserve, mSettled {
+  var held: set[int];
+
+  start cold state Unsettled {
+    on mSpaceReserve do (r: (osd: int, held: bool)) { Note(r.osd, r.held); }
+    on mSettled do { Check(); }
+  }
+  hot state SpaceHeld {
+    on mSpaceReserve do (r: (osd: int, held: bool)) { Note(r.osd, r.held); Check(); }
+  }
+  cold state SpaceFree {
+    on mSpaceReserve do (r: (osd: int, held: bool)) { Note(r.osd, r.held); Check(); }
+  }
+
+  fun Note(o: int, h: bool) {
+    if (h) {
+      held += (o);
+    } else {
+      held -= (o);
+    }
+  }
+
+  fun Check() {
+    if (sizeof(held) == 0) {
+      goto SpaceFree;
+    } else {
+      goto SpaceHeld;
+    }
+  }
+}
+
 // Read-lease safety: whenever the primary holds a live read lease
 // (readable_until > mnow), its real-time readable_until must never exceed
 // any acting replica's real-time readable_until_ub. Otherwise the replica's

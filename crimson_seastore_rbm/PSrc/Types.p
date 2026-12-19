@@ -3,13 +3,21 @@
 //
 // @ceph-anchor src/crimson/os/seastore/journal/circular_bounded_journal.{h,cc}
 // @ceph-anchor src/crimson/os/seastore/journal/circular_journal_space.{h,cc}
-// @ceph-anchor src/crimson/os/seastore/journal/record_submitter.cc
+// @ceph-anchor src/crimson/os/seastore/journal/record_submitter.{h,cc}
 // @ceph-anchor src/crimson/os/seastore/record_scanner.cc
 // @ceph-anchor src/crimson/os/seastore/journal.cc
-// @ceph-anchor src/crimson/os/seastore/cache.cc
-// @ceph-anchor src/crimson/os/seastore/transaction_manager.cc
+// @ceph-anchor src/crimson/os/seastore/seastore.cc
+// @ceph-anchor src/crimson/os/seastore/cache.{h,cc}
+// @ceph-anchor src/crimson/os/seastore/cached_extent.{h,cc}
+// @ceph-anchor src/crimson/os/seastore/transaction.h
+// @ceph-anchor src/crimson/os/seastore/transaction_manager.{h,cc}
 // @ceph-anchor src/crimson/os/seastore/extent_placement_manager.{h,cc}
 // @ceph-anchor src/crimson/os/seastore/object_data_handler.{h,cc}
+// @ceph-anchor src/crimson/os/seastore/linked_tree_node.h
+// @ceph-anchor src/crimson/os/seastore/omap_manager/btree/omap_btree_node_impl.{h,cc}
+// @ceph-anchor src/crimson/os/seastore/omap_manager/log/log_node.h
+// @ceph-anchor src/crimson/os/seastore/btree/fixed_kv_node.h
+// @ceph-anchor src/crimson/os/seastore/root_block.cc
 // @ceph-anchor src/crimson/os/seastore/random_block_manager/{nvme_io_driver,spdk_nvme_io_driver,nvme_block_device}.cc
 
 // Journal ring has 4 usable record slots (offsets 0..3; sentinel/header modeled separately)
@@ -23,6 +31,12 @@ enum tTxSrc {
   TX_DELETE
 }
 
+enum tRsState {
+  RS_IDLE,
+  RS_PENDING,
+  RS_FULL
+}
+
 enum tOpKind {
   OP_CREATE_EXT,        // Allocate fresh OOL extent (extId, v0, v1) and commit
   OP_DELTA_OVERWRITE,   // Delta-based partial overwrite on extId (blk 0 or 1 -> val)
@@ -32,7 +46,11 @@ enum tOpKind {
   OP_TRIM_ALLOC,        // Background TRIM_ALLOC (advance alloc_tail)
   OP_FLUSH,             // SeaStore::Shard::flush -> TransactionManager::flush -> CBJ::flush
   OP_READ_VERIFY,       // Read extId from disk (simulating cache eviction + cold read)
-  OP_POWERLOSS_MOUNT    // Sudden power loss + cold mount + CircularBoundedJournal::replay()
+  OP_POWERLOSS_MOUNT,   // Sudden power loss + cold mount + CircularBoundedJournal::replay()
+  OP_UMOUNT,            // SIGTERM clean shutdown: SeaStore::umount -> TM::close -> CBJ::close -> RS::close (#83624)
+  OP_REMOUNT,           // Clean mount after clean umount (verifies all committed state survives shutdown)
+  OP_CLONERANGE,        // ObjectDataHandler::clone_range(src=val0 -> dst=extId) via get_edge_handle_policy
+  OP_WRITE_CLONERANGE   // Same-tx write(dst=extId, blk0=val1) + clone_range(src=val0 -> dst=extId) (initial_pending dst!)
 }
 
 type tSeq = (
@@ -132,6 +150,17 @@ type tCfg = (
   // Historical #75598 (0e0aa500 / fix PR #69153 dc2cf00e89):
   // make_transaction_manager() drops secondary SEGMENTED sms and instantiates RBMCleaner
   fixSecondarySegCleaner: bool,
+
+  // Tracker #83624: seastore.cc:863-880,2147 + transaction_manager.cc:221-236 +
+  // circular_bounded_journal.cc:60-63 + circular_bounded_journal.h:89-94 + record_submitter.cc:466
+  // Drain in-flight user transactions / write_pipeline / CBJ RecordSubmitter before Cache::close() & RecordSubmitter::close()
+  fixUmountDrain: bool,
+
+  // NEW Bug (from #71268 audit): object_data_handler.h:478-514 + object_data_handler.cc:261-267,685-711,1073-1086,1289-1355
+  // ObjectDataHandler::get_edge_handle_policy() omits op_type_t::OP_CLONERANGE, routing clone_range to
+  // DELTA_BASED_PUNCH (delta_based_overwrite > 0) or MERGE_INPLACE (same-tx pending dst, even under default == 0)
+  // where data.bl == std::nullopt triggers bl.append_zero() -> silent zero corruption!
+  fixCloneRangePolicy: bool,
 
   // Environment / SeaStore runtime configuration:
   hasVwc: bool,                 // Drive has volatile write cache (SPDK / Kernel PI without O_DSYNC)
@@ -264,3 +293,7 @@ event eSpecReadResult: (extId: int, present: bool, blk0: int, blk1: int, torn: b
 event eSpecPostCrashExt: (extId: int, present: bool, blk0: int, blk1: int, torn: bool);
 event eSpecAbort: string;
 event eSpecAllocTailOverwritten: string;
+
+// Cache lifecycle spec monitor events (PSrc/CacheLifecycle.p -> PSpec/Specs.p)
+event eCacheAbort: string;
+event eCacheReadCheck: (laddr: int, expVal: int, gotVal: int);

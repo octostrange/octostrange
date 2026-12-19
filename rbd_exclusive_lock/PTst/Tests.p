@@ -53,6 +53,10 @@ fun RbdCfgAllFixed(): tRbdCfg {
     fixPreReleaseCrash = true,
     fixCloseNotifyUaf = true,
     fixWaitRegAndCoalesce = true,
+    fixRefreshReopen = true,
+    fixPreReleaseEarlyUnlock = true,
+    fixPreAcquireClose = true,
+    fixFeatPrepDeadlock = true,
     numClients = 2,
     initFeatExcl = true,
     initFeatObjMap = true,
@@ -698,7 +702,232 @@ machine TestRbdLockWaitRegHangFix {
 }
 
 // ============================================================================
-// 13. Combined All-Fixed Multi-Client Stress Test (all 12 fixes enabled)
+// 13. Defect 13 (#81663 Assertion 1 + journal/blocked_writes siblings):
+//     PreReleaseRequest::handle_prepare_lock(-ESHUTDOWN) ignores -ESHUTDOWN
+//     when [REFRESH, CLOSE] is queued in ImageState -> RefreshRequest reopens
+//     object_map and/or journal during STATE_PRE_RELEASING -> CloseRequest.cc:165-166
+//     (or ~RefreshRequest() RefreshRequest.cc:57) SIGABRT
+// ============================================================================
+fun ScriptRefreshReopen(): seq[tRbdPhase] {
+  var sc: seq[tRbdPhase];
+  // Phase 1: Client 0 acquires lock (opens ObjectMap & Journal)
+  sc += (sizeof(sc), P1(
+    Req(ACT_ACQUIRE_LOCK, 0, 0, false, false, false),
+    true
+  ));
+  // Phase 2: Concurrent Refresh + Close ([REFRESH, CLOSE] -> is_closed()==true) +
+  //          Release (non-shutdown PreReleaseRequest ignores -ESHUTDOWN!) + header dirty
+  sc += (sizeof(sc), P4(
+    Req(ACT_SET_HEADER_DIRTY, 0, 0, false, false, false),
+    Req(ACT_REFRESH, 0, 0, false, false, false),
+    Req(ACT_RELEASE_LOCK, 0, 0, false, false, false),
+    Req(ACT_CLOSE, 0, 0, false, false, false),
+    true
+  ));
+  return sc;
+}
+
+machine TestRbdLockRefreshReopenMain {
+  start state Init {
+    entry {
+      var c: tRbdCfg;
+      c = RbdCfgAllFixed();
+      c.fixRefreshReopen = false;
+      c.numClients = 1;
+      c.initFeatExcl = true;
+      c.initFeatObjMap = true;
+      c.initFeatJournal = true;
+      new RbdDriver((cfg = c, script = ScriptRefreshReopen()));
+    }
+  }
+}
+
+machine TestRbdLockRefreshReopenFix {
+  start state Init {
+    entry {
+      var c: tRbdCfg;
+      c = RbdCfgAllFixed();
+      c.numClients = 1;
+      c.initFeatExcl = true;
+      c.initFeatObjMap = true;
+      c.initFeatJournal = true;
+      new RbdDriver((cfg = c, script = ScriptRefreshReopen()));
+    }
+  }
+}
+
+// ============================================================================
+// 14. Defect 14 (NEW P-chaos discovery): ~PreReleaseRequest() and ~PostAcquireRequest()
+//     call ImageState::handle_prepare_lock_complete() synchronously on `delete this`
+//     BEFORE async m_on_finish (ManagedLock::handle_pre_release_lock / handle_post_acquire_lock)
+//     transitions STATE_PRE_RELEASING / STATE_POST_ACQUIRING -> STATE_RELEASING
+//     (is_lock_owner() still true!), so a queued RefreshRequest reopens object_map/journal
+//     even when prepare_lock()==0 (no CloseRequest racing!) -> CloseRequest.cc:165-166
+//     / PostAcquireRequest.cc:334,337
+// ============================================================================
+fun ScriptPreReleaseUnlock(): seq[tRbdPhase] {
+  var sc: seq[tRbdPhase];
+  // Phase 1: Client 0 acquires lock (opens ObjectMap & Journal)
+  sc += (sizeof(sc), P1(
+    Req(ACT_ACQUIRE_LOCK, 0, 0, false, false, false),
+    true
+  ));
+  // Phase 2: Ordinary ReleaseLock + Refresh (NO CloseRequest!) -> ~PreReleaseRequest unlocks ImageState early!
+  sc += (sizeof(sc), P2(
+    Req(ACT_RELEASE_LOCK, 0, 0, false, false, false),
+    Req(ACT_REFRESH, 0, 0, false, false, false),
+    true
+  ));
+  // Phase 3: Failing PostAcquireRequest (journal open error) + Refresh -> ~PostAcquireRequest unlocks ImageState early!
+  sc += (sizeof(sc), P2(
+    Req(ACT_ACQUIRE_LOCK, 0, 0, true, false, false),
+    Req(ACT_REFRESH, 0, 0, false, false, false),
+    true
+  ));
+  // Phase 4: Close image (hits CloseRequest.cc:165-166 if not already caught at Phase 2/3 quiescence)
+  sc += (sizeof(sc), P1(
+    Req(ACT_CLOSE, 0, 0, false, false, false),
+    true
+  ));
+  return sc;
+}
+
+machine TestRbdLockPreReleaseUnlockMain {
+  start state Init {
+    entry {
+      var c: tRbdCfg;
+      c = RbdCfgAllFixed();
+      c.fixPreReleaseEarlyUnlock = false;
+      c.numClients = 1;
+      c.initFeatExcl = true;
+      c.initFeatObjMap = true;
+      c.initFeatJournal = true;
+      new RbdDriver((cfg = c, script = ScriptPreReleaseUnlock()));
+    }
+  }
+}
+
+machine TestRbdLockPreReleaseUnlockFix {
+  start state Init {
+    entry {
+      var c: tRbdCfg;
+      c = RbdCfgAllFixed();
+      c.numClients = 1;
+      c.initFeatExcl = true;
+      c.initFeatObjMap = true;
+      c.initFeatJournal = true;
+      new RbdDriver((cfg = c, script = ScriptPreReleaseUnlock()));
+    }
+  }
+}
+
+// ============================================================================
+// 14. Defect 14 (NEW sibling): PreAcquireRequest::handle_prepare_lock(-ESHUTDOWN)
+//     ignores -ESHUTDOWN when [REFRESH, CLOSE] is queued in ImageState ->
+//     PostAcquireRequest races concurrent RefreshRequest -> PostAcquireRequest.cc:334,337
+//     / RefreshRequest.cc:1222 / Journal UAF / CloseRequest.cc:165-166
+// ============================================================================
+fun ScriptPreAcquireClose(): seq[tRbdPhase] {
+  var sc: seq[tRbdPhase];
+  // Client 0 starts ML_UNLOCKED; concurrent Refresh + Close + AcquireLock (zero faults!)
+  sc += (sizeof(sc), P4(
+    Req(ACT_SET_HEADER_DIRTY, 0, 0, false, false, false),
+    Req(ACT_REFRESH, 0, 0, false, false, false),
+    Req(ACT_ACQUIRE_LOCK, 0, 0, false, false, false),
+    Req(ACT_CLOSE, 0, 0, false, false, false),
+    true
+  ));
+  return sc;
+}
+
+machine TestRbdLockPreAcquireCloseMain {
+  start state Init {
+    entry {
+      var c: tRbdCfg;
+      c = RbdCfgAllFixed();
+      c.fixPreAcquireClose = false;
+      c.numClients = 1;
+      c.initFeatExcl = true;
+      c.initFeatObjMap = true;
+      c.initFeatJournal = true;
+      new RbdDriver((cfg = c, script = ScriptPreAcquireClose()));
+    }
+  }
+}
+
+machine TestRbdLockPreAcquireCloseFix {
+  start state Init {
+    entry {
+      var c: tRbdCfg;
+      c = RbdCfgAllFixed();
+      c.numClients = 1;
+      c.initFeatExcl = true;
+      c.initFeatObjMap = true;
+      c.initFeatJournal = true;
+      new RbdDriver((cfg = c, script = ScriptPreAcquireClose()));
+    }
+  }
+}
+
+// ============================================================================
+// 15. Defect 15 (NEW sibling): DisableFeaturesRequest / EnableFeaturesRequest
+//     (m_image_ctx.async_requests) <-> SetSnapRequest / RefreshRequest (ImageState)
+//     circular deadlock, plus DisableFeaturesRequest single-client self-deadlock
+//     calling acquire_lock()/release_lock() while holding STATE_PREPARING_LOCK
+// ============================================================================
+fun ScriptFeatPrepDeadlock(): seq[tRbdPhase] {
+  var sc: seq[tRbdPhase];
+  // Phase 1: Client 0 acquires lock
+  sc += (sizeof(sc), P1(
+    Req(ACT_ACQUIRE_LOCK, 0, 0, false, false, false),
+    true
+  ));
+  // Phase 2: Concurrent DisableFeaturesRequest + SetSnap(1) -> async_requests <-> ImageState circular deadlock!
+  sc += (sizeof(sc), P2(
+    Req(ACT_DISABLE_FEATURES, 0, 0, false, false, false),
+    Req(ACT_SET_SNAP, 0, 1, false, false, false),
+    true
+  ));
+  // Phase 3: Switch back to HEAD (exclusive_lock initialized ML_UNLOCKED) ->
+  //          DisableFeaturesRequest holds IS_PREPARING_LOCK and calls acquire_lock()/release_lock() -> self-deadlock!
+  sc += (sizeof(sc), P1(
+    Req(ACT_SET_SNAP, 0, 0, false, false, false),
+    true
+  ));
+  sc += (sizeof(sc), P1(
+    Req(ACT_DISABLE_FEATURES, 0, 0, false, false, false),
+    true
+  ));
+  return sc;
+}
+
+machine TestRbdLockFeatPrepDeadlockMain {
+  start state Init {
+    entry {
+      var c: tRbdCfg;
+      c = RbdCfgAllFixed();
+      c.fixFeatPrepDeadlock = false;
+      c.numClients = 1;
+      c.initOldOsdRejectJournaling = false;
+      new RbdDriver((cfg = c, script = ScriptFeatPrepDeadlock()));
+    }
+  }
+}
+
+machine TestRbdLockFeatPrepDeadlockFix {
+  start state Init {
+    entry {
+      var c: tRbdCfg;
+      c = RbdCfgAllFixed();
+      c.numClients = 1;
+      c.initOldOsdRejectJournaling = false;
+      new RbdDriver((cfg = c, script = ScriptFeatPrepDeadlock()));
+    }
+  }
+}
+
+// ============================================================================
+// 16. Combined All-Fixed Multi-Client Stress Test (all 15 fixes enabled)
 // ============================================================================
 fun ScriptRbdLockAllFixedStress(): seq[tRbdPhase] {
   var sc: seq[tRbdPhase];
@@ -753,7 +982,7 @@ machine TestRbdLockAllFixedStress {
 }
 
 // ============================================================================
-// 14. Unscripted Nondeterministic P Chaos Exploration Drivers (choose(...))
+// 17. Unscripted Nondeterministic P Chaos Exploration Drivers (choose(...))
 // ============================================================================
 machine RbdChaosDriver {
   var cluster: RbdLockCluster;
@@ -761,6 +990,8 @@ machine RbdChaosDriver {
   var phasesLeft: int;
   var closedC0: bool;
   var closedC1: bool;
+  var closingC0: bool;
+  var closingC1: bool;
   var settled: bool;
 
   fun PickClient(): int {
@@ -774,10 +1005,11 @@ machine RbdChaosDriver {
     var k: int;
     var cid: int;
     var snap: int;
+    var toggleMode: int;
 
     cid = PickClient();
 
-    // If picked client is closed, occasionally reopen it
+    // If picked client was closed in an earlier phase, occasionally reopen it
     if ((cid == 0 && closedC0) || (cid == 1 && closedC1)) {
       if ($) {
         if (cid == 0) { closedC0 = false; }
@@ -789,7 +1021,7 @@ machine RbdChaosDriver {
       }
     }
 
-    k = choose(14);
+    k = choose(16);
     if (k == 0) {
       return Req(ACT_ACQUIRE_LOCK, cid, 0, $, false, false);
     } else if (k == 1) {
@@ -826,16 +1058,28 @@ machine RbdChaosDriver {
         return Req(ACT_EXT_BREAK_LOCK, cid, 0, false, false, false);
       }
       return Req(ACT_OWNER_UNIQUE_WRITER, cid, 0, false, false, false);
-    } else {
-      // Close client (at most once until reopened)
-      if (cid == 0 && !closedC0) {
-        closedC0 = true;
-        return Req(ACT_CLOSE, 0, 0, $, $, false);
-      } else if (cid == 1 && !closedC1) {
-        closedC1 = true;
-        return Req(ACT_CLOSE, 1, 0, $, $, false);
+    } else if (k == 13) {
+      // Dynamic OSD feature toggles + header update (exercises RefreshRequest open/close object_map & journal)
+      toggleMode = choose(3);
+      if (toggleMode == 0) {
+        return Req(ACT_OSD_ENABLE_FEAT, cid, 0, true, $, $);
+      } else if (toggleMode == 1) {
+        return Req(ACT_OSD_DISABLE_FEAT, cid, 0, false, true, false);
       }
       return Req(ACT_SET_HEADER_DIRTY, cid, 0, false, false, false);
+    } else if (k == 14) {
+      // Second refresh slot to increase Refresh x Close x PreRelease x PostAcquire collision rate
+      return Req(ACT_REFRESH, cid, 0, false, false, false);
+    } else {
+      // Close client concurrently with other ops in the SAME phase (at most one CLOSE per client per phase)
+      if (cid == 0 && !closedC0 && !closingC0) {
+        closingC0 = true;
+        return Req(ACT_CLOSE, 0, 0, $, $, false);
+      } else if (cid == 1 && !closedC1 && !closingC1) {
+        closingC1 = true;
+        return Req(ACT_CLOSE, 1, 0, $, $, false);
+      }
+      return Req(ACT_RELEASE_LOCK, cid, 0, false, false, false);
     }
   }
 
@@ -846,6 +1090,8 @@ machine RbdChaosDriver {
 
     if (phasesLeft > 0) {
       phasesLeft = phasesLeft - 1;
+      closingC0 = false;
+      closingC1 = false;
       nOps = 3 + choose(2); // 3..4 concurrent operations per chaos phase
       i = 0;
       while (i < nOps) {
@@ -887,11 +1133,15 @@ machine RbdChaosDriver {
       phasesLeft = p.phases;
       closedC0 = false;
       closedC1 = false;
+      closingC0 = false;
+      closingC1 = false;
       settled = false;
       LaunchNextPhase();
     }
 
     on eRbdPhaseDone do {
+      if (closingC0) { closedC0 = true; closingC0 = false; }
+      if (closingC1) { closedC1 = true; closingC1 = false; }
       LaunchNextPhase();
     }
   }

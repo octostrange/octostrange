@@ -25,7 +25,8 @@ enum tBit {
   B_CREATING, B_ACTIVE, B_PEERED, B_CLEAN, B_DOWN, B_INCOMPLETE, B_PEERING, B_ACTIVATING,
   B_DEGRADED, B_UNDERSIZED, B_REMAPPED, B_RECOVERY_WAIT, B_RECOVERING, B_RECOVERY_TOOFULL,
   B_RECOVERY_UNFOUND, B_BACKFILL_WAIT, B_BACKFILLING, B_BACKFILL_TOOFULL, B_BACKFILL_UNFOUND,
-  B_FORCED_RECOVERY, B_FORCED_BACKFILL, B_WAIT, B_LAGGY, B_DELETING
+  B_FORCED_RECOVERY, B_FORCED_BACKFILL, B_WAIT, B_LAGGY, B_DELETING,
+  B_PREMERGE, B_MIGRATING, B_MIGRATION_WAIT, B_MIGRATION_TOOFULL, B_MIGRATION_UNFOUND, B_MIGRATION_ERROR
 }
 
 enum tResult { RES_DISCARD, RES_FORWARD, RES_TRANSIT, RES_TERMINATE }
@@ -107,7 +108,16 @@ machine Pg {
   var allReplicasActivated: bool;   // Active::all_replicas_activated
   var resvRecovery: seq[int];       // Active::remote_shards_to_reserve_recovery
   var resvBackfill: seq[int];       // Active::remote_shards_to_reserve_backfill
+  var resvMigration: seq[int];      // Active::remote_shards_to_reserve_migration (includes primary!)
   var resvAt: int;                  // WaitRemote*Reserved's iterator
+  var pmResvAt: int;                // WaitRemotePoolMigrationReserved::migration_osd_it
+  var pmTargetReq: bool;            // Active::pool_migration_target_reservation_requested
+  var pmTargetGranted: bool;        // PrimaryLogPG::pool_migration_reservations_granted_target
+  var pmWaiting: bool;              // PrimaryLogPG::pending_pool_migration_reservation_ops non-empty
+  var pmSourceDone: bool;           // source PG finished migrating all objects
+  var pmSrcInFlight: bool;          // source PG has started migrating in this interval (in-flight copies)
+  var pmSettled: bool;              // Env settled pool migration
+  var mergePending: bool;           // #81632: pool.info.is_pending_merge(pgid)
   var deletePriority: int;          // ToDelete::priority
   var deleteNext: int;              // Deleting::next
 
@@ -154,6 +164,7 @@ machine Pg {
   var readableUntilUb: int;
   var readableUntilUbFromPrimary: int;
   var readableUntilUbSent: int;
+  var readableInterval: int;        // PeeringState::readable_interval (PeeringState.h:1722, cc:614)
   var actingReadableUntilUb: map[int, int];
   var realClock: int;
   var hbUpFrom: map[int, int];
@@ -177,6 +188,12 @@ machine Pg {
         realClock = 1000;
       } else {
         realClock = 1110;
+      }
+      mergePending = cfg.pendingMerge;
+      if (cfg.leaseInitZeroInterval && !cfg.fixLeaseInitInterval) {
+        readableInterval = 0;
+      } else {
+        readableInterval = LEASE_INTERVAL();
       }
       o = 0;
       while (o < cfg.nOsds) {
@@ -207,7 +224,7 @@ machine Pg {
     }
     defer ePgMaps, ePgMsg, ePgWrite, ePgCrash, ePgRestart, ePgFull, eQueued, eRecoveryTick, eFinishRecovery,
           eRequeueWrite, eRequeueMsg, ePgOthers, eLeaseTick, eCheckReadable, eHbPingReq, eClockTick,
-          eLeaseRenewReq, eSettleLeases;
+          eLeaseRenewReq, eSettleLeases, ePmEvent, ePmRetryTick, eSettlePm;
   }
 
   state Run {
@@ -381,7 +398,7 @@ machine Pg {
       }
     }
     on eClockTick do (delta: int) {
-      if (running && cfg.leaseRealClock && delta > 0) {
+      if (running && cfg.leaseRealClock && !settledLeases && delta > 0) {
         SyncClock();
         realClock = realClock + delta;
         if (hasPg && cfg.leasePruub && Test(B_WAIT) && Mnow() >= priorReadableUntilUb) {
@@ -413,6 +430,48 @@ machine Pg {
         leaseTicksLeft = 2;
         send this, eLeaseTick, (ep = info.h.sis, inc = incarnation);
       }
+    }
+    on ePmEvent do (op: tOp) {
+      if (!running) {
+        return;
+      }
+      if (op == OP_PENDING_MERGE) {
+        mergePending = true;
+        return;
+      }
+      if (!hasPg) {
+        return;
+      }
+      HandlePmEvent(op);
+      AfterEvent();
+    }
+    on ePmRetryTick do (t: (evt: tEvt, ep: int, inc: int, tries: int)) {
+      if (!running || !hasPg || t.inc != incarnation || lpr > t.ep) {
+        return;
+      }
+      if (t.tries > 0 && !pmSettled && choose(8) != 0) {
+        send this, ePmRetryTick, (evt = t.evt, ep = t.ep, inc = t.inc, tries = t.tries - 1);
+        return;
+      }
+      send this, eQueued, (evt = t.evt, es = t.ep, er = t.ep, inc = t.inc);
+    }
+    on eSettlePm do {
+      pmSettled = true;
+      if (!running || !hasPg) {
+        return;
+      }
+      if (cfg.poolMigrationTarget && IsPrimary() && IsIn(S_Active) && pmTargetGranted) {
+        pmTargetGranted = false;
+        Queue(Evt(E_StopTargetPoolMigration));
+      }
+      if (cfg.poolMigrationSource && IsPrimary() && IsIn(S_Active) && !pmSourceDone) {
+        if (Test(B_MIGRATING)) {
+          Queue(Evt(E_PoolMigrationDone));
+        } else if (Test(B_MIGRATION_UNFOUND)) {
+          Queue(Evt(E_DoPoolMigration));
+        }
+      }
+      AfterEvent();
     }
   }
 
@@ -467,6 +526,41 @@ machine Pg {
           s == S_WaitLocalBackfillReserved) {
         i = i - 1;
         continue;
+      }
+      // Proposed fixes for open Ceph trackers (#77096, #77753, #84777) and live main @ 270313dc217 bugs
+      if (cfg.fixWaitLocalBfRbr && s == S_WaitLocalBackfillReserved && ev.e == E_RemoteBackfillReserved) {
+        return;
+      }
+      if (cfg.fix77096WaitLocalBfTooFull && s == S_WaitLocalBackfillReserved &&
+          ev.e == E_RemoteReservationRejectedTooFull) {
+        return;
+      }
+      if (cfg.fix77753WaitDelInterrupted && s == S_ToDelete && ev.e == E_DeleteInterrupted) {
+        return;
+      }
+      if (cfg.fix84777RepWaitPmRevoked && s == S_ReplicaActive &&
+          (ev.e == E_RemotePoolMigrationRevoked || ev.e == E_RemotePoolMigrationRevokedTooFull)) {
+        return;
+      }
+      if (cfg.fixPmActiveReserved && ev.e == E_RemotePoolMigrationReserved) {
+        if (s == S_WaitRemotePoolMigrationReserved) {
+          if (ev.m.kind == K_PM_RESERVE && (pmResvAt == 0 || ev.m.src != resvMigration[pmResvAt - 1])) {
+            return;
+          }
+          if (ev.fromResv && (pmResvAt == 0 || resvMigration[pmResvAt - 1] != me)) {
+            return;
+          }
+        } else if (s == S_Active) {
+          return;
+        }
+      }
+      if (cfg.fixPmActiveDoMigration && s == S_Active && ev.e == E_DoPoolMigration) {
+        return;
+      }
+      if (cfg.fixPmReplicaStale && s == S_ReplicaActive &&
+          (ev.e == E_RemotePoolMigrationReserved || ev.e == E_RemotePoolMigrationRejectedTooFull ||
+           ev.e == E_RemotePoolMigrationReservationCanceled)) {
+        return;
       }
       if ((cfg.grantFromCheck || cfg.deferWhileWaiting) && Proposed(s, ev)) {
         return;
@@ -528,7 +622,7 @@ machine Pg {
         return true;
       }
       if (s == S_RepWaitRecoveryReserved && ev.e == E_RecoveryDone) {
-        spaceReserved = false;
+        SetSpaceReserved(false);
         CancelRemoteReservation();
         Transit(S_RepWaitRecoveryReserved, S_RepNotRecovering, ev.e);
         return true;
@@ -634,6 +728,11 @@ machine Pg {
     up = UpSet(maps[pgEpoch]);
     acting = ActingSet(maps[pgEpoch]);
     lpr = pgEpoch;
+    if (cfg.leaseInitZeroInterval && !cfg.fixLeaseInitInterval) {
+      readableInterval = 0;
+    } else {
+      readableInterval = LEASE_INTERVAL();
+    }
     if (cfg.leases) {
       if (cfg.leasePruub && cfg.fixLeasePruubMerge && info.h.pruub > 0) {
         priorReadableUntilUb = Mnow() + info.h.pruub;
@@ -666,7 +765,7 @@ machine Pg {
     newBackfill = false;
     deleting = false;
     localSlot = false;
-    spaceReserved = false;
+    SetSpaceReserved(false);
     pgFull = false;
     prior = default(tPrior);
     infoRequested = default(set[int]);
@@ -674,7 +773,13 @@ machine Pg {
     allReplicasActivated = false;
     resvRecovery = default(seq[int]);
     resvBackfill = default(seq[int]);
+    resvMigration = default(seq[int]);
     resvAt = 0;
+    pmResvAt = 0;
+    pmTargetReq = false;
+    pmTargetGranted = false;
+    pmWaiting = false;
+    pmSrcInFlight = false;
     readableUntil = 0;
     readableUntilUb = 0;
     readableUntilUbFromPrimary = 0;
@@ -768,6 +873,8 @@ machine Pg {
       if (!hasPg) {
         return;
       }
+      // PeeringState::advance_map (PeeringState.cc:614): the ONLY place readable_interval is assigned!
+      readableInterval = LEASE_INTERVAL();
     }
     ActMapEvt();
   }
@@ -851,6 +958,8 @@ machine Pg {
       ev = EvtMsg(E_MLeaseAck, m);
     } else if (m.kind == K_REMOVE) {
       ev = EvtMsg(E_DeleteStart, m);
+    } else if (m.kind == K_PM_RESERVE) {
+      ev = PmReserveEvent(m);
     } else {
       ev = ReserveEvent(m);
     }
@@ -979,6 +1088,7 @@ machine Pg {
     }
     Clear(B_ACTIVE);
     Clear(B_PEERED);
+    Clear(B_PREMERGE);
     Clear(B_DOWN);
     Clear(B_RECOVERY_WAIT);
     Clear(B_RECOVERY_TOOFULL);
@@ -1302,11 +1412,11 @@ machine Pg {
     }
   }
 
-  // PeeringState::renew_lease (PeeringState.h:1945-1951)
+  // PeeringState::renew_lease (PeeringState.h:2511-2517)
   fun RenewLease(now: int) {
     var wasMin: bool;
     wasMin = (readableUntilUb == readableUntil);
-    readableUntilUbSent = now + LEASE_INTERVAL();
+    readableUntilUbSent = now + readableInterval;
     if (wasMin) {
       RecalcReadableUntil();
     }
@@ -1353,7 +1463,7 @@ machine Pg {
         m.hasLease = true;
         m.leaseRu = readableUntil;
         m.leaseRuub = readableUntilUbSent;
-        m.leaseInterval = LEASE_INTERVAL();
+        m.leaseInterval = readableInterval;
         m.sendReal = realClock;
         Send(m);
       }
@@ -1460,7 +1570,7 @@ machine Pg {
     if (wasMin) {
       oldRu = readableUntil;
       RecalcReadableUntil();
-      if (cfg.leasePruub && now >= oldRu) {
+      if ((cfg.leasePruub || cfg.leaseInitZeroInterval) && now >= oldRu) {
         RecheckReadable();
       }
     }
@@ -2543,9 +2653,10 @@ machine Pg {
 
   fun En_Active() {
     var o: int;
-    // remote_shards_to_reserve_recovery / _backfill, in osd order
+    // remote_shards_to_reserve_recovery / _backfill / _migration, in osd order
     resvRecovery = default(seq[int]);
     resvBackfill = default(seq[int]);
+    resvMigration = default(seq[int]);
     o = 0;
     while (o < cfg.nOsds) {
       if (o != me && o in arb) {
@@ -2554,8 +2665,14 @@ machine Pg {
       if (o != me && o in backfillTargets) {
         resvBackfill += (sizeof(resvBackfill), o);
       }
+      // PeeringState.cc:7940-7943: remote_shards_to_reserve_migration does NOT skip primary
+      if (Contains(acting, o)) {
+        resvMigration += (sizeof(resvMigration), o);
+      }
       o = o + 1;
     }
+    pmTargetReq = false;
+    pmResvAt = 0;
     assert !backfillReservedFlag, format("osd.{0} enters Active with backfill reserved", me);
     assert IsPrimary(), format("osd.{0} enters Active but is not primary", me);
     allReplicasActivated = false;
@@ -2572,6 +2689,8 @@ machine Pg {
     Clear(B_BACKFILL_WAIT);
     Clear(B_RECOVERY_WAIT);
     Clear(B_RECOVERY_TOOFULL);
+    Clear(B_MIGRATION_WAIT);
+    Clear(B_MIGRATION_TOOFULL);
   }
   fun R_Active_QueryState(ev: tEvt): tResult { return RES_FORWARD; }
   fun R_Active_QueryUnfound(ev: tEvt): tResult { return RES_DISCARD; }
@@ -2674,7 +2793,16 @@ machine Pg {
     allReplicasActivated = true;
     Clear(B_ACTIVATING);
     Clear(B_CREATING);
-    if (!Writeable()) {
+    Clear(B_PREMERGE);
+    // PeeringState.cc:8259-8278: merge-pending PG sets PEERED|PREMERGE (not ACTIVE)
+    if (mergePending) {
+      Set(B_PEERED);
+      Set(B_PREMERGE);
+      if (sizeof(acting) != Map().size) {
+        // set_not_ready_to_merge_* backs off pg_num_pending on Mon
+        mergePending = false;
+      }
+    } else if (!Writeable()) {
       Set(B_PEERED);
     } else {
       Set(B_ACTIVE);
@@ -2742,14 +2870,47 @@ machine Pg {
     return RES_DISCARD;
   }
   fun R_Active_PgCreateEvt(ev: tEvt): tResult { return RES_DISCARD; }
+  // Pool migration Active-level reactions (PeeringState.h:1000-1032, PeeringState.cc:6761-6777)
+  fun R_Active_DeferPoolMigration(ev: tEvt): tResult { return RES_DISCARD; }
+  fun R_Active_PoolMigrationDone(ev: tEvt): tResult { return RES_DISCARD; }
+  fun R_Active_PoolMigrationStoppedUnfound(ev: tEvt): tResult {
+    Set(B_MIGRATION_UNFOUND);
+    return RES_DISCARD;
+  }
+  fun R_Active_PoolMigrationStoppedTooFull(ev: tEvt): tResult { return RES_DISCARD; }
+  fun R_Active_PoolMigrationStoppedRevoked(ev: tEvt): tResult { return RES_DISCARD; }
+  fun R_Active_PoolMigrationStoppedError(ev: tEvt): tResult {
+    Set(B_MIGRATION_ERROR);
+    return RES_DISCARD;
+  }
+  fun R_Active_StartTargetPoolMigration(ev: tEvt): tResult {
+    if (cfg.fixPmRetryStopLeak && ev.isRetry && !pmTargetReq) {
+      return RES_DISCARD;
+    }
+    pmTargetReq = true;
+    return RES_DISCARD;
+  }
+  fun R_Active_StopTargetPoolMigration(ev: tEvt): tResult {
+    pmTargetReq = false;
+    return RES_DISCARD;
+  }
+  fun R_Active_RemotePoolMigrationRevokedTooFull(ev: tEvt): tResult { return RES_DISCARD; }
+  fun R_Active_RemotePoolMigrationRevoked(ev: tEvt): tResult { return RES_DISCARD; }
+  fun R_Active_RemotePoolMigrationRejectedTooFull(ev: tEvt): tResult { return RES_DISCARD; }
 
-  // PrimaryLogPG::on_activate_complete
+  fun NeedsPoolMigration(): bool {
+    return cfg.poolMigrationSource && !pmSourceDone;
+  }
+
+  // PrimaryLogPG::on_activate_complete (PrimaryLogPG.cc:14138-14170)
   fun OnActivateComplete() {
     var o: int;
     if (NeedsRecovery()) {
       Queue(Evt(E_DoRecovery));
     } else if (NeedsBackfill()) {
       Queue(Evt(E_RequestBackfill));
+    } else if (NeedsPoolMigration()) {
+      Queue(Evt(E_DoPoolMigration));
     } else {
       Queue(Evt(E_AllReplicasRecovered));
     }
@@ -2805,12 +2966,20 @@ machine Pg {
       ChooseActing(true, false);
     }
     if (allReplicasActivated && sizeof(asyncTargets) == 0) {
-      Post(Evt(E_GoClean));
+      if (pmTargetReq) {
+        Post(Evt(E_StartTargetPoolMigration));
+      } else {
+        Post(Evt(E_GoClean));
+      }
     }
   }
   fun Ex_Recovered() {}
   fun R_Recovered_AllReplicasActivated(ev: tEvt): tResult {
-    Post(Evt(E_GoClean));
+    if (pmTargetReq) {
+      Post(Evt(E_StartTargetPoolMigration));
+    } else {
+      Post(Evt(E_GoClean));
+    }
     return RES_FORWARD;
   }
 
@@ -2823,15 +2992,46 @@ machine Pg {
   fun Ex_Clean() {
     Clear(B_CLEAN);
   }
+  // PeeringState::Clean::react(StartTargetPoolMigration) (PeeringState.cc:7885-7891)
+  fun R_Clean_StartTargetPoolMigration(ev: tEvt): tResult {
+    if (cfg.fixPmRetryStopLeak && ev.isRetry && !pmTargetReq) {
+      return RES_DISCARD;
+    }
+    pmTargetReq = true;
+    Transit(S_Clean, S_WaitRemotePoolMigrationReserved, ev.e);
+    return RES_TRANSIT;
+  }
+  // PeeringState::Clean::react(RemotePoolMigrationReserved) (PeeringState.cc:7894-7902)
+  fun R_Clean_RemotePoolMigrationReserved(ev: tEvt): tResult {
+    return RES_DISCARD;
+  }
 
   // PeeringState::try_mark_clean
   fun TryMarkClean() {
+    var w: seq[tW];
+    var i: int;
     if (sizeof(acting) == Map().size) {
       Clear(B_FORCED_BACKFILL);
       Clear(B_FORCED_RECOVERY);
       Set(B_CLEAN);
       info.h.lec = pgEpoch;
       pi = EmptyPI();
+      // PeeringState.cc:4111-4125: ready_to_merge once CLEAN -> merge completes & PG activates
+      if (!Test(B_ACTIVE) && Test(B_PEERED) && mergePending) {
+        mergePending = false;
+        Clear(B_PREMERGE);
+        Clear(B_PEERED);
+        Set(B_ACTIVE);
+        announce mActive, (osd = me, sis = info.h.sis);
+        send env, eNoteActive, info.h.sis;
+        w = queuedWrites;
+        queuedWrites = default(seq[tW]);
+        i = 0;
+        while (i < sizeof(w)) {
+          send this, eRequeueWrite, (w = w[i], inc = incarnation);
+          i = i + 1;
+        }
+      }
       announce mClean, (osd = me, sis = info.h.sis, acting = acting);
       send env, eNoteClean, info.h.sis;
     }
@@ -2921,7 +3121,7 @@ machine Pg {
 
   fun En_ReplicaActive() {}
   fun Ex_ReplicaActive() {
-    spaceReserved = false;                  // unreserve_recovery_space
+    SetSpaceReserved(false);                // unreserve_recovery_space
     CancelRemoteReservation();
     minLcod = 0;
   }
@@ -3018,6 +3218,10 @@ machine Pg {
     if (Test(B_FORCED_BACKFILL)) {
       return 254;
     }
+    // #81632 fix: a PREMERGE PG is inactive (blocking all IO) and must get inactive backfill priority
+    if (cfg.fix81632PremergePrio && Test(B_PREMERGE)) {
+      return 220;
+    }
     if (sizeof(acting) < Map().minSize) {
       return 220 + Map().minSize - sizeof(acting);
     }
@@ -3025,6 +3229,10 @@ machine Pg {
       return 140 + Map().size - sizeof(acting);
     }
     return 100;
+  }
+  fun PoolMigrationPriority(): int {
+    // OSD_POOL_MIGRATION_PRIORITY_BASE (osd_types.h:98, PeeringState.cc:1262)
+    return 60;
   }
   fun DeletePriority(): int {
     if (me in Map().fullOsds) {
@@ -3049,11 +3257,19 @@ machine Pg {
 
   // (proposed) a reserver callback for a request since cancelled or replaced
   fun StaleCallback(ev: tEvt): bool {
-    if (!cfg.grantFromCheck || !ev.fromResv) {
+    if (!ev.fromResv) {
+      return false;
+    }
+    if (cfg.fixPmReplicaStale && ev.e == E_RemotePoolMigrationReserved) {
+      return ev.rseq != remoteSeq;
+    }
+    if (!cfg.grantFromCheck) {
       return false;
     }
     if (ev.e == E_LocalRecoveryReserved || ev.e == E_LocalBackfillReserved || ev.e == E_DeleteReserved ||
-        ev.e == E_DeferRecovery || ev.e == E_DeferBackfill || ev.e == E_DeleteInterrupted) {
+        ev.e == E_LocalPoolMigrationReserved ||
+        ev.e == E_DeferRecovery || ev.e == E_DeferBackfill || ev.e == E_DeleteInterrupted ||
+        ev.e == E_DeferPoolMigration) {
       return ev.rseq != localSeq;
     }
     return ev.rseq != remoteSeq;
@@ -3084,9 +3300,11 @@ machine Pg {
     if (!ev.fromResv) {
       return;
     }
-    if (ev.e == E_LocalRecoveryReserved || ev.e == E_LocalBackfillReserved || ev.e == E_DeleteReserved) {
+    if (ev.e == E_LocalRecoveryReserved || ev.e == E_LocalBackfillReserved || ev.e == E_DeleteReserved ||
+        ev.e == E_LocalPoolMigrationReserved) {
       localSlot = true;
-    } else if (ev.e == E_DeferRecovery || ev.e == E_DeferBackfill || ev.e == E_DeleteInterrupted) {
+    } else if (ev.e == E_DeferRecovery || ev.e == E_DeferBackfill || ev.e == E_DeleteInterrupted ||
+               ev.e == E_DeferPoolMigration) {
       localSlot = false;
     }
   }
@@ -3105,6 +3323,87 @@ machine Pg {
     m.res = res;
     m.prio = prio;
     Send(m);
+  }
+
+  // MPoolMigrationReserve (src/messages/MPoolMigrationReserve.h)
+  fun SendPmResv(dst: int, res: tRes, prio: int) {
+    var m: tMsg;
+    m = Msg(K_PM_RESERVE, me, dst, pgEpoch, pgEpoch);
+    m.res = res;
+    m.prio = prio;
+    Send(m);
+  }
+
+  // MPoolMigrationReserve::get_event (src/messages/MPoolMigrationReserve.h:40-75)
+  fun PmReserveEvent(m: tMsg): tEvt {
+    var ev: tEvt;
+    if (m.res == RES_REQUEST) {
+      ev = EvtMsg(E_RemotePoolMigrationRequest, m);
+      ev.a = m.prio;
+      return ev;
+    }
+    if (m.res == RES_GRANT) { return EvtMsg(E_RemotePoolMigrationReserved, m); }
+    if (m.res == RES_REJECT_TOOFULL) { return EvtMsg(E_RemotePoolMigrationRejectedTooFull, m); }
+    if (m.res == RES_RELEASE) { return EvtMsg(E_RemotePoolMigrationReservationCanceled, m); }
+    if (m.res == RES_REVOKE_TOOFULL) { return EvtMsg(E_RemotePoolMigrationRevokedTooFull, m); }
+    if (m.res == RES_REVOKE) { return EvtMsg(E_RemotePoolMigrationRevoked, m); }
+    assert false, format("osd.{0}: pool migration reservation message {1}", me, m.res);
+    return ev;
+  }
+
+  // External / PrimaryLogPG pool migration and recovery triggers
+  fun HandlePmEvent(op: tOp) {
+    if (op == OP_PENDING_MERGE) {
+      mergePending = true;
+      return;
+    }
+    if (!IsPrimary() || !IsIn(S_Active)) {
+      return;
+    }
+    if (op == OP_PM_TARGET_START) {
+      // PrimaryLogPG::do_osd_ops CEPH_OSD_OP_PG_POOL_MIGRATION_RESERVE (PrimaryLogPG.cc:1739-1759)
+      if (pmTargetGranted || pmWaiting) {
+        return;
+      }
+      pmWaiting = true;
+      Queue(Evt(E_StartTargetPoolMigration));
+    } else if (op == OP_PM_TARGET_STOP) {
+      // PrimaryLogPG::do_osd_ops CEPH_OSD_OP_PG_POOL_MIGRATION_RELEASE (PrimaryLogPG.cc:1767-1770)
+      if (pmTargetGranted) {
+        pmTargetGranted = false;
+        Queue(Evt(E_StopTargetPoolMigration));
+      }
+    } else if (op == OP_DO_RECOVERY) {
+      if (Test(B_ACTIVE)) {
+        Queue(Evt(E_DoRecovery));
+      }
+    } else if (op == OP_PM_SRC_REVOKED) {
+      // PrimaryLogPG::stop_pool_migration_revoked (PrimaryLogPG.cc:16869-16881)
+      if (!pmSettled && Test(B_MIGRATING)) {
+        Queue(Evt(E_PoolMigrationStoppedRevoked));
+      }
+    } else if (op == OP_PM_SRC_TOOFULL) {
+      // PrimaryLogPG::stop_pool_migration_toofull (PrimaryLogPG.cc:16855-16867)
+      if (!pmSettled && Test(B_MIGRATING)) {
+        Queue(Evt(E_PoolMigrationStoppedTooFull));
+      }
+    } else if (op == OP_PM_SRC_UNFOUND) {
+      // PrimaryLogPG::stop_pool_migration_unfound (PrimaryLogPG.cc:16351-16356, 16839-16853):
+      // always signals on fatal copy failure (even after racing DeferPoolMigration left MigratingSource)
+      if (!pmSettled && !pmSourceDone && pmSrcInFlight) {
+        Queue(Evt(E_PoolMigrationStoppedUnfound));
+      }
+    } else if (op == OP_PM_SRC_MARK_LOST) {
+      // PrimaryLogPG::do_command mark_unfound_lost (PrimaryLogPG.cc:13755-13761)
+      if (Test(B_MIGRATION_UNFOUND)) {
+        Queue(Evt(E_DoPoolMigration));
+      }
+    } else if (op == OP_PM_SRC_DONE) {
+      // PrimaryLogPG::start_recovery_ops (PrimaryLogPG.cc:14689)
+      if (Test(B_MIGRATING)) {
+        Queue(Evt(E_PoolMigrationDone));
+      }
+    }
   }
 
   // MRecoveryReserve::get_event, MBackfillReserve::get_event
@@ -3265,6 +3564,17 @@ machine Pg {
     Transit(S_Recovering, S_WaitLocalBackfillReserved, ev.e);
     return RES_TRANSIT;
   }
+  // PeeringState::Recovering::react(DoPoolMigration) (PeeringState.cc:7726-7744)
+  fun R_Recovering_DoPoolMigration(ev: tEvt): tResult {
+    ReleaseRecoveryReservations(false);
+    Clear(B_FORCED_RECOVERY);
+    CancelLocalReservation();
+    if (sizeof(asyncTargets) > 0) {
+      ChooseActing(true, false);
+    }
+    Transit(S_Recovering, S_WaitLocalPoolMigrationReserved, ev.e);
+    return RES_TRANSIT;
+  }
   fun R_Recovering_DeferRecovery(ev: tEvt): tResult {
     if (!Test(B_RECOVERING)) {
       return RES_DISCARD;
@@ -3299,7 +3609,6 @@ machine Pg {
     RequestLocal(BackfillPriority(), E_LocalBackfillReserved, E_DeferBackfill);
   }
   fun Ex_WaitLocalBackfillReserved() {}
-  fun R_WaitLocalBackfillReserved_RemoteBackfillReserved(ev: tEvt): tResult { return RES_DISCARD; }
 
   fun En_WaitRemoteBackfillReserved() {
     Set(B_BACKFILL_WAIT);
@@ -3376,9 +3685,20 @@ machine Pg {
       FinishRecoveryOp();
     }
   }
+  // PeeringState::Backfilling::react(Backfilled) (PeeringState.cc:6368-6376, commit 0428efa1dc1)
   fun R_Backfilling_Backfilled(ev: tEvt): tResult {
     BackfillReleaseReservations();
+    if (NeedsRecovery()) {
+      Transit(S_Backfilling, S_WaitLocalRecoveryReserved, ev.e);
+      return RES_TRANSIT;
+    }
     Transit(S_Backfilling, S_Recovered, ev.e);
+    return RES_TRANSIT;
+  }
+  // PeeringState::Backfilling::react(DoPoolMigration) (PeeringState.cc:6379-6383)
+  fun R_Backfilling_DoPoolMigration(ev: tEvt): tResult {
+    BackfillReleaseReservations();
+    Transit(S_Backfilling, S_WaitLocalPoolMigrationReserved, ev.e);
     return RES_TRANSIT;
   }
   fun R_Backfilling_DeferBackfill(ev: tEvt): tResult {
@@ -3437,19 +3757,303 @@ machine Pg {
   fun R_NotBackfilling_RemoteBackfillReserved(ev: tEvt): tResult { return RES_DISCARD; }
   fun R_NotBackfilling_RemoteReservationRejectedTooFull(ev: tEvt): tResult { return RES_DISCARD; }
 
+  // ------------------------------------------------- pool migration reservations
+  // @ceph-anchor src/osd/PeeringState.cc:PeeringState::MigratingSource::react
+  // @ceph-anchor src/osd/PeeringState.cc:PeeringState::MigratingTarget::react
+  // @ceph-anchor src/osd/PeeringState.cc:PeeringState::WaitRemotePoolMigrationReserved::react
+  // @ceph-anchor src/osd/PeeringState.cc:PeeringState::WaitLocalPoolMigrationReserved::WaitLocalPoolMigrationReserved
+
+  fun En_NotMigrating() {
+    if (pmSettled && Test(B_MIGRATION_UNFOUND)) {
+      Queue(Evt(E_DoPoolMigration));
+    }
+  }
+  fun Ex_NotMigrating() {
+    Clear(B_MIGRATION_UNFOUND);
+  }
+
+  // PeeringState::WaitLocalPoolMigrationReserved (PeeringState.cc:7105-7139)
+  fun En_WaitLocalPoolMigrationReserved() {
+    if (!Test(B_MIGRATION_TOOFULL)) {
+      Set(B_MIGRATION_WAIT);
+    }
+    Clear(B_MIGRATION_UNFOUND);
+    Clear(B_MIGRATION_ERROR);
+    RequestLocal(PoolMigrationPriority(), E_LocalPoolMigrationReserved, E_DeferPoolMigration);
+  }
+  fun Ex_WaitLocalPoolMigrationReserved() {}
+
+  // PeeringState::MigratingSource (PeeringState.cc:6705-6833)
+  fun En_MigratingSource() {
+    Clear(B_MIGRATION_UNFOUND);
+    Clear(B_MIGRATION_ERROR);
+    // PG::on_pool_migration_source_reserved (PG.cc:1639-1645)
+    Set(B_MIGRATING);
+    Clear(B_MIGRATION_TOOFULL);
+    Clear(B_MIGRATION_WAIT);
+    pmSrcInFlight = true;
+    CheckSlot("MigratingSource");
+    QueueRecovery();
+  }
+  fun Ex_MigratingSource() {
+    Clear(B_MIGRATING);
+  }
+  fun SourceMigrationRelease() {
+    CancelLocalReservation();
+  }
+  fun SuspendSourceMigration() {
+    SourceMigrationRelease();
+    Clear(B_MIGRATING);
+  }
+  fun R_MigratingSource_PoolMigrationDone(ev: tEvt): tResult {
+    Clear(B_MIGRATING);
+    SourceMigrationRelease();
+    pmSourceDone = true;
+    pmSrcInFlight = false;
+    Transit(S_MigratingSource, S_Recovered, ev.e);
+    return RES_TRANSIT;
+  }
+  fun R_MigratingSource_DeferPoolMigration(ev: tEvt): tResult {
+    Set(B_MIGRATION_WAIT);
+    SuspendSourceMigration();
+    Queue(Evt(E_DoPoolMigration));
+    Transit(S_MigratingSource, S_NotMigrating, ev.e);
+    return RES_TRANSIT;
+  }
+  fun R_MigratingSource_PoolMigrationStoppedUnfound(ev: tEvt): tResult {
+    Set(B_MIGRATION_UNFOUND);
+    Clear(B_MIGRATING);
+    SuspendSourceMigration();
+    Transit(S_MigratingSource, S_NotMigrating, ev.e);
+    return RES_TRANSIT;
+  }
+  fun R_MigratingSource_PoolMigrationStoppedTooFull(ev: tEvt): tResult {
+    Set(B_MIGRATION_TOOFULL);
+    SuspendSourceMigration();
+    // PeeringState.cc:6797-6802: schedule_event_after(DoPoolMigration, osd_pool_migration_retry_interval)
+    send this, ePmRetryTick, (evt = Evt(E_DoPoolMigration), ep = pgEpoch, inc = incarnation, tries = 4);
+    Transit(S_MigratingSource, S_NotMigrating, ev.e);
+    return RES_TRANSIT;
+  }
+  fun R_MigratingSource_PoolMigrationStoppedRevoked(ev: tEvt): tResult {
+    Set(B_MIGRATION_WAIT);
+    SuspendSourceMigration();
+    Transit(S_MigratingSource, S_WaitLocalPoolMigrationReserved, ev.e);
+    return RES_TRANSIT;
+  }
+  fun R_MigratingSource_PoolMigrationStoppedError(ev: tEvt): tResult {
+    Set(B_MIGRATION_ERROR);
+    Clear(B_MIGRATING);
+    SuspendSourceMigration();
+    Transit(S_MigratingSource, S_NotMigrating, ev.e);
+    return RES_TRANSIT;
+  }
+
+  // PeeringState::WaitRemotePoolMigrationReserved (PeeringState.cc:6928-7102)
+  fun En_WaitRemotePoolMigrationReserved() {
+    pmResvAt = 0;
+    if (!Test(B_MIGRATION_TOOFULL)) {
+      Set(B_MIGRATION_WAIT);
+    }
+    Clear(B_MIGRATION_UNFOUND);
+    Clear(B_MIGRATION_ERROR);
+    Post(Evt(E_RemotePoolMigrationReserved));
+  }
+  fun Ex_WaitRemotePoolMigrationReserved() {}
+  fun WaitPmReleaseReservations() {
+    var i: int;
+    assert sizeof(resvMigration) > 0, format("osd.{0} releases migration reservations with empty set", me);
+    while (i < pmResvAt) {
+      if (resvMigration[i] == me) {
+        SetSpaceReserved(false);
+        CancelRemoteReservation();
+      } else {
+        SendPmResv(resvMigration[i], RES_RELEASE, 0);
+      }
+      i = i + 1;
+    }
+  }
+  fun RetryTargetPoolMigration() {
+    var ev: tEvt;
+    WaitPmReleaseReservations();
+    ev = Evt(E_StartTargetPoolMigration);
+    ev.isRetry = true;
+    // PeeringState.cc:7033-7040: schedule_event_after(StartTargetPoolMigration, osd_pool_migration_retry_interval)
+    send this, ePmRetryTick, (evt = ev, ep = pgEpoch, inc = incarnation, tries = 25);
+  }
+  fun R_WaitRemotePoolMigrationReserved_RemotePoolMigrationReserved(ev: tEvt): tResult {
+    if (pmResvAt < sizeof(resvMigration)) {
+      if (resvMigration[pmResvAt] == me) {
+        if (!TryReserveRecoverySpace()) {
+          Post(Evt(E_RemotePoolMigrationRejectedTooFull));
+        } else {
+          RequestRemote(PoolMigrationPriority(), E_RemotePoolMigrationReserved, E_RemotePoolMigrationRevoked);
+        }
+      } else {
+        SendPmResv(resvMigration[pmResvAt], RES_REQUEST, PoolMigrationPriority());
+      }
+      pmResvAt = pmResvAt + 1;
+    } else {
+      Post(Evt(E_AllPoolMigrationsReserved));
+    }
+    return RES_DISCARD;
+  }
+  fun R_WaitRemotePoolMigrationReserved_RemotePoolMigrationRejectedTooFull(ev: tEvt): tResult {
+    var again: bool;
+    again = true;
+    Clear(B_MIGRATION_WAIT);
+    if (!Test(B_MIGRATION_TOOFULL)) {
+      Set(B_MIGRATION_TOOFULL);
+      again = false;
+    }
+    if (again) {
+      RetryTargetPoolMigration();
+    } else {
+      WaitPmReleaseReservations();
+      pmTargetGranted = false;
+      pmWaiting = false;
+      if (cfg.fixPmClearTargetReq) {
+        pmTargetReq = false;
+      }
+    }
+    Transit(S_WaitRemotePoolMigrationReserved, S_Clean, ev.e);
+    return RES_TRANSIT;
+  }
+  fun R_WaitRemotePoolMigrationReserved_RemotePoolMigrationRevoked(ev: tEvt): tResult {
+    RetryTargetPoolMigration();
+    Transit(S_WaitRemotePoolMigrationReserved, S_Clean, ev.e);
+    return RES_TRANSIT;
+  }
+  fun R_WaitRemotePoolMigrationReserved_RemotePoolMigrationRevokedTooFull(ev: tEvt): tResult {
+    var again: bool;
+    again = true;
+    Clear(B_MIGRATION_WAIT);
+    if (!Test(B_MIGRATION_TOOFULL)) {
+      Set(B_MIGRATION_TOOFULL);
+      again = false;
+    }
+    if (again) {
+      RetryTargetPoolMigration();
+    } else {
+      WaitPmReleaseReservations();
+      pmTargetGranted = false;
+      pmWaiting = false;
+      if (cfg.fixPmClearTargetReq) {
+        pmTargetReq = false;
+      }
+    }
+    Transit(S_WaitRemotePoolMigrationReserved, S_Clean, ev.e);
+    return RES_TRANSIT;
+  }
+  fun R_WaitRemotePoolMigrationReserved_StopTargetPoolMigration(ev: tEvt): tResult {
+    pmTargetReq = false;
+    Clear(B_MIGRATION_WAIT);
+    WaitPmReleaseReservations();
+    Transit(S_WaitRemotePoolMigrationReserved, S_Clean, ev.e);
+    return RES_TRANSIT;
+  }
+
+  // PeeringState::MigratingTarget (PeeringState.cc:6836-6925)
+  fun En_MigratingTarget() {
+    Clear(B_MIGRATION_TOOFULL);
+    Clear(B_MIGRATION_WAIT);
+    Clear(B_MIGRATION_UNFOUND);
+    Clear(B_MIGRATION_ERROR);
+    Set(B_MIGRATING);
+    // PrimaryLogPG::on_pool_migration_target_reserved (PrimaryLogPG.cc:16936-16967)
+    if (pmWaiting) {
+      pmWaiting = false;
+      pmTargetGranted = true;
+      if (pmSettled) {
+        pmTargetGranted = false;
+        Queue(Evt(E_StopTargetPoolMigration));
+      }
+    } else if (cfg.fixPmEmptyTargetRelease) {
+      // Fix for PrimaryLogPG.cc:16939: do not stay wedged in MigratingTarget with no pending ops
+      Queue(Evt(E_StopTargetPoolMigration));
+    }
+  }
+  fun Ex_MigratingTarget() {
+    Clear(B_MIGRATING);
+  }
+  fun TargetPmReleaseReservations() {
+    var i: int;
+    while (i < sizeof(resvMigration)) {
+      if (resvMigration[i] == me) {
+        SetSpaceReserved(false);
+        CancelRemoteReservation();
+      } else {
+        SendPmResv(resvMigration[i], RES_RELEASE, 0);
+      }
+      i = i + 1;
+    }
+  }
+  fun R_MigratingTarget_StopTargetPoolMigration(ev: tEvt): tResult {
+    pmTargetReq = false;
+    pmTargetGranted = false;
+    TargetPmReleaseReservations();
+    Transit(S_MigratingTarget, S_Clean, ev.e);
+    return RES_TRANSIT;
+  }
+  fun R_MigratingTarget_DoRecovery(ev: tEvt): tResult {
+    pmTargetGranted = false;
+    pmWaiting = false;
+    if (cfg.fixPmClearTargetReq) {
+      pmTargetReq = false;
+    }
+    TargetPmReleaseReservations();
+    Transit(S_MigratingTarget, S_WaitLocalRecoveryReserved, ev.e);
+    return RES_TRANSIT;
+  }
+  fun R_MigratingTarget_RemotePoolMigrationRejectedTooFull(ev: tEvt): tResult {
+    pmTargetGranted = false;
+    pmWaiting = false;
+    if (cfg.fixPmClearTargetReq) {
+      pmTargetReq = false;
+    }
+    TargetPmReleaseReservations();
+    Transit(S_MigratingTarget, S_Clean, ev.e);
+    return RES_TRANSIT;
+  }
+  fun R_MigratingTarget_RemotePoolMigrationRevokedTooFull(ev: tEvt): tResult {
+    pmTargetGranted = false;
+    pmWaiting = false;
+    if (cfg.fixPmClearTargetReq) {
+      pmTargetReq = false;
+    }
+    TargetPmReleaseReservations();
+    Transit(S_MigratingTarget, S_Clean, ev.e);
+    return RES_TRANSIT;
+  }
+  fun R_MigratingTarget_RemotePoolMigrationRevoked(ev: tEvt): tResult {
+    Set(B_MIGRATION_WAIT);
+    pmTargetGranted = false;
+    pmWaiting = false;
+    if (cfg.fixPmClearTargetReq) {
+      pmTargetReq = false;
+    }
+    TargetPmReleaseReservations();
+    Transit(S_MigratingTarget, S_Clean, ev.e);
+    return RES_TRANSIT;
+  }
+
   // ------------------------------------------------- replica reservations
 
-  // PG::try_reserve_recovery_space: tentative_backfill_full
+  // PG::try_reserve_recovery_space / unreserve_recovery_space (PG.cc:1726-1803)
+  fun SetSpaceReserved(b: bool) {
+    spaceReserved = b;
+    announce mSpaceReserve, (osd = me, held = b);
+  }
   fun TryReserveRecoverySpace(): bool {
     if (pgFull) {
       return false;
     }
-    spaceReserved = true;
+    SetSpaceReserved(true);
     return true;
   }
   // PeeringState::reject_reservation
   fun RejectReservation() {
-    spaceReserved = false;
+    SetSpaceReserved(false);
     SendResv(Primary(), true, RES_REJECT_TOOFULL, 0);
   }
 
@@ -3476,6 +4080,46 @@ machine Pg {
   }
   fun R_RepNotRecovering_RemoteBackfillReserved(ev: tEvt): tResult { return RES_DISCARD; }
   fun R_RepNotRecovering_RemoteRecoveryReserved(ev: tEvt): tResult { return RES_DISCARD; }
+  fun R_RepNotRecovering_RemoteReservationRejectedTooFull(ev: tEvt): tResult { return RES_DISCARD; }
+  fun R_RepNotRecovering_RemoteReservationCanceled(ev: tEvt): tResult { return RES_DISCARD; }
+  // PeeringState::RepNotRecovering pool migration reactions (PeeringState.cc:7224-7243, PeeringState.h:1417-1436)
+  fun R_RepNotRecovering_RemotePoolMigrationRequest(ev: tEvt): tResult {
+    if (!TryReserveRecoverySpace()) {
+      Post(Evt(E_RemotePoolMigrationRejectedTooFull));
+    } else {
+      RequestRemote(ev.a, E_RemotePoolMigrationReserved, E_RemotePoolMigrationRevoked);
+    }
+    Transit(S_RepNotRecovering, S_RepWaitPoolMigrationReserved, ev.e);
+    return RES_TRANSIT;
+  }
+  fun R_RepNotRecovering_RemotePoolMigrationReservationCanceled(ev: tEvt): tResult { return RES_DISCARD; }
+  fun R_RepNotRecovering_RemotePoolMigrationReserved(ev: tEvt): tResult { return RES_DISCARD; }
+  fun R_RepNotRecovering_RemotePoolMigrationRejectedTooFull(ev: tEvt): tResult { return RES_DISCARD; }
+  fun R_RepNotRecovering_RemotePoolMigrationRevokedTooFull(ev: tEvt): tResult { return RES_DISCARD; }
+  fun R_RepNotRecovering_RemotePoolMigrationRevoked(ev: tEvt): tResult { return RES_DISCARD; }
+
+  // PeeringState::RepWaitPoolMigrationReserved (PeeringState.cc:7359-7417)
+  // @ceph-anchor src/osd/PeeringState.cc:PeeringState::RepWaitPoolMigrationReserved::react
+  fun En_RepWaitPoolMigrationReserved() {}
+  fun Ex_RepWaitPoolMigrationReserved() {}
+  fun R_RepWaitPoolMigrationReserved_RemotePoolMigrationReserved(ev: tEvt): tResult {
+    SendPmResv(Primary(), RES_GRANT, 0);
+    Transit(S_RepWaitPoolMigrationReserved, S_RepRecovering, ev.e);
+    return RES_TRANSIT;
+  }
+  fun R_RepWaitPoolMigrationReserved_RemotePoolMigrationRejectedTooFull(ev: tEvt): tResult {
+    SetSpaceReserved(false);
+    CancelRemoteReservation();
+    SendPmResv(Primary(), RES_REJECT_TOOFULL, 0);
+    Transit(S_RepWaitPoolMigrationReserved, S_RepNotRecovering, ev.e);
+    return RES_TRANSIT;
+  }
+  fun R_RepWaitPoolMigrationReserved_RemotePoolMigrationReservationCanceled(ev: tEvt): tResult {
+    SetSpaceReserved(false);
+    CancelRemoteReservation();
+    Transit(S_RepWaitPoolMigrationReserved, S_RepNotRecovering, ev.e);
+    return RES_TRANSIT;
+  }
 
   fun En_RepWaitRecoveryReserved() {}
   fun Ex_RepWaitRecoveryReserved() {}
@@ -3489,7 +4133,7 @@ machine Pg {
     return RES_DISCARD;
   }
   fun R_RepWaitRecoveryReserved_RemoteReservationCanceled(ev: tEvt): tResult {
-    spaceReserved = false;
+    SetSpaceReserved(false);
     CancelRemoteReservation();
     Transit(S_RepWaitRecoveryReserved, S_RepNotRecovering, ev.e);
     return RES_TRANSIT;
@@ -3513,13 +4157,13 @@ machine Pg {
     return RES_DISCARD;
   }
   fun R_RepWaitBackfillReserved_RemoteReservationRejectedTooFull(ev: tEvt): tResult {
-    spaceReserved = false;
+    SetSpaceReserved(false);
     CancelRemoteReservation();
     Transit(S_RepWaitBackfillReserved, S_RepNotRecovering, ev.e);
     return RES_TRANSIT;
   }
   fun R_RepWaitBackfillReserved_RemoteReservationCanceled(ev: tEvt): tResult {
-    spaceReserved = false;
+    SetSpaceReserved(false);
     CancelRemoteReservation();
     Transit(S_RepWaitBackfillReserved, S_RepNotRecovering, ev.e);
     return RES_TRANSIT;
@@ -3527,23 +4171,34 @@ machine Pg {
 
   fun En_RepRecovering() {}
   fun Ex_RepRecovering() {
-    spaceReserved = false;
+    SetSpaceReserved(false);
     CancelRemoteReservation();
   }
   fun R_RepRecovering_RemoteRecoveryPreempted(ev: tEvt): tResult {
-    spaceReserved = false;
+    SetSpaceReserved(false);
     SendResv(Primary(), false, RES_REVOKE, 0);
     return RES_DISCARD;
   }
   fun R_RepRecovering_BackfillTooFull(ev: tEvt): tResult {
-    spaceReserved = false;
+    SetSpaceReserved(false);
     SendResv(Primary(), true, RES_REVOKE_TOOFULL, 0);
     return RES_DISCARD;
   }
   fun R_RepRecovering_RemoteBackfillPreempted(ev: tEvt): tResult {
-    spaceReserved = false;
+    SetSpaceReserved(false);
     SendResv(Primary(), true, RES_REVOKE, 0);
     return RES_DISCARD;
+  }
+  // PeeringState::RepRecovering pool migration revocations (PeeringState.cc:7479-7506)
+  fun R_RepRecovering_RemotePoolMigrationRevokedTooFull(ev: tEvt): tResult {
+    SendPmResv(Primary(), RES_REVOKE_TOOFULL, 0);
+    Transit(S_RepRecovering, S_RepNotRecovering, ev.e);
+    return RES_TRANSIT;
+  }
+  fun R_RepRecovering_RemotePoolMigrationRevoked(ev: tEvt): tResult {
+    SendPmResv(Primary(), RES_REVOKE, 0);
+    Transit(S_RepRecovering, S_RepNotRecovering, ev.e);
+    return RES_TRANSIT;
   }
 
   // ----------------------------------------------------------- deletion
@@ -3619,6 +4274,19 @@ machine Pg {
     blockedWrites = default(seq[tW]);
     inFlight = default(map[int, (wid: int, oid: int, waiting: set[int])]);
     RecoveryClear();
+    // PrimaryLogPG::on_change (PrimaryLogPG.cc:14371-14378)
+    if (cfg.poolMigrationTarget || cfg.poolMigrationSource) {
+      CancelRemoteReservation();
+      if (cfg.fixPmOnChangeUnreserve) {
+        SetSpaceReserved(false);
+        pmTargetGranted = false;
+      } else if (pmTargetGranted) {
+        SetSpaceReserved(false);
+        pmTargetGranted = false;
+      }
+      pmWaiting = false;
+      pmSrcInFlight = false;
+    }
     q = waitingPeered;
     waitingPeered = default(seq[tMsg]);
     // requeue: examined again after this event
@@ -3718,7 +4386,7 @@ machine Pg {
     assert !deleting, format("osd.{0} start_recovery_ops while deleting", me);
     assert recoveryQueued, format("osd.{0} start_recovery_ops not queued", me);
     recoveryQueued = false;
-    if (!Test(B_RECOVERING) && !Test(B_BACKFILLING)) {
+    if (!Test(B_RECOVERING) && !Test(B_BACKFILLING) && !Test(B_MIGRATING)) {
       return NumUnfound() > 0;
     }
     workStarted = false;
@@ -3764,15 +4432,26 @@ machine Pg {
       Clear(B_FORCED_RECOVERY);
       if (NeedsBackfill()) {
         Queue(Evt(E_RequestBackfill));
+      } else if (NeedsPoolMigration()) {
+        Queue(Evt(E_DoPoolMigration));
       } else {
         Clear(B_FORCED_BACKFILL);
         Queue(Evt(E_AllReplicasRecovered));
       }
-    } else {
+    } else if (Test(B_BACKFILLING)) {
       Clear(B_BACKFILLING);
       Clear(B_FORCED_BACKFILL);
       Clear(B_FORCED_RECOVERY);
-      Queue(Evt(E_Backfilled));
+      if (NeedsPoolMigration()) {
+        Queue(Evt(E_DoPoolMigration));
+      } else {
+        Queue(Evt(E_Backfilled));
+      }
+    } else if (Test(B_MIGRATING) && cfg.poolMigrationSource) {
+      // Source pool migration runs until PoolMigrationDone (driven by chaos or settle)
+      if (pmSettled) {
+        Queue(Evt(E_PoolMigrationDone));
+      }
     }
     return false;
   }
@@ -4555,6 +5234,19 @@ machine Pg {
       queuedWrites += (sizeof(queuedWrites), w);  // waiting_for_active / waiting_for_readable (PG_STATE_WAIT)
       return;
     }
+    // PrimaryLogPG::check_laggy (PrimaryLogPG.cc:922-952): #84289 zero-length read lease blocks ops
+    if (cfg.leases && cfg.leaseInitZeroInterval) {
+      if (Test(B_LAGGY) || Mnow() >= readableUntil) {
+        Set(B_LAGGY);
+        queuedWrites += (sizeof(queuedWrites), w);
+        if (settledLeases && IsIn(S_Active) && readableInterval > 0 && leaseTicksLeft <= 0) {
+          // Real Ceph's schedule_renew_lease timer is periodic (unbounded); kick one renewal after settle
+          leaseTicksLeft = 1;
+          send this, eLeaseTick, (ep = info.h.sis, inc = incarnation);
+        }
+        return;
+      }
+    }
     if (w.oid in missing || IsDegradedOrBackfilling(w.oid)) {
       blockedWrites += (sizeof(blockedWrites), w);
       MaybeKickRecovery(w.oid);
@@ -4847,6 +5539,21 @@ machine Pg {
       if (ev.e == E_MLeaseAck) { return R_Active_MLeaseAck(ev); }
       if (ev.e == E_CheckReadable) { return R_Active_CheckReadable(ev); }
       if (ev.e == E_PgCreateEvt) { return R_Active_PgCreateEvt(ev); }
+      if (ev.e == E_DeferPoolMigration) { return R_Active_DeferPoolMigration(ev); }
+      if (ev.e == E_PoolMigrationDone) { return R_Active_PoolMigrationDone(ev); }
+      if (ev.e == E_PoolMigrationStoppedUnfound) { return R_Active_PoolMigrationStoppedUnfound(ev); }
+      if (ev.e == E_PoolMigrationStoppedTooFull) { return R_Active_PoolMigrationStoppedTooFull(ev); }
+      if (ev.e == E_PoolMigrationStoppedRevoked) { return R_Active_PoolMigrationStoppedRevoked(ev); }
+      if (ev.e == E_PoolMigrationStoppedError) { return R_Active_PoolMigrationStoppedError(ev); }
+      if (ev.e == E_StartTargetPoolMigration) { return R_Active_StartTargetPoolMigration(ev); }
+      if (ev.e == E_StopTargetPoolMigration) { return R_Active_StopTargetPoolMigration(ev); }
+      if (ev.e == E_RemotePoolMigrationRevokedTooFull) { return R_Active_RemotePoolMigrationRevokedTooFull(ev); }
+      if (ev.e == E_RemotePoolMigrationRevoked) { return R_Active_RemotePoolMigrationRevoked(ev); }
+      if (ev.e == E_RemotePoolMigrationRejectedTooFull) { return R_Active_RemotePoolMigrationRejectedTooFull(ev); }
+    }
+    if (s == S_Clean) {
+      if (ev.e == E_StartTargetPoolMigration) { return R_Clean_StartTargetPoolMigration(ev); }
+      if (ev.e == E_RemotePoolMigrationReserved) { return R_Clean_RemotePoolMigrationReserved(ev); }
     }
     if (s == S_Recovered) {
       if (ev.e == E_AllReplicasActivated) { return R_Recovered_AllReplicasActivated(ev); }
@@ -4858,14 +5565,34 @@ machine Pg {
       if (ev.e == E_RemoteReservationRejectedTooFull) { return R_Backfilling_RemoteReservationRejectedTooFull(ev); }
       if (ev.e == E_RemoteReservationRevokedTooFull) { return R_Backfilling_RemoteReservationRevokedTooFull(ev); }
       if (ev.e == E_RemoteReservationRevoked) { return R_Backfilling_RemoteReservationRevoked(ev); }
+      if (ev.e == E_DoPoolMigration) { return R_Backfilling_DoPoolMigration(ev); }
     }
     if (s == S_WaitRemoteBackfillReserved) {
       if (ev.e == E_RemoteBackfillReserved) { return R_WaitRemoteBackfillReserved_RemoteBackfillReserved(ev); }
       if (ev.e == E_RemoteReservationRejectedTooFull) { return R_WaitRemoteBackfillReserved_RemoteReservationRejectedTooFull(ev); }
       if (ev.e == E_RemoteReservationRevoked) { return R_WaitRemoteBackfillReserved_RemoteReservationRevoked(ev); }
     }
-    if (s == S_WaitLocalBackfillReserved) {
-      if (ev.e == E_RemoteBackfillReserved) { return R_WaitLocalBackfillReserved_RemoteBackfillReserved(ev); }
+    if (s == S_MigratingSource) {
+      if (ev.e == E_PoolMigrationDone) { return R_MigratingSource_PoolMigrationDone(ev); }
+      if (ev.e == E_DeferPoolMigration) { return R_MigratingSource_DeferPoolMigration(ev); }
+      if (ev.e == E_PoolMigrationStoppedUnfound) { return R_MigratingSource_PoolMigrationStoppedUnfound(ev); }
+      if (ev.e == E_PoolMigrationStoppedTooFull) { return R_MigratingSource_PoolMigrationStoppedTooFull(ev); }
+      if (ev.e == E_PoolMigrationStoppedRevoked) { return R_MigratingSource_PoolMigrationStoppedRevoked(ev); }
+      if (ev.e == E_PoolMigrationStoppedError) { return R_MigratingSource_PoolMigrationStoppedError(ev); }
+    }
+    if (s == S_MigratingTarget) {
+      if (ev.e == E_StopTargetPoolMigration) { return R_MigratingTarget_StopTargetPoolMigration(ev); }
+      if (ev.e == E_DoRecovery) { return R_MigratingTarget_DoRecovery(ev); }
+      if (ev.e == E_RemotePoolMigrationRejectedTooFull) { return R_MigratingTarget_RemotePoolMigrationRejectedTooFull(ev); }
+      if (ev.e == E_RemotePoolMigrationRevoked) { return R_MigratingTarget_RemotePoolMigrationRevoked(ev); }
+      if (ev.e == E_RemotePoolMigrationRevokedTooFull) { return R_MigratingTarget_RemotePoolMigrationRevokedTooFull(ev); }
+    }
+    if (s == S_WaitRemotePoolMigrationReserved) {
+      if (ev.e == E_RemotePoolMigrationReserved) { return R_WaitRemotePoolMigrationReserved_RemotePoolMigrationReserved(ev); }
+      if (ev.e == E_RemotePoolMigrationRejectedTooFull) { return R_WaitRemotePoolMigrationReserved_RemotePoolMigrationRejectedTooFull(ev); }
+      if (ev.e == E_RemotePoolMigrationRevoked) { return R_WaitRemotePoolMigrationReserved_RemotePoolMigrationRevoked(ev); }
+      if (ev.e == E_RemotePoolMigrationRevokedTooFull) { return R_WaitRemotePoolMigrationReserved_RemotePoolMigrationRevokedTooFull(ev); }
+      if (ev.e == E_StopTargetPoolMigration) { return R_WaitRemotePoolMigrationReserved_StopTargetPoolMigration(ev); }
     }
     if (s == S_NotBackfilling) {
       if (ev.e == E_QueryUnfound) { return R_NotBackfilling_QueryUnfound(ev); }
@@ -4901,6 +5628,8 @@ machine Pg {
       if (ev.e == E_BackfillTooFull) { return R_RepRecovering_BackfillTooFull(ev); }
       if (ev.e == E_RemoteRecoveryPreempted) { return R_RepRecovering_RemoteRecoveryPreempted(ev); }
       if (ev.e == E_RemoteBackfillPreempted) { return R_RepRecovering_RemoteBackfillPreempted(ev); }
+      if (ev.e == E_RemotePoolMigrationRevokedTooFull) { return R_RepRecovering_RemotePoolMigrationRevokedTooFull(ev); }
+      if (ev.e == E_RemotePoolMigrationRevoked) { return R_RepRecovering_RemotePoolMigrationRevoked(ev); }
     }
     if (s == S_RepWaitBackfillReserved) {
       if (ev.e == E_BackfillTooFull) { return R_RepWaitBackfillReserved_BackfillTooFull(ev); }
@@ -4914,18 +5643,32 @@ machine Pg {
       if (ev.e == E_RemoteReservationRejectedTooFull) { return R_RepWaitRecoveryReserved_RemoteReservationRejectedTooFull(ev); }
       if (ev.e == E_RemoteReservationCanceled) { return R_RepWaitRecoveryReserved_RemoteReservationCanceled(ev); }
     }
+    if (s == S_RepWaitPoolMigrationReserved) {
+      if (ev.e == E_RemotePoolMigrationReserved) { return R_RepWaitPoolMigrationReserved_RemotePoolMigrationReserved(ev); }
+      if (ev.e == E_RemotePoolMigrationRejectedTooFull) { return R_RepWaitPoolMigrationReserved_RemotePoolMigrationRejectedTooFull(ev); }
+      if (ev.e == E_RemotePoolMigrationReservationCanceled) { return R_RepWaitPoolMigrationReserved_RemotePoolMigrationReservationCanceled(ev); }
+    }
     if (s == S_RepNotRecovering) {
       if (ev.e == E_RequestRecoveryPrio) { return R_RepNotRecovering_RequestRecoveryPrio(ev); }
       if (ev.e == E_RequestBackfillPrio) { return R_RepNotRecovering_RequestBackfillPrio(ev); }
       if (ev.e == E_RejectTooFullRemoteReservation) { return R_RepNotRecovering_RejectTooFullRemoteReservation(ev); }
+      if (ev.e == E_RemoteReservationRejectedTooFull) { return R_RepNotRecovering_RemoteReservationRejectedTooFull(ev); }
+      if (ev.e == E_RemoteReservationCanceled) { return R_RepNotRecovering_RemoteReservationCanceled(ev); }
       if (ev.e == E_RemoteRecoveryReserved) { return R_RepNotRecovering_RemoteRecoveryReserved(ev); }
       if (ev.e == E_RemoteBackfillReserved) { return R_RepNotRecovering_RemoteBackfillReserved(ev); }
+      if (ev.e == E_RemotePoolMigrationRequest) { return R_RepNotRecovering_RemotePoolMigrationRequest(ev); }
+      if (ev.e == E_RemotePoolMigrationReservationCanceled) { return R_RepNotRecovering_RemotePoolMigrationReservationCanceled(ev); }
+      if (ev.e == E_RemotePoolMigrationReserved) { return R_RepNotRecovering_RemotePoolMigrationReserved(ev); }
+      if (ev.e == E_RemotePoolMigrationRejectedTooFull) { return R_RepNotRecovering_RemotePoolMigrationRejectedTooFull(ev); }
+      if (ev.e == E_RemotePoolMigrationRevokedTooFull) { return R_RepNotRecovering_RemotePoolMigrationRevokedTooFull(ev); }
+      if (ev.e == E_RemotePoolMigrationRevoked) { return R_RepNotRecovering_RemotePoolMigrationRevoked(ev); }
     }
     if (s == S_Recovering) {
       if (ev.e == E_AllReplicasRecovered) { return R_Recovering_AllReplicasRecovered(ev); }
       if (ev.e == E_DeferRecovery) { return R_Recovering_DeferRecovery(ev); }
       if (ev.e == E_UnfoundRecovery) { return R_Recovering_UnfoundRecovery(ev); }
       if (ev.e == E_RequestBackfill) { return R_Recovering_RequestBackfill(ev); }
+      if (ev.e == E_DoPoolMigration) { return R_Recovering_DoPoolMigration(ev); }
     }
     if (s == S_WaitRemoteRecoveryReserved) {
       if (ev.e == E_RemoteRecoveryReserved) { return R_WaitRemoteRecoveryReserved_RemoteRecoveryReserved(ev); }
@@ -5001,12 +5744,18 @@ machine Pg {
     if (s == S_Backfilling) { En_Backfilling(); return; }
     if (s == S_WaitRemoteBackfillReserved) { En_WaitRemoteBackfillReserved(); return; }
     if (s == S_WaitLocalBackfillReserved) { En_WaitLocalBackfillReserved(); return; }
+    if (s == S_MigratingSource) { En_MigratingSource(); return; }
+    if (s == S_MigratingTarget) { En_MigratingTarget(); return; }
+    if (s == S_WaitLocalPoolMigrationReserved) { En_WaitLocalPoolMigrationReserved(); return; }
+    if (s == S_WaitRemotePoolMigrationReserved) { En_WaitRemotePoolMigrationReserved(); return; }
+    if (s == S_NotMigrating) { En_NotMigrating(); return; }
     if (s == S_NotBackfilling) { En_NotBackfilling(); return; }
     if (s == S_NotRecovering) { En_NotRecovering(); return; }
     if (s == S_ReplicaActive) { En_ReplicaActive(); return; }
     if (s == S_RepRecovering) { En_RepRecovering(); return; }
     if (s == S_RepWaitBackfillReserved) { En_RepWaitBackfillReserved(); return; }
     if (s == S_RepWaitRecoveryReserved) { En_RepWaitRecoveryReserved(); return; }
+    if (s == S_RepWaitPoolMigrationReserved) { En_RepWaitPoolMigrationReserved(); return; }
     if (s == S_RepNotRecovering) { En_RepNotRecovering(); return; }
     if (s == S_Recovering) { En_Recovering(); return; }
     if (s == S_WaitRemoteRecoveryReserved) { En_WaitRemoteRecoveryReserved(); return; }
@@ -5039,12 +5788,18 @@ machine Pg {
     if (s == S_Backfilling) { Ex_Backfilling(); return; }
     if (s == S_WaitRemoteBackfillReserved) { Ex_WaitRemoteBackfillReserved(); return; }
     if (s == S_WaitLocalBackfillReserved) { Ex_WaitLocalBackfillReserved(); return; }
+    if (s == S_MigratingSource) { Ex_MigratingSource(); return; }
+    if (s == S_MigratingTarget) { Ex_MigratingTarget(); return; }
+    if (s == S_WaitLocalPoolMigrationReserved) { Ex_WaitLocalPoolMigrationReserved(); return; }
+    if (s == S_WaitRemotePoolMigrationReserved) { Ex_WaitRemotePoolMigrationReserved(); return; }
+    if (s == S_NotMigrating) { Ex_NotMigrating(); return; }
     if (s == S_NotBackfilling) { Ex_NotBackfilling(); return; }
     if (s == S_NotRecovering) { Ex_NotRecovering(); return; }
     if (s == S_ReplicaActive) { Ex_ReplicaActive(); return; }
     if (s == S_RepRecovering) { Ex_RepRecovering(); return; }
     if (s == S_RepWaitBackfillReserved) { Ex_RepWaitBackfillReserved(); return; }
     if (s == S_RepWaitRecoveryReserved) { Ex_RepWaitRecoveryReserved(); return; }
+    if (s == S_RepWaitPoolMigrationReserved) { Ex_RepWaitPoolMigrationReserved(); return; }
     if (s == S_RepNotRecovering) { Ex_RepNotRecovering(); return; }
     if (s == S_Recovering) { Ex_Recovering(); return; }
     if (s == S_WaitRemoteRecoveryReserved) { Ex_WaitRemoteRecoveryReserved(); return; }

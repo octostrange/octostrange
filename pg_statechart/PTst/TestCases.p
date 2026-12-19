@@ -1,4 +1,4 @@
-module System = { Main, Mon, Osd, Pg, Client, Env };
+module System = { Main, Mon, Osd, Finisher, Pg, Client, Env };
 
 test tcCrash2 [main=TestCrash]:
   assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased
@@ -220,3 +220,96 @@ test tcPgLeaseChaosAllFixed [main=TestPgLeaseChaosAllFixed]:
 test tcPgLeaseChaosMultiInterval [main=TestPgLeaseChaosMultiInterval]:
   assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased, LeaseSafety, ReplicaLeaseSafety, PriorLeaseSafety, PgLeaseAdvances
   in (union System, { TestPgLeaseChaosMultiInterval });
+
+// Mined open Ceph trackers on live main @ 270313dc217 (#84777, #77096, #77753, #84289, #81632)
+test tcPgT_84777_Main [main=TestPgT_84777_Main]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased
+  in (union System, { TestPgT_84777_Main });
+test tcPgT_84777_Fix [main=TestPgT_84777_Fix]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased
+  in (union System, { TestPgT_84777_Fix });
+test tcPgT_77096_Main [main=TestPgT_77096_Main]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased
+  in (union System, { TestPgT_77096_Main });
+test tcPgT_77096_Fix [main=TestPgT_77096_Fix]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased
+  in (union System, { TestPgT_77096_Fix });
+test tcPgT_77753_Main [main=TestPgT_77753_Main]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased
+  in (union System, { TestPgT_77753_Main });
+test tcPgT_77753_Fix [main=TestPgT_77753_Fix]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased
+  in (union System, { TestPgT_77753_Fix });
+test tcPgT_84289_Main [main=TestPgT_84289_Main]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased, LeaseSafety, ReplicaLeaseSafety, PriorLeaseSafety, PgLeaseAdvances
+  in (union System, { TestPgT_84289_Main });
+test tcPgT_84289_Fix [main=TestPgT_84289_Fix]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased, LeaseSafety, ReplicaLeaseSafety, PriorLeaseSafety, PgLeaseAdvances
+  in (union System, { TestPgT_84289_Fix });
+test tcPgT_81632_Main [main=TestPgT_81632_Main]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased
+  in (union System, { TestPgT_81632_Main });
+test tcPgT_81632_Fix [main=TestPgT_81632_Fix]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased
+  in (union System, { TestPgT_81632_Fix });
+
+// Brand-new live main @ 270313dc217 bugs (silent #44248 regression + pool migration bugs)
+test tcPgWaitLocalBfRbrRegrMain [main=TestPgWaitLocalBfRbrRegrMain]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased
+  in (union System, { TestPgWaitLocalBfRbrRegrMain });
+test tcPgWaitLocalBfRbrRegrFix [main=TestPgWaitLocalBfRbrRegrFix]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased
+  in (union System, { TestPgWaitLocalBfRbrRegrFix });
+test tcPgPmSourceDupDoMain [main=TestPgPmSourceDupDoMain]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased
+  in (union System, { TestPgPmSourceDupDoMain });
+test tcPgPmSourceDupDoFix [main=TestPgPmSourceDupDoFix]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased
+  in (union System, { TestPgPmSourceDupDoFix });
+test tcPgPmRepStaleGrantMain [main=TestPgPmRepStaleGrantMain]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased, SpaceReleased
+  in (union System, { TestPgPmRepStaleGrantMain });
+test tcPgPmRepStaleGrantFix [main=TestPgPmRepStaleGrantFix]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased, SpaceReleased
+  in (union System, { TestPgPmRepStaleGrantFix });
+test tcPgPmTargetStaleGrantMain [main=TestPgPmTargetStaleGrantMain]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased, SpaceReleased
+  in (union System, { TestPgPmTargetStaleGrantMain });
+test tcPgPmTargetStaleGrantFix [main=TestPgPmTargetStaleGrantFix]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased, SpaceReleased
+  in (union System, { TestPgPmTargetStaleGrantFix });
+test tcPgPmRetryStopLeakMain [main=TestPgPmRetryStopLeakMain]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased, SpaceReleased
+  in (union System, { TestPgPmRetryStopLeakMain });
+test tcPgPmRetryStopLeakFix [main=TestPgPmRetryStopLeakFix]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased, SpaceReleased
+  in (union System, { TestPgPmRetryStopLeakFix });
+test tcPgPmSuspendReqLeakMain [main=TestPgPmSuspendReqLeakMain]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased, SpaceReleased
+  in (union System, { TestPgPmSuspendReqLeakMain });
+test tcPgPmSuspendReqLeakFix [main=TestPgPmSuspendReqLeakFix]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased, SpaceReleased
+  in (union System, { TestPgPmSuspendReqLeakFix });
+test tcPgPmOnChangeSpaceLeakMain [main=TestPgPmOnChangeSpaceLeakMain]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased, SpaceReleased
+  in (union System, { TestPgPmOnChangeSpaceLeakMain });
+test tcPgPmOnChangeSpaceLeakFix [main=TestPgPmOnChangeSpaceLeakFix]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased, SpaceReleased
+  in (union System, { TestPgPmOnChangeSpaceLeakFix });
+test tcPgPmSuspendQueueLeakMain [main=TestPgPmSuspendQueueLeakMain]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased, SpaceReleased
+  in (union System, { TestPgPmSuspendQueueLeakMain });
+test tcPgPmSuspendQueueLeakFix [main=TestPgPmSuspendQueueLeakFix]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased, SpaceReleased
+  in (union System, { TestPgPmSuspendQueueLeakFix });
+
+// Unscripted choose(...) pool-migration + peering chaos
+test tcPgPmChaosTargetFixed [main=TestPgPmChaosTargetFixed]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased, SpaceReleased
+  in (union System, { TestPgPmChaosTargetFixed });
+test tcPgPmChaosSourceFixed [main=TestPgPmChaosSourceFixed]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased, SpaceReleased
+  in (union System, { TestPgPmChaosSourceFixed });
+test tcPgLeaseChaosZeroInitFixed [main=TestPgLeaseChaosZeroInitFixed]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased, LeaseSafety, ReplicaLeaseSafety, PriorLeaseSafety, PgLeaseAdvances
+  in (union System, { TestPgLeaseChaosZeroInitFixed });

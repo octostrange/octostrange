@@ -63,6 +63,26 @@ test tcRbdLockWaitRegHangMain [main=TestRbdLockWaitRegHangMain]:
 test tcRbdLockWaitRegHangFix [main=TestRbdLockWaitRegHangFix]:
   assert RbdLockSafety in (union System, { TestRbdLockWaitRegHangFix });
 
+test tcRbdLockRefreshReopenMain [main=TestRbdLockRefreshReopenMain]:
+  assert RbdLockSafety in (union System, { TestRbdLockRefreshReopenMain });
+test tcRbdLockRefreshReopenFix [main=TestRbdLockRefreshReopenFix]:
+  assert RbdLockSafety in (union System, { TestRbdLockRefreshReopenFix });
+
+test tcRbdLockPreReleaseUnlockMain [main=TestRbdLockPreReleaseUnlockMain]:
+  assert RbdLockSafety in (union System, { TestRbdLockPreReleaseUnlockMain });
+test tcRbdLockPreReleaseUnlockFix [main=TestRbdLockPreReleaseUnlockFix]:
+  assert RbdLockSafety in (union System, { TestRbdLockPreReleaseUnlockFix });
+
+test tcRbdLockPreAcquireCloseMain [main=TestRbdLockPreAcquireCloseMain]:
+  assert RbdLockSafety in (union System, { TestRbdLockPreAcquireCloseMain });
+test tcRbdLockPreAcquireCloseFix [main=TestRbdLockPreAcquireCloseFix]:
+  assert RbdLockSafety in (union System, { TestRbdLockPreAcquireCloseFix });
+
+test tcRbdLockFeatPrepDeadlockMain [main=TestRbdLockFeatPrepDeadlockMain]:
+  assert RbdLockSafety in (union System, { TestRbdLockFeatPrepDeadlockMain });
+test tcRbdLockFeatPrepDeadlockFix [main=TestRbdLockFeatPrepDeadlockFix]:
+  assert RbdLockSafety in (union System, { TestRbdLockFeatPrepDeadlockFix });
+
 test tcRbdLockAllFixedStress [main=TestRbdLockAllFixedStress]:
   assert RbdLockSafety in (union System, { TestRbdLockAllFixedStress });
 

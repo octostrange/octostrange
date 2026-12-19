@@ -120,6 +120,11 @@ type tClientState = (
   // Heap pointers for Journal & ObjectMap owned by ImageCtx
   journalPtr: int,
   objectMapPtr: int,
+  reopenedByRefresh: bool,
+
+  // ImageCtx::async_requests list (AsyncRequest::start_request / cancel_async_requests)
+  asyncRequestsCount: int,
+  asyncRequestsWaiters: seq[int],
 
   // One-shot fault injection triggers (set by test actions / chaos)
   failPostAcquireJournal: bool,
@@ -187,7 +192,9 @@ type tWorkerState = (
   intArg3: int,
   boolA: bool,
   boolB: bool,
-  boolC: bool
+  boolC: bool,
+  boolD: bool,
+  boolE: bool
 );
 
 // Lightweight concurrent thread/strand machine driven by PChecker scheduler
@@ -360,6 +367,10 @@ machine RbdLockCluster {
 
       journalPtr = 0,
       objectMapPtr = 0,
+      reopenedByRefresh = false,
+
+      asyncRequestsCount = 0,
+      asyncRequestsWaiters = emptyIntSeq,
 
       failPostAcquireJournal = false,
       failPreReleasePlugin = false,
@@ -393,7 +404,9 @@ machine RbdLockCluster {
       intArg3 = 0,
       boolA = false,
       boolB = false,
-      boolC = false
+      boolC = false,
+      boolD = false,
+      boolE = false
     );
   }
 
@@ -1106,6 +1119,25 @@ machine RbdLockCluster {
     }
   }
 
+  // @ceph-anchor src/librbd/ImageCtx.cc:cancel_async_requests
+  fun WakeAsyncReqWaiters(cid: int) {
+    var c: tClientState;
+    var ws: seq[int];
+    var i: int;
+    c = clients[cid];
+    if (c.asyncRequestsCount > 0 || sizeof(c.asyncRequestsWaiters) == 0) {
+      return;
+    }
+    ws = c.asyncRequestsWaiters;
+    c.asyncRequestsWaiters = default(seq[int]);
+    clients[cid] = c;
+    i = 0;
+    while (i < sizeof(ws)) {
+      WakeWorker(ws[i]);
+      i = i + 1;
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // ManagedLock State Machine Helpers
   // ---------------------------------------------------------------------------
@@ -1527,6 +1559,7 @@ machine RbdLockCluster {
     return (c.imgState != IS_OPEN && c.imgState != IS_CLOSED);
   }
 
+  // @ceph-anchor src/librbd/ImageState.cc:is_closed
   fun ImgStateIsClosed(c: tClientState): bool {
     var n: int;
     if (c.imgState == IS_CLOSED) {
@@ -1678,17 +1711,22 @@ machine RbdLockCluster {
   fun ImgStatePrepareLock(cid: int, onReadyWid: int): bool {
     var c: tClientState;
     var emptyWs: seq[int];
+    var isFeatReq: bool;
     c = clients[cid];
+    // Upstream ImageState.cc:632-635: immediately returns -ESHUTDOWN when is_closed() is true
+    // (including when ACTION_TYPE_CLOSE is queued behind an actively running ACTION_TYPE_REFRESH!).
     if (ImgStateIsClosed(c)) {
-      if (cfg.fixStateQueueDeadlock) {
-        // Under fix, caller receives -ESHUTDOWN without deadlocking
-        return false;
-      }
-      // Upstream PreAcquireRequest/PreReleaseRequest ignores r and continues; still don't hang on closed ImageState
       return false;
     }
-    if (cfg.fixStateQueueDeadlock && (c.imgShuttingDownLock || MlIsStateShutdown(c))) {
-      return false;
+    isFeatReq = (onReadyWid in workers) && (workers[onReadyWid].kind == WK_DISABLE_FEATURES);
+    if (isFeatReq) {
+      if (cfg.fixFeatPrepDeadlock && (c.imgShuttingDownLock || MlIsStateShutdown(c))) {
+        return false;
+      }
+    } else {
+      if (cfg.fixStateQueueDeadlock && (c.imgShuttingDownLock || MlIsStateShutdown(c))) {
+        return false;
+      }
     }
     ImgStateAppend(cid, (
       action = IA_LOCK,
@@ -1715,17 +1753,31 @@ machine RbdLockCluster {
     return ImgStateCompleteAction(cid, IS_OPEN, ERR_OK, deferSetSnapSync);
   }
 
-  // Under fixStateQueueDeadlock: when ImageState begins exclusive_lock->shut_down(),
-  // abort any queued IA_LOCK actions so PreAcquire/PreRelease never circularly deadlocks ImageState!
+  // Under fixStateQueueDeadlock / fixFeatPrepDeadlock: when ImageState begins exclusive_lock->shut_down()
+  // or cancel_async_requests(), abort queued IA_LOCK actions so PreAcquire/PreRelease/DisableFeatures
+  // never circularly deadlock ImageState!
   fun ImgStateAbortPendingLocks(cid: int) {
     var c: tClientState;
     var kept: seq[tImgActionEntry];
     var abortedWids: seq[int];
     var i: int;
+    var rwid: int;
+    var isFeat: bool;
+    var shouldAbort: bool;
     c = clients[cid];
     i = 0;
     while (i < sizeof(c.imgActions)) {
+      shouldAbort = false;
       if (i > 0 && c.imgActions[i].action == IA_LOCK) {
+        rwid = c.imgActions[i].onReadyWid;
+        isFeat = (rwid in workers) && (workers[rwid].kind == WK_DISABLE_FEATURES);
+        if (isFeat && cfg.fixFeatPrepDeadlock) {
+          shouldAbort = true;
+        } else if (!isFeat && cfg.fixStateQueueDeadlock) {
+          shouldAbort = true;
+        }
+      }
+      if (shouldAbort) {
         if (c.imgActions[i].onReadyWid != -1) {
           abortedWids += (sizeof(abortedWids), c.imgActions[i].onReadyWid);
         }
@@ -1824,12 +1876,14 @@ machine RbdLockCluster {
   // ---------------------------------------------------------------------------
 
   // @ceph-anchor src/librbd/exclusive_lock/PreAcquireRequest.cc:send_prepare_lock
+  // @ceph-anchor src/librbd/exclusive_lock/PreAcquireRequest.cc:handle_prepare_lock
   // @ceph-anchor src/librbd/managed_lock/AcquireRequest.cc:send_lock
   // @ceph-anchor src/librbd/managed_lock/BreakRequest.cc:handle_get_watchers
   // @ceph-anchor src/librbd/ExclusiveLock.cc:post_acquire_lock_handler
   // @ceph-anchor src/librbd/exclusive_lock/PostAcquireRequest.cc:send_open_journal
   // @ceph-anchor src/librbd/exclusive_lock/PostAcquireRequest.cc:apply
   // @ceph-anchor src/librbd/exclusive_lock/PostAcquireRequest.cc:revert
+  // @ceph-anchor src/librbd/exclusive_lock/PostAcquireRequest.cc:~PostAcquireRequest
   // @ceph-anchor src/librbd/ManagedLock.cc:handle_post_acquire_lock
   // @ceph-anchor src/librbd/ManagedLock.cc:revert_to_unlock_state
   fun StepMlPreAcquire(wid: int) {
@@ -1847,6 +1901,7 @@ machine RbdLockCluster {
     var jrnId: int;
     var targetSnap: int;
     var blocked: bool;
+    var wasClosed: bool;
 
     w = workers[wid];
     cid = w.cid;
@@ -1879,13 +1934,24 @@ machine RbdLockCluster {
         return;
       }
 
-      // PreAcquireRequest::send_prepare_lock()
+      // PreAcquireRequest::send_prepare_lock() + handle_prepare_lock()
+      wasClosed = ImgStateIsClosed(c);
       w = workers[wid];
       w.step = 1;
       workers[wid] = w;
       blocked = ImgStatePrepareLock(cid, wid);
       if (!blocked) {
-        if (cfg.fixStateQueueDeadlock) {
+        if (wasClosed) {
+          // ImageState::prepare_lock() returned -ESHUTDOWN (ACTION_TYPE_CLOSE queued behind active Refresh/SetSnap or CLOSING)!
+          // Upstream PreAcquireRequest.cc:59-64 ignores -ESHUTDOWN and proceeds into AcquireRequest -> PostAcquireRequest
+          // concurrently with the active RefreshRequest!
+          if (cfg.fixPreAcquireClose) {
+            w = workers[wid];
+            w.errCode = ERR_ERESTART;
+            w.step = 4;
+            workers[wid] = w;
+          }
+        } else if (cfg.fixStateQueueDeadlock) {
           w = workers[wid];
           w.errCode = ERR_ERESTART;
           w.step = 4;
@@ -2150,7 +2216,8 @@ machine RbdLockCluster {
     }
 
     if (w.step == 6) {
-      // PostAcquireRequest::send_open_journal() -> m_on_acquire (STATE_POST_ACQUIRING) + apply()
+      // PostAcquireRequest::send_open_journal() step 1 (PostAcquireRequest.cc:108):
+      // m_on_acquire->complete(0) sets STATE_POST_ACQUIRING (is_lock_owner() == true!) BEFORE apply()!
       if (!TryLockMl(wid, cid)) { return; }
       c = clients[cid];
       c.mlState = ML_POST_ACQUIRING;
@@ -2159,6 +2226,16 @@ machine RbdLockCluster {
 
       CheckSplitBrain(cid, "post_acquire");
 
+      // Yield between m_on_acquire (STATE_POST_ACQUIRING) and apply() (image_lock unique)
+      w = workers[wid];
+      w.step = 61;
+      workers[wid] = w;
+      ContinueWorker(wid);
+      return;
+    }
+
+    if (w.step == 61) {
+      // PostAcquireRequest::send_open_journal() step 2 + apply() (PostAcquireRequest.cc:111-136, 331-343)
       if (!TryLockImageUnique(wid, cid)) { return; }
       c = clients[cid];
       jrnId = 0;
@@ -2169,10 +2246,20 @@ machine RbdLockCluster {
       w.intArg2 = jrnId;
       workers[wid] = w;
 
-      // Defect 10B assertion check (PostAcquireRequest.cc:334-338)
+      // PostAcquireRequest.cc:334-338: ceph_assert(m_image_ctx.object_map == nullptr && m_image_ctx.journal == nullptr)
       if (c.objectMapPtr != 0 || c.journalPtr != 0) {
-        announce eRbdSpecAbort,
-          "pre_release_crash: PostAcquireRequest::apply ceph_assert(object_map==nullptr && journal==nullptr) SIGABRT";
+        if (c.reopenedByRefresh) {
+          if (!cfg.fixPreReleaseEarlyUnlock) {
+            announce eRbdSpecAbort,
+              "pre_release_early_unlock: PostAcquireRequest::apply ceph_assert(object_map==nullptr && journal==nullptr) SIGABRT (reopened by RefreshRequest after ~PreReleaseRequest)";
+          } else {
+            announce eRbdSpecAbort,
+              "pre_acquire_close_race: PostAcquireRequest::apply ceph_assert(object_map==nullptr && journal==nullptr) SIGABRT (reopened by concurrent RefreshRequest)";
+          }
+        } else {
+          announce eRbdSpecAbort,
+            "pre_release_crash: PostAcquireRequest::apply ceph_assert(object_map==nullptr && journal==nullptr) SIGABRT";
+        }
       }
 
       c.objectMapPtr = w.intArg;
@@ -2201,7 +2288,17 @@ machine RbdLockCluster {
     }
 
     if (w.step == 7) {
-      // PostAcquireRequest::handle_open_journal()
+      // PostAcquireRequest::handle_open_journal() -> send_allocate_journal_tag() touches m_journal!
+      w = workers[wid];
+      if (w.intArg2 != 0 && (w.intArg2 in heapFreed) && heapFreed[w.intArg2]) {
+        if (!cfg.fixPostAcquireRevert) {
+          announce eRbdSpecUaf,
+            "post_acquire_revert: PostAcquireRequest::handle_open_journal UAF on Journal freed by concurrent RefreshRequest";
+        } else {
+          announce eRbdSpecUaf,
+            "pre_acquire_close_race: PostAcquireRequest::handle_open_journal UAF on Journal freed by concurrent RefreshRequest";
+        }
+      }
       c = clients[cid];
       if (c.failPostAcquireJournal) {
         c.failPostAcquireJournal = false;
@@ -2265,7 +2362,12 @@ machine RbdLockCluster {
 
         HeapPut(objId, "post_acquire_revert_fix");
         HeapPut(jrnId, "post_acquire_revert_fix");
-        ImgStateHandlePrepareLockComplete(cid, false);
+        if (!cfg.fixPreReleaseEarlyUnlock) {
+          // Upstream ~PostAcquireRequest() (PostAcquireRequest.cc:47,52-55,361-365):
+          // calls handle_prepare_lock_complete() synchronously BEFORE async m_on_finish
+          // (ManagedLock::handle_post_acquire_lock) transitions ML_POST_ACQUIRING -> ML_RELEASING!
+          ImgStateHandlePrepareLockComplete(cid, false);
+        }
       }
 
       w = workers[wid];
@@ -2293,6 +2395,12 @@ machine RbdLockCluster {
       clients[cid] = c;
       workers[wid] = w;
       UnlockMl(wid, cid);
+
+      // Fixed Defect 14 (symmetric ~PostAcquireRequest() early unlock): complete ImageState::prepare_lock
+      // ONLY AFTER ManagedLock has transitioned out of ML_POST_ACQUIRING (is_lock_owner() == false)!
+      if (cfg.fixPostAcquireRevert && cfg.fixPreReleaseEarlyUnlock) {
+        ImgStateHandlePrepareLockComplete(cid, false);
+      }
 
       // OSD cls_lock::unlock executes immediately; async ReleaseRequest callback runs in step 11
       if (!osdBlocklisted[cid] && osdLockHeld && osdLockClient == cid && osdLockCookie == w.intArg3) {
@@ -2496,10 +2604,16 @@ machine RbdLockCluster {
     }
   }
 
+  // @ceph-anchor src/librbd/exclusive_lock/PreReleaseRequest.cc:send_cancel_op_requests
   // @ceph-anchor src/librbd/exclusive_lock/PreReleaseRequest.cc:send_set_require_lock
+  // @ceph-anchor src/librbd/exclusive_lock/PreReleaseRequest.cc:handle_set_require_lock
   // @ceph-anchor src/librbd/exclusive_lock/PreReleaseRequest.cc:send_prepare_lock
+  // @ceph-anchor src/librbd/exclusive_lock/PreReleaseRequest.cc:handle_prepare_lock
   // @ceph-anchor src/librbd/exclusive_lock/PreReleaseRequest.cc:handle_process_plugin_release_lock
   // @ceph-anchor src/librbd/exclusive_lock/PreReleaseRequest.cc:handle_invalidate_cache
+  // @ceph-anchor src/librbd/exclusive_lock/PreReleaseRequest.cc:send_close_journal
+  // @ceph-anchor src/librbd/exclusive_lock/PreReleaseRequest.cc:send_close_object_map
+  // @ceph-anchor src/librbd/exclusive_lock/PreReleaseRequest.cc:~PreReleaseRequest
   // @ceph-anchor src/librbd/exclusive_lock/ImageDispatch.cc:set_require_lock
   // @ceph-anchor src/librbd/io/RefreshImageDispatch.cc:flush
   // @ceph-anchor src/librbd/ManagedLock.cc:handle_release_lock
@@ -2514,6 +2628,7 @@ machine RbdLockCluster {
     var shuttingDown: bool;
     var fromUnlocked: bool;
     var blocked: bool;
+    var wasClosed: bool;
     var jrnId: int;
     var objId: int;
     var cookie: int;
@@ -2535,7 +2650,24 @@ machine RbdLockCluster {
         return;
       }
 
-      // PreReleaseRequest::send_set_require_lock()
+      // PreReleaseRequest::send_cancel_op_requests() -> ImageCtx::cancel_async_requests()
+      // (PreReleaseRequest.cc:67-75, ImageCtx.cc:783-799)
+      c = clients[cid];
+      if (c.asyncRequestsCount > 0) {
+        if (cfg.fixFeatPrepDeadlock) {
+          // Fixed: cancel queued ImageState::IA_LOCK from DisableFeatures/EnableFeatures on cancel_async_requests()
+          ImgStateAbortPendingLocks(cid);
+        }
+        c = clients[cid];
+        if (c.asyncRequestsCount > 0) {
+          c.asyncRequestsWaiters += (sizeof(c.asyncRequestsWaiters), wid);
+          clients[cid] = c;
+          BlockWorker(wid, LW_ASYNC_REQS, cid);
+          return;
+        }
+      }
+
+      // PreReleaseRequest::send_set_require_lock() + handle_set_require_lock()
       c = clients[cid];
       if (c.featExcl) {
         c.dispatchRequireLock = true;
@@ -2549,6 +2681,7 @@ machine RbdLockCluster {
           workers[wid] = w;
           blocked = ImgStateEnqueueRefresh(cid, wid);
           if (!blocked) {
+            // ImageState::refresh() returned -ESHUTDOWN; handle_set_require_lock() ignores it!
             ContinueWorker(wid);
           }
           return;
@@ -2575,15 +2708,76 @@ machine RbdLockCluster {
     }
 
     if (w.step == 2) {
-      // PreReleaseRequest::send_prepare_lock() (only when !shuttingDown)
+      // PreReleaseRequest::send_prepare_lock() + handle_prepare_lock(int r) (PreReleaseRequest.cc:147-168)
       if (!shuttingDown) {
-        w.step = 3;
+        c = clients[cid];
+        wasClosed = ImgStateIsClosed(c);
+        w.step = 25;
+        w.boolC = false; // tracks whether ImageState actually entered IS_PREPARING_LOCK
         workers[wid] = w;
         blocked = ImgStatePrepareLock(cid, wid);
         if (!blocked) {
+          if (wasClosed) {
+            // #81663 Assertion 1: ImageState::prepare_lock() returned -ESHUTDOWN while RefreshRequest is active
+            // ahead of queued CloseRequest! Upstream PreReleaseRequest.cc:163-168 IGNORES r == -ESHUTDOWN!
+            if (cfg.fixRefreshReopen) {
+              // Fixed: abort non-shutdown PreReleaseRequest with -ERESTART (NOT -ESHUTDOWN == -EBLOCKLISTED!)
+              // so ManagedLock stays STATE_LOCKED with journal/object_map intact until CloseRequest::shut_down()!
+              c = clients[cid];
+              c.dispatchRequireLock = false;
+              c.mlReleasingPreFailed = true;
+              clients[cid] = c;
+              w = workers[wid];
+              w.errCode = ERR_ERESTART;
+              w.step = 5;
+              workers[wid] = w;
+              ContinueWorker(wid);
+              return;
+            }
+          } else if (cfg.fixRefreshReopen && cfg.fixStateQueueDeadlock) {
+            // Shutting down exclusive lock: abort non-shutdown release cleanly with -ERESTART so ACTION_SHUT_DOWN runs
+            c = clients[cid];
+            c.dispatchRequireLock = false;
+            c.mlReleasingPreFailed = true;
+            clients[cid] = c;
+            w = workers[wid];
+            w.errCode = ERR_ERESTART;
+            w.step = 5;
+            workers[wid] = w;
+            ContinueWorker(wid);
+            return;
+          }
+          w = workers[wid];
+          w.step = 3;
+          workers[wid] = w;
           ContinueWorker(wid);
         }
         return;
+      }
+      w.step = 3;
+      workers[wid] = w;
+      ContinueWorker(wid);
+      return;
+    }
+
+    if (w.step == 25) {
+      // Returned from queued ImageState::prepare_lock()
+      if (w.errCode != ERR_OK) {
+        w.boolC = false;
+        if (cfg.fixRefreshReopen) {
+          c = clients[cid];
+          c.dispatchRequireLock = false;
+          c.mlReleasingPreFailed = true;
+          clients[cid] = c;
+          w.errCode = ERR_ERESTART;
+          w.step = 5;
+          workers[wid] = w;
+          ContinueWorker(wid);
+          return;
+        }
+        w.errCode = ERR_OK;
+      } else {
+        w.boolC = true;
       }
       w.step = 3;
       workers[wid] = w;
@@ -2644,20 +2838,62 @@ machine RbdLockCluster {
     }
 
     if (w.step == 4) {
-      // PreReleaseRequest::send_close_journal() & send_close_object_map()
+      // PreReleaseRequest::send_close_journal() (PreReleaseRequest.cc:278-296)
+      // Swaps m_image_ctx.journal = nullptr while ManagedLock::m_state is STILL ML_PRE_RELEASING (is_lock_owner()==true)!
       if (!TryLockImageUnique(wid, cid)) { return; }
       c = clients[cid];
       jrnId = c.journalPtr;
-      objId = c.objectMapPtr;
       c.journalPtr = 0;
-      c.objectMapPtr = 0;
       clients[cid] = c;
       UnlockImage(wid, cid);
 
-      HeapPut(jrnId, "pre_release_close_journal");
-      HeapPut(objId, "pre_release_close_object_map");
+      w = workers[wid];
+      w.intArg2 = jrnId;
+      w.step = 41;
+      workers[wid] = w;
+      ContinueWorker(wid);
+      return;
+    }
 
-      if (!shuttingDown) {
+    if (w.step == 41) {
+      // PreReleaseRequest::handle_close_journal() + send_close_object_map() (PreReleaseRequest.cc:299-333)
+      // Swaps m_image_ctx.object_map = nullptr while ManagedLock::m_state is STILL ML_PRE_RELEASING (is_lock_owner()==true)!
+      HeapPut(w.intArg2, "pre_release_close_journal");
+      w = workers[wid];
+      w.intArg2 = 0;
+      workers[wid] = w;
+
+      if (!TryLockImageUnique(wid, cid)) { return; }
+      c = clients[cid];
+      objId = c.objectMapPtr;
+      c.objectMapPtr = 0;
+      c.reopenedByRefresh = false;
+      clients[cid] = c;
+      UnlockImage(wid, cid);
+
+      w = workers[wid];
+      w.intArg = objId;
+      w.step = 42;
+      workers[wid] = w;
+      ContinueWorker(wid);
+      return;
+    }
+
+    if (w.step == 42) {
+      // PreReleaseRequest::handle_close_object_map() + ~PreReleaseRequest() + async m_on_finish
+      // (PreReleaseRequest.cc:51, 55-59, 336-360)
+      HeapPut(w.intArg, "pre_release_close_object_map");
+      w = workers[wid];
+      w.intArg = 0;
+      workers[wid] = w;
+
+      // Upstream Defect 14 (PreReleaseRequest.cc:51,55-59,357-360):
+      // ~PreReleaseRequest() calls handle_prepare_lock_complete() SYNCHRONOUSLY on `delete this`,
+      // BEFORE async m_on_finish (ManagedLock::handle_pre_release_lock) runs on op_work_queue to
+      // transition STATE_PRE_RELEASING -> STATE_RELEASING (so is_lock_owner() is still true)!
+      if (!cfg.fixPreReleaseEarlyUnlock && !shuttingDown && (w.boolC || !cfg.fixRefreshReopen)) {
+        w.boolC = false;
+        workers[wid] = w;
         ImgStateHandlePrepareLockComplete(cid, false);
       }
 
@@ -2671,7 +2907,10 @@ machine RbdLockCluster {
     if (w.step == 5) {
       // handle_pre_release_lock / handle_shutdown_pre_release + ReleaseRequest
       c = clients[cid];
-      if (!shuttingDown && c.mlReleasingPreFailed) {
+      if (!cfg.fixPreReleaseEarlyUnlock && !shuttingDown && c.mlReleasingPreFailed &&
+          (w.boolC || !cfg.fixRefreshReopen)) {
+        w.boolC = false;
+        workers[wid] = w;
         ImgStateHandlePrepareLockComplete(cid, false);
       }
 
@@ -2685,6 +2924,15 @@ machine RbdLockCluster {
       }
       clients[cid] = c;
       UnlockMl(wid, cid);
+
+      // Fixed Defect 14: complete ImageState::prepare_lock ONLY AFTER ManagedLock has left
+      // STATE_PRE_RELEASING (so is_lock_owner() == false) and AFTER unlocking m_lock!
+      w = workers[wid];
+      if (cfg.fixPreReleaseEarlyUnlock && !shuttingDown && w.boolC) {
+        w.boolC = false;
+        workers[wid] = w;
+        ImgStateHandlePrepareLockComplete(cid, false);
+      }
 
       // Upstream ManagedLock.cc:707 vs 801: non-shutdown skips ReleaseRequest on error (even -EBLOCKLISTED/-ENOENT,
       // which orphans the OSD lock behind a live watch -> peer livelock!); fixed path unlocks whenever transitioning to UNLOCKED!
@@ -4358,8 +4606,13 @@ machine RbdLockCluster {
   // ImageState Request Workers: Refresh, SetSnap, Close, DisableFeatures
   // ---------------------------------------------------------------------------
 
+  // @ceph-anchor src/librbd/image/RefreshRequest.cc:send_v2_init_exclusive_lock
+  // @ceph-anchor src/librbd/image/RefreshRequest.cc:send_v2_open_object_map
+  // @ceph-anchor src/librbd/image/RefreshRequest.cc:send_v2_open_journal
+  // @ceph-anchor src/librbd/image/RefreshRequest.cc:send_v2_block_writes
   // @ceph-anchor src/librbd/image/RefreshRequest.cc:apply
   // @ceph-anchor src/librbd/image/RefreshRequest.cc:send_v2_shut_down_exclusive_lock
+  // @ceph-anchor src/librbd/image/RefreshRequest.cc:handle_v2_close_journal
   fun StepImgRefresh(wid: int) {
     var w: tWorkerState;
     var cid: int;
@@ -4367,15 +4620,89 @@ machine RbdLockCluster {
     var needShutDown: bool;
     var jrnId: int;
     var objId: int;
+    var tmpId: int;
 
     w = workers[wid];
     cid = w.cid;
 
     if (w.step == 0) {
-      // Read OSD header features
+      // RefreshRequest::send_v2_get_mutable_metadata() (RefreshRequest.cc:354-466)
       w.boolA = osdFeatExcl;
       w.boolB = osdFeatObjMap;
       w.boolC = osdFeatJournal;
+      w.boolD = false; // m_blocked_writes
+      w.boolE = false; // m_exclusive_lock newly initialized
+      w.intArg = 0;    // m_object_map
+      w.intArg2 = 0;   // m_journal
+      w.step = 10;
+      workers[wid] = w;
+      ContinueWorker(wid);
+      return;
+    }
+
+    if (w.step == 10) {
+      // RefreshRequest::send_v2_init_exclusive_lock() (RefreshRequest.cc:890-928)
+      c = clients[cid];
+      if (w.boolA && c.snapId == 0 && !c.hasExclusiveLock) {
+        w.boolE = true;
+        // RefreshRequest.cc:926: skips open_object_map/open_journal, jumps to send_v2_apply()
+        w.step = 1;
+        workers[wid] = w;
+        ContinueWorker(wid);
+        return;
+      }
+      w.step = 11;
+      workers[wid] = w;
+      ContinueWorker(wid);
+      return;
+    }
+
+    if (w.step == 11) {
+      // RefreshRequest::send_v2_open_object_map() (RefreshRequest.cc:1037-1097)
+      // Checks m_image_ctx.object_map == nullptr && exclusive_lock->is_lock_owner() WITHOUT image_lock!
+      // #81663 Assertion 1 & PreAcquire(-ESHUTDOWN): reopens object_map while PreRelease is in ML_PRE_RELEASING
+      // or PostAcquire is in ML_POST_ACQUIRING!
+      c = clients[cid];
+      if (w.boolB && c.objectMapPtr == 0 && c.snapId == 0 &&
+          c.hasExclusiveLock && MlIsLockOwner(c)) {
+        objId = HeapAlloc("ObjectMap");
+        w.intArg = objId;
+      }
+      w.step = 12;
+      workers[wid] = w;
+      ContinueWorker(wid);
+      return;
+    }
+
+    if (w.step == 12) {
+      // RefreshRequest::send_v2_open_journal() (RefreshRequest.cc:931-992)
+      // Sibling of #81663: checks m_image_ctx.journal == nullptr && exclusive_lock->is_lock_owner()!
+      c = clients[cid];
+      if (w.boolC && c.journalPtr == 0 && c.snapId == 0 &&
+          c.hasExclusiveLock && MlIsLockOwner(c)) {
+        jrnId = HeapAlloc("Journal");
+        w.intArg2 = jrnId;
+      }
+      w.step = 13;
+      workers[wid] = w;
+      ContinueWorker(wid);
+      return;
+    }
+
+    if (w.step == 13) {
+      // RefreshRequest::send_v2_block_writes() (RefreshRequest.cc:995-1034)
+      if (!TryLockImageShared(wid, cid)) { return; }
+      c = clients[cid];
+      if (w.boolA && !w.boolC && c.journalPtr != 0) {
+        w = workers[wid];
+        w.boolD = true; // m_blocked_writes = true
+        workers[wid] = w;
+        c.writesBlocked = true;
+        clients[cid] = c;
+      }
+      UnlockImage(wid, cid);
+
+      w = workers[wid];
       w.step = 1;
       workers[wid] = w;
       ContinueWorker(wid);
@@ -4383,29 +4710,67 @@ machine RbdLockCluster {
     }
 
     if (w.step == 1) {
-      // RefreshRequest::apply() under owner_lock (unique) + image_lock (unique)
+      // RefreshRequest::apply() under owner_lock (unique) + image_lock (unique) (RefreshRequest.cc:1321-1473)
       if (!TryLockOwnerUnique(wid, cid)) { return; }
       if (!TryLockImageUnique(wid, cid)) { return; }
       c = clients[cid];
+      w = workers[wid];
       c.featExcl = w.boolA;
       c.featObjMap = w.boolB;
       c.featJournal = w.boolC;
 
       needShutDown = false;
-      jrnId = 0;
-      objId = 0;
+      jrnId = w.intArg2;
+      objId = w.intArg;
 
       if (c.hasExclusiveLock && !c.featExcl) {
         // Exclusive lock feature dynamically disabled -> send_v2_shut_down_exclusive_lock
         needShutDown = true;
       } else {
-        if (!c.featJournal && c.journalPtr != 0) {
-          jrnId = c.journalPtr;
-          c.journalPtr = 0;
+        if (w.boolE && !c.hasExclusiveLock) {
+          // RefreshRequest.cc:1454-1457: dynamically enable exclusive lock (starts ML_UNLOCKED)
+          c.hasExclusiveLock = true;
+          c.mlState = ML_UNLOCKED;
+          c.mlPostNextState = ML_UNLOCKED;
+          c.mlCookie = 0;
+          c.mlNewCookie = 0;
+          c.mlActions = default(seq[tMlActionEntry]);
+          c.mlPeerRetVal = ERR_OK;
+          c.mlReleasingPreFailed = false;
+          c.mlRevertingPostAcquire = false;
+          nextDispatchGen = nextDispatchGen + 1;
+          c.dispatchAllocated = true;
+          c.dispatchFreed = false;
+          c.dispatchGen = nextDispatchGen;
+          c.dispatchRequireLock = true;
+          c.dispatchOnDispatches = default(seq[int]);
         }
-        if (!c.featObjMap && c.objectMapPtr != 0) {
+
+        // RefreshRequest.cc:1458-1466: std::swap(m_journal, m_image_ctx.journal)
+        if (!c.featJournal) {
+          tmpId = jrnId;
+          jrnId = c.journalPtr;
+          c.journalPtr = tmpId;
+        } else if (jrnId != 0) {
+          if (!MlIsLockOwner(c) || c.mlState == ML_PRE_RELEASING ||
+              c.mlState == ML_POST_ACQUIRING || c.journalPtr != 0) {
+            c.reopenedByRefresh = true;
+          }
+          tmpId = jrnId;
+          jrnId = c.journalPtr;
+          c.journalPtr = tmpId;
+        }
+
+        // RefreshRequest.cc:1467-1471: std::swap(m_object_map, m_image_ctx.object_map)
+        if (!c.featObjMap || objId != 0) {
+          if (objId != 0 &&
+              (!MlIsLockOwner(c) || c.mlState == ML_PRE_RELEASING ||
+               c.mlState == ML_POST_ACQUIRING || c.objectMapPtr != 0)) {
+            c.reopenedByRefresh = true;
+          }
+          tmpId = objId;
           objId = c.objectMapPtr;
-          c.objectMapPtr = 0;
+          c.objectMapPtr = tmpId;
         }
       }
 
@@ -4455,9 +4820,43 @@ machine RbdLockCluster {
     }
 
     if (w.step == 3) {
-      // RefreshRequest::send_v2_close_journal() & send_v2_close_object_map()
-      HeapPut(w.intArg2, "post_acquire_revert: refresh_close_journal");
-      HeapPut(w.intArg, "post_acquire_revert: refresh_close_object_map");
+      // RefreshRequest::send_v2_close_journal() -> handle_v2_close_journal() &
+      // send_v2_close_object_map() & ~RefreshRequest() (RefreshRequest.cc:51-58, 1191-1262)
+      if (w.intArg2 != 0) {
+        HeapPut(w.intArg2, "post_acquire_revert: refresh_close_journal");
+        w.intArg2 = 0;
+        if (!w.boolD) {
+          // RefreshRequest.cc:1222: ceph_assert(m_blocked_writes)!
+          if (!cfg.fixPreAcquireClose) {
+            announce eRbdSpecAbort,
+              "pre_acquire_close_race: RefreshRequest::handle_v2_close_journal ceph_assert(m_blocked_writes) SIGABRT";
+          } else {
+            announce eRbdSpecAbort,
+              "refresh_reopen_close_abort: RefreshRequest::handle_v2_close_journal ceph_assert(m_blocked_writes) SIGABRT";
+          }
+        }
+        w.boolD = false;
+        c = clients[cid];
+        c.writesBlocked = false;
+        clients[cid] = c;
+      }
+      if (w.intArg != 0) {
+        HeapPut(w.intArg, "post_acquire_revert: refresh_close_object_map");
+        w.intArg = 0;
+      }
+      // ~RefreshRequest() (RefreshRequest.cc:57): ceph_assert(!m_blocked_writes)!
+      if (w.boolD) {
+        if (!cfg.fixPostAcquireRevert) {
+          announce eRbdSpecAbort,
+            "post_acquire_revert: ~RefreshRequest ceph_assert(!m_blocked_writes) SIGABRT (journal cleared concurrently)";
+        } else if (!cfg.fixPreAcquireClose) {
+          announce eRbdSpecAbort,
+            "pre_acquire_close_race: ~RefreshRequest ceph_assert(!m_blocked_writes) SIGABRT (journal cleared concurrently)";
+        } else {
+          announce eRbdSpecAbort,
+            "refresh_reopen_close_abort: ~RefreshRequest ceph_assert(!m_blocked_writes) SIGABRT (journal closed concurrently)";
+        }
+      }
 
       c = clients[cid];
       c.lastRefresh = w.intArg3;
@@ -4499,7 +4898,7 @@ machine RbdLockCluster {
       if (w.intArg != 0 && c.hasExclusiveLock) {
         if (!TryLockMl(wid, cid)) { return; }
         c = clients[cid];
-        if (cfg.fixStateQueueDeadlock) {
+        if (cfg.fixStateQueueDeadlock || cfg.fixFeatPrepDeadlock) {
           c.imgShuttingDownLock = true;
           clients[cid] = c;
           ImgStateAbortPendingLocks(cid);
@@ -4523,6 +4922,24 @@ machine RbdLockCluster {
       c.imgShuttingDownLock = false;
       c.snapId = w.intArg;
       c.writesBlocked = false;
+      // SetSnapRequest::send_init_exclusive_lock() / apply() when switching back to CEPH_NOSNAP
+      if (w.intArg == 0 && c.featExcl && !c.hasExclusiveLock) {
+        c.hasExclusiveLock = true;
+        c.mlState = ML_UNLOCKED;
+        c.mlPostNextState = ML_UNLOCKED;
+        c.mlCookie = 0;
+        c.mlNewCookie = 0;
+        c.mlActions = default(seq[tMlActionEntry]);
+        c.mlPeerRetVal = ERR_OK;
+        c.mlReleasingPreFailed = false;
+        c.mlRevertingPostAcquire = false;
+        nextDispatchGen = nextDispatchGen + 1;
+        c.dispatchAllocated = true;
+        c.dispatchFreed = false;
+        c.dispatchGen = nextDispatchGen;
+        c.dispatchRequireLock = true;
+        c.dispatchOnDispatches = default(seq[int]);
+      }
       clients[cid] = c;
       ImgStateCompleteAction(cid, IS_OPEN, ERR_OK, false);
       FinishWorker(wid);
@@ -4540,6 +4957,7 @@ machine RbdLockCluster {
     var cid: int;
     var c: tClientState;
     var nw: tWorkerState;
+    var snapObjId: int;
 
     w = workers[wid];
     cid = w.cid;
@@ -4558,16 +4976,26 @@ machine RbdLockCluster {
     if (w.step == 1) {
       // CloseRequest::send_shut_down_exclusive_lock() (CloseRequest.cc:127-152)
       if (!TryLockOwnerUnique(wid, cid)) { return; }
+      if (!TryLockImageUnique(wid, cid)) { return; }
       c = clients[cid];
       w = workers[wid];
       w.boolA = c.hasExclusiveLock;
+      snapObjId = 0;
+      if (!c.hasExclusiveLock && c.objectMapPtr != 0) {
+        // CloseRequest.cc:134-137: snapshot object map cleanup when exclusive_lock == nullptr
+        snapObjId = c.objectMapPtr;
+        c.objectMapPtr = 0;
+        clients[cid] = c;
+      }
       workers[wid] = w;
+      UnlockImage(wid, cid);
       UnlockOwner(wid, cid);
+      HeapPut(snapObjId, "close_snapshot_object_map");
 
       if (w.boolA) {
         if (!TryLockMl(wid, cid)) { return; }
         c = clients[cid];
-        if (cfg.fixStateQueueDeadlock) {
+        if (cfg.fixStateQueueDeadlock || cfg.fixFeatPrepDeadlock) {
           c.imgShuttingDownLock = true;
           clients[cid] = c;
           ImgStateAbortPendingLocks(cid);
@@ -4597,10 +5025,23 @@ machine RbdLockCluster {
       if (!TryLockOwnerShared(wid, cid)) { return; }
       if (!TryLockImageShared(wid, cid)) { return; }
       c = clients[cid];
-      // Defect 10A: CloseRequest.cc:165-166 ceph_assert(journal==nullptr && object_map==nullptr)!
+      // CloseRequest.cc:165-166: ceph_assert(m_image_ctx->journal == nullptr && m_image_ctx->object_map == nullptr)!
       if (c.journalPtr != 0 || c.objectMapPtr != 0) {
-        announce eRbdSpecAbort,
-          "pre_release_crash: CloseRequest ceph_assert(journal==nullptr && object_map==nullptr) SIGABRT";
+        if (c.reopenedByRefresh) {
+          if (!cfg.fixPreReleaseEarlyUnlock) {
+            announce eRbdSpecAbort,
+              "pre_release_early_unlock: CloseRequest.cc:165-166 ceph_assert(journal==nullptr && object_map==nullptr) SIGABRT";
+          } else if (!cfg.fixPreAcquireClose) {
+            announce eRbdSpecAbort,
+              "pre_acquire_close_race: CloseRequest.cc:165-166 ceph_assert(journal==nullptr && object_map==nullptr) SIGABRT";
+          } else {
+            announce eRbdSpecAbort,
+              "refresh_reopen_close_abort: CloseRequest.cc:165-166 ceph_assert(journal==nullptr && object_map==nullptr) SIGABRT";
+          }
+        } else {
+          announce eRbdSpecAbort,
+            "pre_release_crash: CloseRequest ceph_assert(journal==nullptr && object_map==nullptr) SIGABRT";
+        }
       }
       UnlockImage(wid, cid);
       UnlockOwner(wid, cid);
@@ -4675,7 +5116,10 @@ machine RbdLockCluster {
     }
   }
 
+  // @ceph-anchor src/librbd/operation/DisableFeaturesRequest.cc:send_prepare_lock
+  // @ceph-anchor src/librbd/operation/DisableFeaturesRequest.cc:send_acquire_exclusive_lock
   // @ceph-anchor src/librbd/operation/DisableFeaturesRequest.cc:handle_set_features
+  // @ceph-anchor src/librbd/operation/DisableFeaturesRequest.cc:send_release_exclusive_lock
   fun StepDisableFeatures(wid: int) {
     var w: tWorkerState;
     var cid: int;
@@ -4683,14 +5127,186 @@ machine RbdLockCluster {
     var retryW: tWorkerState;
     var i: int;
     var c: tClientState;
+    var blocked: bool;
 
     w = workers[wid];
     cid = w.cid;
 
     if (w.step == 0) {
+      c = clients[cid];
+      if (c.imageCtxFreed || ImgStateIsClosed(c)) {
+        FinishWorker(wid);
+        return;
+      }
       reqObjId = HeapAlloc("DisableFeaturesRequest");
+      // AsyncRequest::start_request() registers in m_image_ctx.async_requests (AsyncRequest.cc:48)
+      c.asyncRequestsCount = c.asyncRequestsCount + 1;
+      clients[cid] = c;
+
       w.intArg = reqObjId;
-      w.boolC = true; // m_features_mask includes RBD_FEATURE_JOURNALING
+      w.intArg2 = 1;   // registered in async_requests
+      w.boolC = true;  // m_features_mask includes RBD_FEATURE_JOURNALING
+      w.boolD = false; // m_acquired_lock
+      w.boolE = false; // hasPreparedLock
+      w.step = 10;
+      workers[wid] = w;
+
+      // DisableFeaturesRequest::send_prepare_lock() (DisableFeaturesRequest.cc:66-75)
+      blocked = ImgStatePrepareLock(cid, wid);
+      if (!blocked) {
+        w = workers[wid];
+        w.errCode = ERR_ESHUTDOWN;
+        w.step = 99;
+        workers[wid] = w;
+        ContinueWorker(wid);
+      }
+      return;
+    }
+
+    if (w.step == 10) {
+      // DisableFeaturesRequest::handle_prepare_lock() (DisableFeaturesRequest.cc:78-90)
+      if (w.errCode != ERR_OK) {
+        w.step = 99;
+        workers[wid] = w;
+        ContinueWorker(wid);
+        return;
+      }
+      w.boolE = true; // ImageState is now IS_PREPARING_LOCK!
+      w.step = 11;
+      workers[wid] = w;
+      ContinueWorker(wid);
+      return;
+    }
+
+    if (w.step == 11) {
+      // DisableFeaturesRequest::send_acquire_exclusive_lock() (DisableFeaturesRequest.cc:132-155)
+      if (!TryLockOwnerShared(wid, cid)) { return; }
+      c = clients[cid];
+      if (c.hasExclusiveLock && !MlIsLockOwner(c) && !MlIsStateShutdown(c)) {
+        if (cfg.fixFeatPrepDeadlock) {
+          // Fixed: release IS_PREPARING_LOCK AND leave async_requests BEFORE calling acquire_lock()
+          // so PreAcquireRequest::prepare_lock() and any preceding PreReleaseRequest::send_cancel_op_requests()
+          // cannot deadlock against DisableFeaturesRequest!
+          w = workers[wid];
+          w.boolD = true;
+          w.boolE = false;
+          w.step = 115;
+          if (w.intArg2 == 1) {
+            w.intArg2 = 0;
+            if (c.asyncRequestsCount > 0) { c.asyncRequestsCount = c.asyncRequestsCount - 1; }
+            clients[cid] = c;
+          }
+          workers[wid] = w;
+          UnlockOwner(wid, cid);
+          WakeAsyncReqWaiters(cid);
+          ImgStateHandlePrepareLockComplete(cid, false);
+          ContinueWorker(wid);
+          return;
+        }
+        // Upstream DisableFeaturesRequest.cc:141-150: calls acquire_lock() WHILE holding IS_PREPARING_LOCK
+        // and WHILE registered in m_image_ctx.async_requests!
+        if (!TryLockMl(wid, cid)) { return; }
+        c = clients[cid];
+        if (!c.hasExclusiveLock || MlIsLockOwner(c) || MlIsStateShutdown(c)) {
+          UnlockMl(wid, cid);
+          UnlockOwner(wid, cid);
+          w = workers[wid];
+          w.step = 1;
+          workers[wid] = w;
+          ContinueWorker(wid);
+          return;
+        }
+        w = workers[wid];
+        w.boolD = true;
+        w.step = 12;
+        workers[wid] = w;
+        BlockWorker(wid, LW_ML_ACTION, cid);
+        MlExecuteAction(cid, MLA_ACQUIRE_LOCK, wid);
+        UnlockMl(wid, cid);
+        UnlockOwner(wid, cid);
+        return;
+      }
+      UnlockOwner(wid, cid);
+      w = workers[wid];
+      w.step = 1;
+      workers[wid] = w;
+      ContinueWorker(wid);
+      return;
+    }
+
+    if (w.step == 115) {
+      // Fixed acquire_lock() after releasing IS_PREPARING_LOCK and async_requests
+      if (!TryLockMl(wid, cid)) { return; }
+      c = clients[cid];
+      if (c.imageCtxFreed || !c.hasExclusiveLock || MlIsStateShutdown(c)) {
+        UnlockMl(wid, cid);
+        w = workers[wid];
+        w.boolD = false;
+        w.step = 99;
+        workers[wid] = w;
+        ContinueWorker(wid);
+        return;
+      }
+      if (c.mlState == ML_LOCKED && sizeof(c.mlActions) == 0) {
+        UnlockMl(wid, cid);
+        w = workers[wid];
+        w.boolD = false;
+        w.errCode = ERR_OK;
+        w.step = 12;
+        workers[wid] = w;
+        ContinueWorker(wid);
+        return;
+      }
+      w = workers[wid];
+      w.step = 12;
+      workers[wid] = w;
+      BlockWorker(wid, LW_ML_ACTION, cid);
+      MlExecuteAction(cid, MLA_ACQUIRE_LOCK, wid);
+      UnlockMl(wid, cid);
+      return;
+    }
+
+    if (w.step == 12) {
+      // handle_acquire_exclusive_lock()
+      if (w.errCode != ERR_OK) {
+        w.boolD = false;
+        w.step = 99;
+        workers[wid] = w;
+        ContinueWorker(wid);
+        return;
+      }
+      if (cfg.fixFeatPrepDeadlock && !w.boolE) {
+        w.step = 13;
+        workers[wid] = w;
+        blocked = ImgStatePrepareLock(cid, wid);
+        if (!blocked) {
+          w = workers[wid];
+          w.step = 98;
+          workers[wid] = w;
+          ContinueWorker(wid);
+        }
+        return;
+      }
+      w.step = 1;
+      workers[wid] = w;
+      ContinueWorker(wid);
+      return;
+    }
+
+    if (w.step == 13) {
+      if (w.errCode != ERR_OK) {
+        w.step = 98;
+        workers[wid] = w;
+        ContinueWorker(wid);
+        return;
+      }
+      w.boolE = true;
+      if (w.intArg2 == 0) {
+        w.intArg2 = 1;
+        c = clients[cid];
+        c.asyncRequestsCount = c.asyncRequestsCount + 1;
+        clients[cid] = c;
+      }
       w.step = 1;
       workers[wid] = w;
       ContinueWorker(wid);
@@ -4704,13 +5320,30 @@ machine RbdLockCluster {
         // Older OSD returned -EINVAL because mask includes RBD_FEATURE_JOURNALING -> retry with reduced mask
         retryW = DefaultWorker(WK_DISABLE_FEATURES_RETRY, cid);
         retryW.intArg = reqObjId;
+        retryW.intArg2 = w.intArg2;
         retryW.boolA = w.boolA; // disableExcl
         retryW.boolB = w.boolB; // disableObjMap
+        retryW.boolD = w.boolD; // m_acquired_lock
+        retryW.boolE = w.boolE; // hasPreparedLock
+        if (!cfg.fixWaitRegAndCoalesce) {
+          retryW.intArg2 = 0; // parent already tears down async_requests/prepare_lock on fallthrough
+          retryW.boolD = false;
+          retryW.boolE = false;
+        }
         SpawnWorker(retryW);
 
         if (!cfg.fixWaitRegAndCoalesce) {
           // Upstream DisableFeaturesRequest.cc:532-539: MISSING `return nullptr;`!
           // Falls through into `if (*result < 0) return handle_finish(*result);` -> deletes `this`!
+          if (w.boolE) {
+            ImgStateHandlePrepareLockComplete(cid, false);
+          }
+          if (w.intArg2 == 1) {
+            c = clients[cid];
+            if (c.asyncRequestsCount > 0) { c.asyncRequestsCount = c.asyncRequestsCount - 1; }
+            clients[cid] = c;
+            WakeAsyncReqWaiters(cid);
+          }
           HeapPut(reqObjId, "disable_features_missing_return");
         }
         FinishWorker(wid);
@@ -4718,7 +5351,11 @@ machine RbdLockCluster {
       }
 
       // Normal OSD success: disable requested features and send HeaderUpdatePayload
-      if (w.boolA) { osdFeatExcl = false; }
+      if (w.boolA) {
+        osdFeatExcl = false;
+        osdFeatObjMap = false;
+        osdFeatJournal = false;
+      }
       if (w.boolB) { osdFeatObjMap = false; osdFeatJournal = false; }
       i = 0;
       while (i < cfg.numClients) {
@@ -4729,7 +5366,72 @@ machine RbdLockCluster {
         }
         i = i + 1;
       }
-      HeapPut(reqObjId, "disable_features_finish");
+      w.step = 98;
+      workers[wid] = w;
+      ContinueWorker(wid);
+      return;
+    }
+
+    if (w.step == 98) {
+      // DisableFeaturesRequest::send_release_exclusive_lock() (DisableFeaturesRequest.cc:611-631)
+      if (w.boolD) {
+        w.boolD = false;
+        if (cfg.fixFeatPrepDeadlock) {
+          // Fixed: leave async_requests AND release IS_PREPARING_LOCK BEFORE calling release_lock(),
+          // avoiding self-deadlock on cancel_async_requests() and prepare_lock()!
+          if (w.boolE) {
+            w.boolE = false;
+            workers[wid] = w;
+            ImgStateHandlePrepareLockComplete(cid, false);
+          }
+          if (w.intArg2 == 1) {
+            w = workers[wid];
+            w.intArg2 = 0;
+            workers[wid] = w;
+            c = clients[cid];
+            if (c.asyncRequestsCount > 0) { c.asyncRequestsCount = c.asyncRequestsCount - 1; }
+            clients[cid] = c;
+            WakeAsyncReqWaiters(cid);
+          }
+        }
+        if (!TryLockMl(wid, cid)) { return; }
+        c = clients[cid];
+        if (!c.imageCtxFreed && c.hasExclusiveLock && !MlIsStateShutdown(c) &&
+            !(c.mlState == ML_UNLOCKED && sizeof(c.mlActions) == 0)) {
+          w = workers[wid];
+          w.step = 99;
+          workers[wid] = w;
+          BlockWorker(wid, LW_ML_ACTION, cid);
+          MlExecuteAction(cid, MLA_RELEASE_LOCK, wid);
+          UnlockMl(wid, cid);
+          return;
+        }
+        UnlockMl(wid, cid);
+      }
+      w = workers[wid];
+      w.step = 99;
+      workers[wid] = w;
+      ContinueWorker(wid);
+      return;
+    }
+
+    if (w.step == 99) {
+      // DisableFeaturesRequest::handle_finish() + AsyncRequest::finish_request()
+      if (w.boolE) {
+        w.boolE = false;
+        workers[wid] = w;
+        ImgStateHandlePrepareLockComplete(cid, false);
+      }
+      w = workers[wid];
+      if (w.intArg2 == 1) {
+        w.intArg2 = 0;
+        workers[wid] = w;
+        c = clients[cid];
+        if (c.asyncRequestsCount > 0) { c.asyncRequestsCount = c.asyncRequestsCount - 1; }
+        clients[cid] = c;
+        WakeAsyncReqWaiters(cid);
+      }
+      HeapPut(w.intArg, "disable_features_finish");
       FinishWorker(wid);
       return;
     }
@@ -4737,34 +5439,104 @@ machine RbdLockCluster {
 
   fun StepDisableFeaturesRetry(wid: int) {
     var w: tWorkerState;
+    var cid: int;
     var reqObjId: int;
     var i: int;
     var c: tClientState;
 
     w = workers[wid];
+    cid = w.cid;
     reqObjId = w.intArg;
 
-    // Async RADOS completion invokes DisableFeaturesRequest::handle_set_features(this)!
-    if (!(reqObjId in heapFreed) || heapFreed[reqObjId]) {
-      announce eRbdSpecUaf,
-        "wait_reg_hang: DisableFeaturesRequest::handle_set_features missing return nullptr caused UAF";
-      FinishWorker(wid);
+    if (w.step == 0) {
+      // Async RADOS completion invokes DisableFeaturesRequest::handle_set_features(this)!
+      if (!(reqObjId in heapFreed) || heapFreed[reqObjId]) {
+        announce eRbdSpecUaf,
+          "wait_reg_hang: DisableFeaturesRequest::handle_set_features missing return nullptr caused UAF";
+        FinishWorker(wid);
+        return;
+      }
+
+      if (w.boolA) {
+        osdFeatExcl = false;
+        osdFeatObjMap = false;
+        osdFeatJournal = false;
+      }
+      if (w.boolB) { osdFeatObjMap = false; osdFeatJournal = false; }
+      i = 0;
+      while (i < cfg.numClients) {
+        if (i in clients) {
+          c = clients[i];
+          c.refreshSeq = c.refreshSeq + 1;
+          clients[i] = c;
+        }
+        i = i + 1;
+      }
+      w.step = 1;
+      workers[wid] = w;
+      ContinueWorker(wid);
       return;
     }
 
-    if (w.boolA) { osdFeatExcl = false; }
-    if (w.boolB) { osdFeatObjMap = false; osdFeatJournal = false; }
-    i = 0;
-    while (i < cfg.numClients) {
-      if (i in clients) {
-        c = clients[i];
-        c.refreshSeq = c.refreshSeq + 1;
-        clients[i] = c;
+    if (w.step == 1) {
+      if (w.boolD) {
+        w.boolD = false;
+        if (cfg.fixFeatPrepDeadlock) {
+          if (w.boolE) {
+            w.boolE = false;
+            workers[wid] = w;
+            ImgStateHandlePrepareLockComplete(cid, false);
+          }
+          if (w.intArg2 == 1) {
+            w = workers[wid];
+            w.intArg2 = 0;
+            workers[wid] = w;
+            c = clients[cid];
+            if (c.asyncRequestsCount > 0) { c.asyncRequestsCount = c.asyncRequestsCount - 1; }
+            clients[cid] = c;
+            WakeAsyncReqWaiters(cid);
+          }
+        }
+        if (!TryLockMl(wid, cid)) { return; }
+        c = clients[cid];
+        if (!c.imageCtxFreed && c.hasExclusiveLock && !MlIsStateShutdown(c) &&
+            !(c.mlState == ML_UNLOCKED && sizeof(c.mlActions) == 0)) {
+          w = workers[wid];
+          w.step = 2;
+          workers[wid] = w;
+          BlockWorker(wid, LW_ML_ACTION, cid);
+          MlExecuteAction(cid, MLA_RELEASE_LOCK, wid);
+          UnlockMl(wid, cid);
+          return;
+        }
+        UnlockMl(wid, cid);
       }
-      i = i + 1;
+      w = workers[wid];
+      w.step = 2;
+      workers[wid] = w;
+      ContinueWorker(wid);
+      return;
     }
-    HeapPut(reqObjId, "disable_features_retry_finish");
-    FinishWorker(wid);
+
+    if (w.step == 2) {
+      if (w.boolE) {
+        w.boolE = false;
+        workers[wid] = w;
+        ImgStateHandlePrepareLockComplete(cid, false);
+      }
+      w = workers[wid];
+      if (w.intArg2 == 1) {
+        w.intArg2 = 0;
+        workers[wid] = w;
+        c = clients[cid];
+        if (c.asyncRequestsCount > 0) { c.asyncRequestsCount = c.asyncRequestsCount - 1; }
+        clients[cid] = c;
+        WakeAsyncReqWaiters(cid);
+      }
+      HeapPut(reqObjId, "disable_features_retry_finish");
+      FinishWorker(wid);
+      return;
+    }
   }
 
   // External / peer BreakRequest (tests Defect 6 stale cookie & Defect 7A break during rewatch)
@@ -5159,11 +5931,24 @@ machine RbdLockCluster {
               "rewatch_drop: quiescent STATE_LOCKED owner has stale OSD lock cookie != watch_handle";
           }
         }
-        // 2. Leaked Journal / ObjectMap when unlocked or closed (Defect 10)
+        // 2. Leaked Journal / ObjectMap when unlocked or closed (Defect 10, #81663 Assertion 1 & Defect 14)
         if (c.mlState == ML_UNLOCKED || c.mlState == ML_SHUTDOWN || c.imgState == IS_CLOSED) {
           if (c.journalPtr != 0 || c.objectMapPtr != 0) {
-            announce eRbdSpecAbort,
-              "pre_release_crash: leaked journal/object_map while lock unlocked/shutdown";
+            if (c.reopenedByRefresh) {
+              if (!cfg.fixPreReleaseEarlyUnlock) {
+                announce eRbdSpecAbort,
+                  "pre_release_early_unlock: leaked journal/object_map reopened by RefreshRequest after ~PreReleaseRequest";
+              } else if (!cfg.fixPreAcquireClose) {
+                announce eRbdSpecAbort,
+                  "pre_acquire_close_race: leaked journal/object_map reopened by RefreshRequest while lock unlocked/shutdown";
+              } else {
+                announce eRbdSpecAbort,
+                  "refresh_reopen_close_abort: leaked journal/object_map reopened by RefreshRequest while lock unlocked/shutdown";
+              }
+            } else {
+              announce eRbdSpecAbort,
+                "pre_release_crash: leaked journal/object_map while lock unlocked/shutdown";
+            }
           }
         }
         // 3. Pending AIO notifies after ImageWatcher destroyed (Defect 11)
@@ -5201,6 +5986,9 @@ machine RbdLockCluster {
     var hasWaitLock: bool;
     var hasImgWaitMl: bool;
     var hasMlWaitImg: bool;
+    var hasFeatWaitImg: bool;
+    var hasFeatWaitMl: bool;
+    var hasMlWaitAsyncReqs: bool;
 
     if (!phaseActive) {
       return;
@@ -5227,6 +6015,9 @@ machine RbdLockCluster {
     hasWaitLock = false;
     hasImgWaitMl = false;
     hasMlWaitImg = false;
+    hasFeatWaitImg = false;
+    hasFeatWaitMl = false;
+    hasMlWaitAsyncReqs = false;
 
     wks = keys(workers);
     i = 0;
@@ -5241,6 +6032,15 @@ machine RbdLockCluster {
       }
       if (w.waitKind == LW_IMG_ACTION && (w.kind == WK_ML_PRE_ACQUIRE || w.kind == WK_ML_RELEASE)) {
         hasMlWaitImg = true;
+      }
+      if (w.waitKind == LW_IMG_ACTION && w.kind == WK_DISABLE_FEATURES) {
+        hasFeatWaitImg = true;
+      }
+      if (w.waitKind == LW_ML_ACTION && (w.kind == WK_DISABLE_FEATURES || w.kind == WK_DISABLE_FEATURES_RETRY)) {
+        hasFeatWaitMl = true;
+      }
+      if (w.waitKind == LW_ASYNC_REQS && w.kind == WK_ML_RELEASE) {
+        hasMlWaitAsyncReqs = true;
       }
       i = i + 1;
     }
@@ -5264,6 +6064,11 @@ machine RbdLockCluster {
     } else if (hasWaitReg) {
       announce eRbdSpecLiveness,
         "wait_reg_hang: permanent hang in STATE_WAITING_FOR_REGISTER on shut_down / -ENOENT";
+    } else if ((hasFeatWaitImg && hasMlWaitAsyncReqs) || (hasFeatWaitMl && (hasMlWaitImg || hasMlWaitAsyncReqs))) {
+      announce eRbdSpecDeadlock, format(
+        "feat_prep_deadlock: DisableFeaturesRequest/EnableFeaturesRequest circular or self deadlock with ImageState::prepare_lock / cancel_async_requests [w0={0}:{1}:s{2}:wk{3}]",
+        workers[wks[0]].kind, workers[wks[0]].cid, workers[wks[0]].step, workers[wks[0]].waitKind
+      );
     } else if ((hasImgWaitMl && hasMlWaitImg) || (hasWaitLock && hasImgWaitMl) || hasWaitLock) {
       announce eRbdSpecDeadlock, format(
         "state_queue_deadlock: circular deadlock between ImageState and ManagedLock (or shut_down in STATE_WAITING_FOR_LOCK) [w0={0}:{1}:s{2}:wk{3}]",
@@ -5435,8 +6240,21 @@ machine RbdLockCluster {
           w.boolB = req.flagB; // disable OBJECT_MAP + JOURNALING
           SpawnWorker(w);
         } else if (req.kind == ACT_OSD_DISABLE_FEAT) {
-          if (req.flagA) { osdFeatExcl = false; }
+          if (req.flagA) {
+            osdFeatExcl = false;
+            osdFeatObjMap = false;
+            osdFeatJournal = false;
+          }
           if (req.flagB) { osdFeatObjMap = false; osdFeatJournal = false; }
+          if (cid in clients) {
+            c = clients[cid];
+            c.refreshSeq = c.refreshSeq + 1;
+            clients[cid] = c;
+          }
+        } else if (req.kind == ACT_OSD_ENABLE_FEAT) {
+          if (req.flagA) { osdFeatExcl = true; }
+          if (req.flagB) { osdFeatExcl = true; osdFeatObjMap = true; }
+          if (req.flagC) { osdFeatExcl = true; osdFeatJournal = true; }
           if (cid in clients) {
             c = clients[cid];
             c.refreshSeq = c.refreshSeq + 1;

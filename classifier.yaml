@@ -334,6 +334,19 @@ domains:
       - "PGLog::trim"
       - "prepare_pgtemp"
       - "prepare_alive"
+      - "RepWaitPoolMigrationReserved"
+      - "WaitLocalPoolMigrationReserved"
+      - "WaitRemotePoolMigrationReserved"
+      - "MigratingSource"
+      - "MigratingTarget"
+      - "RemotePoolMigrationRevoked"
+      - "StartTargetPoolMigration"
+      - "StopTargetPoolMigration"
+      - "DoPoolMigration"
+      - "prior_readable_until_ub"
+      - "check_prior_readable_down_osds"
+      - "proc_lease"
+      - "sent_ping"
     models:
       - name: pg_peering
         prefixes: [""]
@@ -697,6 +710,92 @@ domains:
     models:
       - name: rbd_layering_snap
         prefixes: ["tcRbdLayer"]
+    injection_hooks: []
+    sibling_rules: []
+
+  cephfs_mds_multirank:
+    risk: critical
+    description: "CephFS Multi-Rank MDS: MDCache/Migrator subtree export-import 2PC & abort, dirfrag split/merge & rollback, Locker distributed locks & client cap handoff, cross-MDS rename/unlink stray invariants, and up:rejoin failover"
+    files:
+      - "src/mds/Migrator.cc"
+      - "src/mds/Migrator.h"
+      - "src/mds/MDCache.cc"
+      - "src/mds/MDCache.h"
+      - "src/mds/Locker.cc"
+      - "src/mds/Locker.h"
+      - "src/mds/Server.cc"
+      - "src/mds/Server.h"
+      - "src/mds/CDir.cc"
+      - "src/mds/CDir.h"
+      - "src/mds/CInode.cc"
+      - "src/mds/CInode.h"
+      - "src/mds/MDSRank.cc"
+      - "src/mds/MDSRank.h"
+      - "src/mds/journal.cc"
+      - "src/client/Client.cc"
+    symbols:
+      - "import_reverse"
+      - "import_logged_start"
+      - "handle_export_cancel"
+      - "handle_export_notify_ack"
+      - "handle_export_caps"
+      - "export_remaining_imported_caps"
+      - "prepare_force_open_sessions"
+      - "finish_force_open_sessions"
+      - "close_forced_opened_sessions"
+      - "rollback_uncommitted_fragments"
+      - "finish_old_fragment"
+      - "handle_cache_rejoin_weak"
+      - "rejoin_send_rejoins"
+      - "open_undef_inodes_dirfrags"
+      - "process_imported_caps"
+      - "handle_file_lock"
+      - "discover_dir_frag"
+      - "discover_path"
+      - "_logged_peer_rename"
+      - "_unlink_local"
+    models:
+      - name: cephfs_mds_multirank
+        prefixes: ["tcMds"]
+    injection_hooks: []
+    sibling_rules: []
+
+  osd_fast_ec:
+    risk: critical
+    description: "Classic OSD Fast EC & PrimaryLogPG write pipeline: partial-write log commit (pwlc) rollback, waiting_for_ondisk/eval_repop ordering, log-only dup detection, GetMissing divergent rewind, calc_ec_acting backfill_targets, mClock backfill_remove, and degraded clone rollback"
+    files:
+      - "src/osd/PrimaryLogPG.cc"
+      - "src/osd/PrimaryLogPG.h"
+      - "src/osd/ECBackend.cc"
+      - "src/osd/ECBackend.h"
+      - "src/osd/ECCommon.cc"
+      - "src/osd/ECCommon.h"
+      - "src/osd/ECTransaction.cc"
+      - "src/osd/ECExtentCache.cc"
+      - "src/osd/ECExtentCache.h"
+      - "src/osd/PeeringState.cc"
+      - "src/osd/PeeringState.h"
+      - "src/osd/PGLog.cc"
+      - "src/osd/PGLog.h"
+      - "src/osd/OSD.cc"
+    symbols:
+      - "eval_repop"
+      - "repop_all_committed"
+      - "submit_log_entries"
+      - "waiting_for_ondisk"
+      - "consider_adjusting_pwlc"
+      - "calc_ec_acting"
+      - "should_send_op"
+      - "rewind_divergent_log"
+      - "do_backfill_remove"
+      - "objects_blocked_on_degraded_snap"
+      - "block_write_on_degraded_snap"
+      - "on_failed_pull"
+      - "handle_sub_read"
+      - "complete_write"
+    models:
+      - name: osd_fast_ec
+        prefixes: ["tcEval", "tcLogOnly", "tcPwlc", "tcEc", "tcGetMissing", "tcFastEc", "tcMclock", "tcDegraded", "tcOutOfOrder", "tcFailedPull"]
     injection_hooks: []
     sibling_rules: []
 

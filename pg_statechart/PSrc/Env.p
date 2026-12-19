@@ -59,6 +59,7 @@ machine Env {
   var cuts: set[(a: int, b: int)];   // cluster links down, a -> b
   var settling: bool;
   var waitState: tS;
+  var pmTargetEnvActive: bool;
 
   start state Init {
     entry (p: (cfg: tCfg, mon: machine, osds: map[int, machine], client: machine)) {
@@ -278,6 +279,21 @@ machine Env {
       send osds[s.osd], eClockTick, s.peer;
     } else if (s.op == OP_RENEW_LEASE) {
       send osds[s.osd], eLeaseRenewReq;
+    } else if (s.op == OP_PM_TARGET_START) {
+      pmTargetEnvActive = true;
+      send osds[s.osd], ePmEvent, OP_PM_TARGET_START;
+    } else if (s.op == OP_PM_TARGET_STOP) {
+      pmTargetEnvActive = false;
+      send osds[s.osd], ePmEvent, OP_PM_TARGET_STOP;
+    } else if (s.op == OP_PENDING_MERGE) {
+      o = 0;
+      while (o < cfg.nOsds) {
+        send osds[o], ePmEvent, OP_PENDING_MERGE;
+        o = o + 1;
+      }
+    } else if (s.op == OP_PM_SRC_REVOKED || s.op == OP_PM_SRC_TOOFULL || s.op == OP_PM_SRC_UNFOUND ||
+               s.op == OP_PM_SRC_MARK_LOST || s.op == OP_PM_SRC_DONE || s.op == OP_DO_RECOVERY) {
+      send osds[s.osd], ePmEvent, s.op;
     } else {
       announce mIssued, nextWid;
       unacked += (nextWid);
@@ -325,6 +341,17 @@ machine Env {
     if (cfg.leaseChaos && cfg.leaseRealClock && sizeof(r) > 0) { acts += (sizeof(acts), 13); }
     if (cfg.leaseChaos && cfg.leaseHbPing && sizeof(r) > 1) { acts += (sizeof(acts), 14); }
     if (cfg.leaseChaos && cfg.leases && sizeof(r) > 0) { acts += (sizeof(acts), 15); }
+    if (cfg.pmChaos && cfg.poolMigrationTarget && sizeof(r) > 0) {
+      acts += (sizeof(acts), 16);
+      acts += (sizeof(acts), 17);
+      acts += (sizeof(acts), 18);
+    }
+    if (cfg.pmChaos && cfg.poolMigrationSource && sizeof(r) > 0) {
+      acts += (sizeof(acts), 19);
+      acts += (sizeof(acts), 20);
+      acts += (sizeof(acts), 21);
+      acts += (sizeof(acts), 22);
+    }
     if (sizeof(acts) == 0) {
       return;
     }
@@ -409,6 +436,42 @@ machine Env {
       send osds[o], eHbPingReq, p;
     } else if (a == 15) {
       send osds[choose(r)], eLeaseRenewReq;
+    } else if (a == 16) {
+      pmTargetEnvActive = true;
+      foreach (o in r) {
+        send osds[o], ePmEvent, OP_PM_TARGET_START;
+      }
+    } else if (a == 17) {
+      pmTargetEnvActive = false;
+      foreach (o in r) {
+        send osds[o], ePmEvent, OP_PM_TARGET_STOP;
+      }
+    } else if (a == 18) {
+      foreach (o in r) {
+        send osds[o], ePmEvent, OP_DO_RECOVERY;
+      }
+    } else if (a == 19) {
+      foreach (o in r) {
+        send osds[o], ePmEvent, OP_PM_SRC_REVOKED;
+      }
+    } else if (a == 20) {
+      foreach (o in r) {
+        send osds[o], ePmEvent, OP_PM_SRC_TOOFULL;
+      }
+    } else if (a == 21) {
+      if ($) {
+        foreach (o in r) {
+          send osds[o], ePmEvent, OP_PM_SRC_UNFOUND;
+        }
+      } else {
+        foreach (o in r) {
+          send osds[o], ePmEvent, OP_PM_SRC_MARK_LOST;
+        }
+      }
+    } else if (a == 22) {
+      foreach (o in r) {
+        send osds[o], ePmEvent, OP_PM_SRC_DONE;
+      }
     } else {
       if ($) {
         send osds[choose(r)], eCommand, E_SetForceRecovery;
@@ -510,8 +573,12 @@ machine Env {
       if (cfg.leases && (cfg.leaseChaos || cfg.leasePruub)) {
         send osds[o], eSettleLeases;
       }
+      if (cfg.poolMigrationTarget || cfg.poolMigrationSource) {
+        send osds[o], eSettlePm;
+      }
       o = o + 1;
     }
+    pmTargetEnvActive = false;
     crashed = default(set[int]);
     detected = default(set[int]);
     announce mSettled;

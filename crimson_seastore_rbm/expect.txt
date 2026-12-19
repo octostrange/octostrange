@@ -24,3 +24,27 @@ tcRbmPostRollTailMain              violated Post-powerloss
 tcRbmPostRollTailFix               holds
 tcRbmChaosPowerloss                holds
 tcRbmChaosInplaceDelta             holds
+tcRbmChaosShutdownClone            holds
+tcRbmUmountIdleMain                violated RecordSubmitter::close
+tcRbmUmountIdleFix                 holds
+tcRbmFlushUmountMain               violated RecordSubmitter::close
+tcRbmFlushUmountFix                holds
+tcRbmCloneDeltaZeroMain            violated Live data corruption
+tcRbmCloneDeltaZeroFix             holds
+tcRbmClonePendZeroMain             violated Live data corruption
+tcRbmClonePendZeroFix              holds
+tcCacheOmapInvalidMain             violated extent->is_valid()
+tcCacheOmapInvalidFix              holds
+tcCacheOmapUafMain                 violated SIGSEGV dereferencing freed child extent
+tcCacheOmapUafFix                  holds
+tcCacheLaddrReplayMain             violated lref.laddr_index_hook.is_linked()
+tcCacheLaddrReplayFix              holds
+tcCacheLaddrRelocMain              violated lref.laddr_index_hook.is_linked()
+tcCacheLaddrRelocFix               holds
+tcCacheLogExistMutMain             violated !delta_buffer.empty()
+tcCacheLogExistMutFix              holds
+tcCachePromoteCleanMain            violated PROMOTE vs CLEANER_COLD race
+tcCachePromoteCleanFix             holds
+tcCacheDemoteCleanMain             violated commit_shadow_demote: assert(removed)
+tcCacheDemoteCleanFix              holds
+tcCacheChaosLifecycle              holds

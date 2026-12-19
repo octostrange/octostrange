@@ -59,6 +59,8 @@ fun CfgMain(): tCfg {
     fixInplaceSafeWrites = false,
     fixPostRollCommittedTo = false,
     fixSecondarySegCleaner = true,
+    fixUmountDrain = false,
+    fixCloneRangePolicy = false,
     hasVwc = false,
     allowHeaderTear = false,
     allowMultiBlockTear = false,
@@ -83,6 +85,8 @@ fun CfgAllFixed(): tCfg {
     fixInplaceSafeWrites = true,
     fixPostRollCommittedTo = true,
     fixSecondarySegCleaner = true,
+    fixUmountDrain = true,
+    fixCloneRangePolicy = true,
     hasVwc = false,
     allowHeaderTear = false,
     allowMultiBlockTear = false,
@@ -128,6 +132,22 @@ fun OpRead(extId: int): tOpReq {
 
 fun OpCrash(): tOpReq {
   return (kind = OP_POWERLOSS_MOUNT, extId = -1, blk = 0, val0 = 0, val1 = 0, mergeAdjacent = false);
+}
+
+fun OpUmount(): tOpReq {
+  return (kind = OP_UMOUNT, extId = -1, blk = 0, val0 = 0, val1 = 0, mergeAdjacent = false);
+}
+
+fun OpRemount(): tOpReq {
+  return (kind = OP_REMOUNT, extId = -1, blk = 0, val0 = 0, val1 = 0, mergeAdjacent = false);
+}
+
+fun OpCloneRange(srcExt: int, dstExt: int): tOpReq {
+  return (kind = OP_CLONERANGE, extId = dstExt, blk = 2, val0 = srcExt, val1 = 0, mergeAdjacent = false);
+}
+
+fun OpWriteCloneRange(srcExt: int, dstExt: int, tmpVal: int): tOpReq {
+  return (kind = OP_WRITE_CLONERANGE, extId = dstExt, blk = 2, val0 = srcExt, val1 = tmpVal, mergeAdjacent = false);
 }
 
 fun One(r: tOpReq): seq[tOpReq] {
@@ -1225,6 +1245,449 @@ machine TestRbmChaosInplaceDelta {
       c.hasSecondarySegmented = false;
       numPhases = 6 + choose(4); // 6..9 chaos phases + final crash/verify
       new RbmChaosDriver((cfg = c, inplaceMode = true, numPhases = numPhases));
+    }
+  }
+}
+
+// ============================================================================
+// Scenario 11 (#83624): SIGTERM shutdown SeaStore::umount -> TransactionManager::close
+// -> CircularBoundedJournal::close -> RecordSubmitter::close() ceph_assert(state == IDLE)
+// while an in-flight client transaction (e.g. osdmap store_maps) is still in CBJ!
+// @ceph-anchor src/crimson/os/seastore/seastore.cc:863-880,2147
+// @ceph-anchor src/crimson/os/seastore/transaction_manager.cc:221-236
+// @ceph-anchor src/crimson/os/seastore/journal/record_submitter.cc:462-475
+// ============================================================================
+fun ScriptRbmUmountIdle(): seq[seq[tOpReq]] {
+  var sc: seq[seq[tOpReq]];
+  sc += (sizeof(sc), One(OpCreate(0, 10, 20)));
+  // Submit inline delta write (e.g. store_maps during OSD::stop) and concurrently call
+  // SeaStore::umount() while CBJ RecordSubmitter is PENDING (never drained by SeaStore::umount)!
+  sc += (sizeof(sc), Two(OpDelta(0, 2, 11, 21), OpUmount()));
+  sc += (sizeof(sc), One(OpRemount()));
+  sc += (sizeof(sc), One(OpRead(0)));
+  return sc;
+}
+
+machine TestRbmUmountIdleMain {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = CfgAllFixed();
+      c.fixUmountDrain = false;
+      new Driver((cfg = c, script = ScriptRbmUmountIdle()));
+    }
+  }
+}
+
+machine TestRbmUmountIdleFix {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = CfgAllFixed();
+      c.fixUmountDrain = true;
+      new Driver((cfg = c, script = ScriptRbmUmountIdle()));
+    }
+  }
+}
+
+// ============================================================================
+// Scenario 12 (#83624 + RBM-BUG-4): Caller explicitly calls flush() BEFORE umount()!
+// Because CircularBoundedJournal::flush() (circular_bounded_journal.h:89-94) is a no-op,
+// flush() returns immediately while CBJ RecordSubmitter is still PENDING -> umount()
+// STILL crashes RecordSubmitter::close() ceph_assert(state == state_t::IDLE)!
+// ============================================================================
+machine TestRbmFlushUmountMain {
+  start state Init {
+    entry {
+      var c: tCfg;
+      var setup: seq[tOpReq];
+      var fibers: seq[seq[tOpReq]];
+      var f1: seq[tOpReq];
+      var f2: seq[tOpReq];
+      var post: seq[tOpReq];
+
+      c = CfgAllFixed();
+      c.fixCbjFlush = false;
+      c.fixUmountDrain = false;
+
+      setup += (0, OpCreate(0, 10, 20));
+      // Fiber 1 submits a write; Fiber 2 explicitly flushes then umounts!
+      f1 += (0, OpDelta(0, 2, 33, 44));
+      f2 += (0, OpFlush());
+      f2 += (1, OpUmount());
+
+      post += (0, OpRemount());
+      post += (1, OpRead(0));
+
+      fibers += (0, f1);
+      fibers += (1, f2);
+      new FiberDriver((cfg = c, setup = setup, fibers = fibers, post = post));
+    }
+  }
+}
+
+machine TestRbmFlushUmountFix {
+  start state Init {
+    entry {
+      var c: tCfg;
+      var setup: seq[tOpReq];
+      var fibers: seq[seq[tOpReq]];
+      var f1: seq[tOpReq];
+      var f2: seq[tOpReq];
+      var post: seq[tOpReq];
+
+      c = CfgAllFixed();
+      c.fixCbjFlush = true;
+      c.fixUmountDrain = true;
+
+      setup += (0, OpCreate(0, 10, 20));
+      f1 += (0, OpDelta(0, 2, 33, 44));
+      f2 += (0, OpFlush());
+      f2 += (1, OpUmount());
+
+      post += (0, OpRemount());
+      post += (1, OpRead(0));
+
+      fibers += (0, f1);
+      fibers += (1, f2);
+      new FiberDriver((cfg = c, setup = setup, fibers = fibers, post = post));
+    }
+  }
+}
+
+// ============================================================================
+// Scenario 13 (NEW BUG #1a from #71268 audit): ObjectDataHandler::clone_range
+// under --seastore_data_delta_based_overwrite > 0!
+// get_edge_handle_policy() (object_data_handler.h:505-513) forgets op_type_t::OP_CLONERANGE,
+// routing aligned clone_range(src -> dst) to DELTA_BASED_PUNCH -> delta_based_overwrite
+// with data.bl == std::nullopt -> bl.append_zero() (object_data_handler.cc:264) ->
+// SILENT ZERO CORRUPTION of destination object!
+// ============================================================================
+fun ScriptCloneDeltaZero(): seq[seq[tOpReq]] {
+  var sc: seq[seq[tOpReq]];
+  sc += (sizeof(sc), One(OpCreate(0, 55, 66)));       // src ext 0 = (55, 66)
+  sc += (sizeof(sc), One(OpCreate(1, 77, 88)));       // dst ext 1 = (77, 88)
+  sc += (sizeof(sc), One(OpCloneRange(0, 1)));        // clone_range(0 -> 1): MUST become (55, 66)!
+  sc += (sizeof(sc), One(OpRead(1)));                 // Main reads (0, 0) -> Live data corruption!
+  sc += (sizeof(sc), One(OpCrash()));
+  return sc;
+}
+
+machine TestRbmCloneDeltaZeroMain {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = CfgAllFixed();
+      c.deltaOverwriteEnabled = true;
+      c.fixCloneRangePolicy = false;
+      new Driver((cfg = c, script = ScriptCloneDeltaZero()));
+    }
+  }
+}
+
+machine TestRbmCloneDeltaZeroFix {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = CfgAllFixed();
+      c.deltaOverwriteEnabled = true;
+      c.fixCloneRangePolicy = true;
+      new Driver((cfg = c, script = ScriptCloneDeltaZero()));
+    }
+  }
+}
+
+// ============================================================================
+// Scenario 14 (NEW BUG #1b — DEFAULT CONFIG seastore_data_delta_based_overwrite == 0!):
+// Same-transaction write(dst) [is_initial_pending()] + clone_range(src -> dst):
+// get_edge_handle_policy() (object_data_handler.h:491-497) returns MERGE_INPLACE BEFORE
+// checking op_type_t::OP_CLONERANGE -> merge_into_mapping() (object_data_handler.cc:705)
+// sees data.bl == std::nullopt -> bl.append_zero() -> SILENT ZERO CORRUPTION!
+// ============================================================================
+fun ScriptClonePendZero(): seq[seq[tOpReq]] {
+  var sc: seq[seq[tOpReq]];
+  sc += (sizeof(sc), One(OpCreate(0, 91, 92)));          // src ext 0 = (91, 92)
+  sc += (sizeof(sc), One(OpWriteCloneRange(0, 1, 44)));  // same-tx write(1) + clone_range(0 -> 1)
+  sc += (sizeof(sc), One(OpRead(1)));                    // Main reads (0, 0) -> Live data corruption!
+  sc += (sizeof(sc), One(OpCrash()));
+  return sc;
+}
+
+machine TestRbmClonePendZeroMain {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = CfgAllFixed();
+      c.deltaOverwriteEnabled = false; // DEFAULT config!
+      c.fixCloneRangePolicy = false;
+      new Driver((cfg = c, script = ScriptClonePendZero()));
+    }
+  }
+}
+
+machine TestRbmClonePendZeroFix {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = CfgAllFixed();
+      c.deltaOverwriteEnabled = false; // DEFAULT config!
+      c.fixCloneRangePolicy = true;
+      new Driver((cfg = c, script = ScriptClonePendZero()));
+    }
+  }
+}
+
+// ============================================================================
+// Unscripted choose(...) Chaos over Shutdown (UMOUNT+REMOUNT) + CloneRange +
+// Delta-Based Overwrite + VWC + Header Tears + PowerLoss!
+// ============================================================================
+machine RbmShutdownCloneChaosDriver {
+  var store: SeaStoreRbm;
+  var cfg: tCfg;
+  var phasesLeft: int;
+  var pendingOps: int;
+  var nextOpId: int;
+  var nextVal: int;
+  var slotsSinceTrim: int;
+  // subStage: 0=chaos, 1=remount after umount, 2=read0, 3=read1,
+  // 4=trim1, 5=trim2, 6=final umount, 7=final remount, 8=final read0, 9=final read1, 10=done
+  var subStage: int;
+
+  fun SendOne(r: tOpReq) {
+    nextOpId = nextOpId + 1;
+    pendingOps = pendingOps + 1;
+    send store, eRunOp, (reply = this, opId = nextOpId, req = r);
+  }
+
+  fun LaunchBatch() {
+    var batchSize: int;
+    var i: int;
+    var k: int;
+    var ext: int;
+    var src: int;
+    var v0: int;
+    var v1: int;
+    var usedMut0: bool;
+    var usedMut1: bool;
+    var usedUmount: bool;
+    var usedCrash: bool;
+    var wantFlush: bool;
+    var launchedAny: bool;
+
+    if (slotsSinceTrim >= 2) {
+      subStage = 4;
+      SendOne(OpTrimDirty(-1, $));
+      return;
+    }
+
+    batchSize = 1 + choose(3);
+    usedMut0 = false;
+    usedMut1 = false;
+    usedUmount = false;
+    usedCrash = false;
+    wantFlush = false;
+    launchedAny = false;
+    i = 0;
+    while (i < batchSize) {
+      nextVal = nextVal + 3;
+      v0 = nextVal;
+      v1 = nextVal + 1;
+      ext = choose(2);
+      src = 1 - ext;
+      k = choose(11);
+
+      if (k == 0) {
+        if ((ext == 0 && !usedMut0) || (ext == 1 && !usedMut1)) {
+          if (ext == 0) { usedMut0 = true; } else { usedMut1 = true; }
+          slotsSinceTrim = slotsSinceTrim + 1;
+          SendOne(OpCreate(ext, v0, v1));
+          launchedAny = true;
+        }
+      } else if (k == 1) {
+        if ((ext == 0 && !usedMut0) || (ext == 1 && !usedMut1)) {
+          if (ext == 0) { usedMut0 = true; } else { usedMut1 = true; }
+          slotsSinceTrim = slotsSinceTrim + 1;
+          SendOne(OpDelta(ext, choose(3), v0, v1));
+          launchedAny = true;
+        }
+      } else if (k == 2) {
+        if ((ext == 0 && !usedMut0) || (ext == 1 && !usedMut1)) {
+          if (ext == 0) { usedMut0 = true; } else { usedMut1 = true; }
+          slotsSinceTrim = slotsSinceTrim + 1;
+          SendOne(OpRemap(ext, choose(3), v0, v1));
+          launchedAny = true;
+        }
+      } else if (k == 3) {
+        if (!usedMut0 && !usedMut1) {
+          usedMut0 = true; usedMut1 = true;
+          slotsSinceTrim = slotsSinceTrim + 1;
+          SendOne(OpCloneRange(src, ext));
+          launchedAny = true;
+        }
+      } else if (k == 4) {
+        if (!usedMut0 && !usedMut1) {
+          usedMut0 = true; usedMut1 = true;
+          slotsSinceTrim = slotsSinceTrim + 1;
+          SendOne(OpWriteCloneRange(src, ext, v0));
+          launchedAny = true;
+        }
+      } else if (k == 5) {
+        if ((ext == 0 && !usedMut0) || (ext == 1 && !usedMut1)) {
+          if (ext == 0) { usedMut0 = true; } else { usedMut1 = true; }
+          slotsSinceTrim = slotsSinceTrim + 1;
+          SendOne(OpDelete(ext));
+          launchedAny = true;
+        }
+      } else if (k == 6) {
+        SendOne(OpTrimDirty(-1, $));
+        launchedAny = true;
+      } else if (k == 7) {
+        wantFlush = true;
+      } else if (k == 8) {
+        if ((ext == 0 && !usedMut0) || (ext == 1 && !usedMut1)) {
+          if (ext == 0) { usedMut0 = true; } else { usedMut1 = true; }
+          SendOne(OpRead(ext));
+          launchedAny = true;
+        }
+      } else if (k == 9) {
+        if (!usedUmount && !usedCrash) {
+          usedUmount = true;
+          launchedAny = true;
+        }
+      } else {
+        if (!usedCrash && !usedUmount) {
+          usedCrash = true;
+          launchedAny = true;
+        }
+      }
+      i = i + 1;
+    }
+
+    if (wantFlush) {
+      SendOne(OpFlush());
+      launchedAny = true;
+    }
+    if (usedUmount) {
+      SendOne(OpUmount());
+      subStage = 1;
+      slotsSinceTrim = 2;
+      return;
+    }
+    if (usedCrash) {
+      SendOne(OpCrash());
+      subStage = 2;
+      slotsSinceTrim = 2;
+      return;
+    }
+    if (!launchedAny) {
+      SendOne(OpFlush());
+    }
+  }
+
+  fun Advance() {
+    if (subStage == 1) {
+      subStage = 2;
+      SendOne(OpRemount());
+      return;
+    }
+    if (subStage == 2) {
+      subStage = 3;
+      SendOne(OpRead(0));
+      return;
+    }
+    if (subStage == 3) {
+      subStage = 0;
+      SendOne(OpRead(1));
+      return;
+    }
+    if (subStage == 4) {
+      subStage = 5;
+      SendOne(OpTrimDirty(-1, $));
+      return;
+    }
+    if (subStage == 5) {
+      slotsSinceTrim = 0;
+      subStage = 0;
+      if (phasesLeft > 0) {
+        phasesLeft = phasesLeft - 1;
+        LaunchBatch();
+      } else {
+        subStage = 6;
+        Advance();
+      }
+      return;
+    }
+    if (subStage == 6) {
+      subStage = 7;
+      SendOne(OpUmount());
+      return;
+    }
+    if (subStage == 7) {
+      subStage = 8;
+      SendOne(OpRemount());
+      return;
+    }
+    if (subStage == 8) {
+      subStage = 9;
+      SendOne(OpRead(0));
+      return;
+    }
+    if (subStage == 9) {
+      subStage = 10;
+      SendOne(OpRead(1));
+      return;
+    }
+    if (subStage == 10) {
+      return;
+    }
+    if (phasesLeft > 0) {
+      phasesLeft = phasesLeft - 1;
+      LaunchBatch();
+    } else {
+      subStage = 6;
+      Advance();
+    }
+  }
+
+  start state Run {
+    entry (p: (cfg: tCfg, numPhases: int)) {
+      var dev: BlockDevice;
+      cfg = p.cfg;
+      phasesLeft = p.numPhases;
+      pendingOps = 0;
+      nextOpId = 0;
+      nextVal = 200;
+      slotsSinceTrim = 0;
+      subStage = 0;
+
+      dev = new BlockDevice(cfg);
+      store = new SeaStoreRbm((cfg = cfg, dev = dev));
+      SendOne(OpCreate(0, 10, 20));
+      SendOne(OpCreate(1, 30, 40));
+      slotsSinceTrim = 2;
+    }
+
+    on eOpDone do (res: (opId: int, ok: bool)) {
+      pendingOps = pendingOps - 1;
+      if (pendingOps == 0) {
+        Advance();
+      }
+    }
+  }
+}
+
+machine TestRbmChaosShutdownClone {
+  start state Init {
+    entry {
+      var c: tCfg;
+      var numPhases: int;
+      c = CfgAllFixed();
+      c.hasVwc = true;
+      c.allowHeaderTear = true;
+      c.allowMultiBlockTear = true;
+      c.deltaOverwriteEnabled = $;
+      numPhases = 6 + choose(4);
+      new RbmShutdownCloneChaosDriver((cfg = c, numPhases = numPhases));
     }
   }
 }

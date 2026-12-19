@@ -60,6 +60,9 @@ type tActiveTx = (
   touchesUnjournaled: bool,
   newBlk0: int,
   newBlk1: int,
+  semBlk0: int,
+  semBlk1: int,
+  useDeltaClone: bool,
   rec: tJRecord,
   jSlot: int,
   jStartSeq: tSeq,
@@ -123,6 +126,21 @@ machine SeaStoreRbm {
   var writtenTo: tSeq;
   var committedTo: tSeq;
   var numOutstandingJIo: int;
+  var rsState: tRsState;
+  // Shutdown / umount state (#83624)
+  // @ceph-anchor src/crimson/os/seastore/seastore.cc:863-880
+  // @ceph-anchor src/crimson/os/seastore/transaction_manager.cc:221-236
+  // @ceph-anchor src/crimson/os/seastore/journal/record_submitter.cc:463-488
+  var storeClosing: bool;
+  var storeClosed: bool;
+  var cacheClosed: bool;
+  var hasPendingUmount: bool;
+  var pendingUmountReply: machine;
+  var pendingUmountOpId: int;
+  var pendingUmountFlushIoId: int;
+  var hasPendingRemount: bool;
+  var pendingRemountReply: machine;
+  var pendingRemountOpId: int;
   // 5. Active transactions (keyed by txId) and IO->txId maps
   var txns: map[int, tActiveTx];
   var dataIoToTx: map[int, int];
@@ -201,6 +219,13 @@ machine SeaStoreRbm {
     trimmerDirtyTail = (seg = 0, off = 0);
     trimmerAllocTail = (seg = 0, off = 0);
     numOutstandingJIo = 0;
+    rsState = RS_IDLE;
+    storeClosing = false;
+    storeClosed = false;
+    cacheClosed = false;
+    hasPendingUmount = false;
+    pendingUmountFlushIoId = -1;
+    hasPendingRemount = false;
 
     txns = default(map[int, tActiveTx]);
     dataIoToTx = default(map[int, int]);
@@ -225,6 +250,56 @@ machine SeaStoreRbm {
     journalDoneSet = default(map[int, bool]);
     finalizeInProgress = false;
     hasPendingRead = false;
+  }
+
+  // @ceph-anchor src/crimson/os/seastore/journal/record_submitter.cc:477-488
+  fun UpdateRsState() {
+    if (numOutstandingJIo == 0) {
+      rsState = RS_IDLE;
+    } else if (numOutstandingJIo < cfg.ioDepthLimit) {
+      rsState = RS_PENDING;
+    } else {
+      rsState = RS_FULL;
+    }
+  }
+
+  // @ceph-anchor src/crimson/os/seastore/journal/record_submitter.cc:462-475
+  fun DoCloseStore(reply: machine, opId: int) {
+    // Cache::close() runs before journal->close() (transaction_manager.cc:226-229)
+    cacheClosed = true;
+    // RecordSubmitter::close() checks state == state_t::IDLE (record_submitter.cc:466)
+    if (rsState != RS_IDLE || numOutstandingJIo != 0) {
+      announce eSpecAbort, "RecordSubmitter::close: ceph_assert(state == state_t::IDLE) failed during SeaStore::umount (#83624)";
+      send reply, eOpDone, (opId = opId, ok = false);
+      return;
+    }
+    storeClosed = true;
+    storeClosing = false;
+    hasPendingUmount = false;
+    pendingUmountFlushIoId = -1;
+    send reply, eOpDone, (opId = opId, ok = true);
+  }
+
+  fun MaybeFinishUmount() {
+    var ioId: int;
+    if (!hasPendingUmount || pendingUmountFlushIoId >= 0) {
+      return;
+    }
+    if (sizeof(txns) > 0 || numOutstandingJIo > 0 ||
+        sizeof(dataIoToTx) > 0 || sizeof(hdrIoToTx) > 0 ||
+        sizeof(cleanWaiters) > 0 || hasPendingRead ||
+        sizeof(finalizeOrder) > 0) {
+      return;
+    }
+    if (cfg.hasVwc) {
+      nextIoId = nextIoId + 1;
+      ioId = nextIoId;
+      pendingUmountFlushIoId = ioId;
+      flushIoEpoch[ioId] = bootEpoch;
+      send dev, eDevFlush, (reply = this, ioId = ioId);
+    } else {
+      DoCloseStore(pendingUmountReply, pendingUmountOpId);
+    }
   }
 
   fun AllocPaddr(): int {
@@ -539,6 +614,7 @@ machine SeaStoreRbm {
     jIoEpoch[ioId] = bootEpoch;
     finalizeOrder += (sizeof(finalizeOrder), txId);
     numOutstandingJIo = numOutstandingJIo + 1;
+    UpdateRsState();
 
     fua = (!cfg.hasVwc) || cfg.fixNvmeFuaFlush;
     send dev, eDevWriteJournal, (
@@ -580,23 +656,38 @@ machine SeaStoreRbm {
       return;
     }
 
-    if (tx.req.kind == OP_DELTA_OVERWRITE) {
+    if (tx.req.kind == OP_DELTA_OVERWRITE ||
+        (tx.req.kind == OP_CLONERANGE && tx.useDeltaClone)) {
       ext = cache[tx.extId];
       if (!ext.present) {
         send tx.reply, eOpDone, (opId = tx.opId, ok = false);
         txns -= (txId);
+        MaybeFinishUmount();
         return;
       }
       prevCrc = CalcExtentCrc(ext.blk0, ext.blk1, false, false);
-      if (tx.req.blk == 0) {
+      if (tx.req.kind == OP_CLONERANGE) {
+        // Buggy ObjectDataHandler::delta_based_overwrite(ctx, 0, len, mapping, std::nullopt):
+        // @ceph-anchor src/crimson/os/seastore/object_data_handler.h:505-513
+        // @ceph-anchor src/crimson/os/seastore/object_data_handler.cc:261-267
+        // data.bl is std::nullopt -> bl.append_zero(unaligned_len) -> zeroes dst!
+        tx.newBlk0 = 0;
+        tx.newBlk1 = 0;
+      } else if (tx.req.blk == 0) {
         tx.newBlk0 = tx.req.val0;
         tx.newBlk1 = ext.blk1;
+        tx.semBlk0 = tx.newBlk0;
+        tx.semBlk1 = tx.newBlk1;
       } else if (tx.req.blk == 1) {
         tx.newBlk0 = ext.blk0;
         tx.newBlk1 = tx.req.val1;
+        tx.semBlk0 = tx.newBlk0;
+        tx.semBlk1 = tx.newBlk1;
       } else {
         tx.newBlk0 = tx.req.val0;
         tx.newBlk1 = tx.req.val1;
+        tx.semBlk0 = tx.newBlk0;
+        tx.semBlk1 = tx.newBlk1;
       }
       finalCrc = CalcExtentCrc(tx.newBlk0, tx.newBlk1, false, false);
 
@@ -608,15 +699,15 @@ machine SeaStoreRbm {
       // cannot read pre-mutation bytes while this journal write is in flight.
       ext.blk0 = tx.newBlk0;
       ext.blk1 = tx.newBlk1;
-      if (tx.req.blk == 0 || tx.req.blk == 2) { ext.modBlk0 = true; }
-      if (tx.req.blk == 1 || tx.req.blk == 2) { ext.modBlk1 = true; }
+      if (tx.req.blk == 0 || tx.req.blk == 2 || tx.req.kind == OP_CLONERANGE) { ext.modBlk0 = true; }
+      if (tx.req.blk == 1 || tx.req.blk == 2 || tx.req.kind == OP_CLONERANGE) { ext.modBlk1 = true; }
       ext.ioWait = true;
       cache[tx.extId] = ext;
 
       r.paddr = ext.paddr;
       r.isInplaceType = ext.isInplaceType;
       r.hasDelta = true;
-      r.deltaBlk = tx.req.blk;
+      if (tx.req.kind == OP_CLONERANGE) { r.deltaBlk = 2; } else { r.deltaBlk = tx.req.blk; }
       r.deltaVal0 = tx.newBlk0;
       r.deltaVal1 = tx.newBlk1;
       r.pversion = ext.version;
@@ -628,22 +719,33 @@ machine SeaStoreRbm {
       return;
     }
 
-    if (tx.req.kind == OP_REMAP_OVERWRITE) {
+    if (tx.req.kind == OP_REMAP_OVERWRITE ||
+        (tx.req.kind == OP_CLONERANGE && !tx.useDeltaClone) ||
+        tx.req.kind == OP_WRITE_CLONERANGE) {
       ext = cache[tx.extId];
-      if (!ext.present) {
+      if (!ext.present && tx.req.kind != OP_WRITE_CLONERANGE) {
         MarkSpaceFree(tx.newPaddr);
         send tx.reply, eOpDone, (opId = tx.opId, ok = false);
         txns -= (txId);
+        MaybeFinishUmount();
         return;
       }
       InvalidateConflictingTxns(tx.extId, txId);
-      tx.oldPaddr = ext.paddr;
+      // @ceph-anchor cache.cc:1779,1936: prepare_record retires old extent and sets io_wait
+      // on the replacement so concurrent TRIM_DIRTY cannot rewrite the retired extent
+      ext.ioWait = true;
+      cache[tx.extId] = ext;
       r.paddr = tx.newPaddr;
       r.isInplaceType = cfg.deltaOverwriteEnabled;
       r.hasCreate = true;
-      r.hasRetire = true;
-      r.retirePaddr = ext.paddr;
-      r.retireExtId = tx.extId;
+      if (ext.present) {
+        tx.oldPaddr = ext.paddr;
+        r.hasRetire = true;
+        r.retirePaddr = ext.paddr;
+        r.retireExtId = tx.extId;
+      } else {
+        tx.oldPaddr = -1;
+      }
       r.deltaVal0 = tx.newBlk0;
       r.deltaVal1 = tx.newBlk1;
       r.finalCrc = CalcExtentCrc(tx.newBlk0, tx.newBlk1, false, false);
@@ -658,9 +760,13 @@ machine SeaStoreRbm {
       if (!ext.present) {
         send tx.reply, eOpDone, (opId = tx.opId, ok = false);
         txns -= (txId);
+        MaybeFinishUmount();
         return;
       }
       InvalidateConflictingTxns(tx.extId, txId);
+      // @ceph-anchor cache.cc:1779: prepare_record retires extent immediately (no concurrent TRIM_DIRTY)
+      ext.ioWait = true;
+      cache[tx.extId] = ext;
       tx.oldPaddr = ext.paddr;
       r.paddr = -1;
       r.hasRetire = true;
@@ -680,6 +786,7 @@ machine SeaStoreRbm {
         }
         send tx.reply, eOpDone, (opId = tx.opId, ok = false);
         txns -= (txId);
+        MaybeFinishUmount();
         return;
       }
       if (tx.isInplaceWrite) {
@@ -774,7 +881,10 @@ machine SeaStoreRbm {
       }
     }
 
-    if (sizeof(flushWaiters) > 0) {
+    if (sizeof(flushWaiters) > 0 &&
+        sizeof(dataIoToTx) == 0 &&
+        sizeof(hdrIoToTx) == 0 &&
+        sizeof(finalizeOrder) == 0) {
       waiters = flushWaiters;
       flushWaiters = default(seq[int]);
       i = 0;
@@ -798,6 +908,7 @@ machine SeaStoreRbm {
         i = i + 1;
       }
     }
+    MaybeFinishUmount();
   }
 
   // Drain WritePipeline::Finalize (OrderedExclusive across on_submission + update_journal_tail)
@@ -834,6 +945,12 @@ machine SeaStoreRbm {
     var fua: bool;
 
     tx = txns[txId];
+    if (cacheClosed) {
+      announce eSpecAbort, "Cache::complete_commit called after Cache::close during SeaStore::umount (#83624)";
+      send tx.reply, eOpDone, (opId = tx.opId, ok = false);
+      txns -= (txId);
+      return;
+    }
     endSeq = (seg = tx.jStartSeq.seg, off = tx.jStartSeq.off + 1);
     if (committedTo.seg == -1 || SeqGt(endSeq, committedTo)) {
       committedTo = endSeq;
@@ -863,7 +980,8 @@ machine SeaStoreRbm {
       announce eSpecCommitExt, (
         extId = tx.extId, present = true, blk0 = tx.newBlk0, blk1 = tx.newBlk1
       );
-    } else if (tx.req.kind == OP_DELTA_OVERWRITE) {
+    } else if (tx.req.kind == OP_DELTA_OVERWRITE ||
+               (tx.req.kind == OP_CLONERANGE && tx.useDeltaClone)) {
       ext = cache[tx.extId];
       ext.blk0 = tx.newBlk0;
       ext.blk1 = tx.newBlk1;
@@ -872,16 +990,20 @@ machine SeaStoreRbm {
         ext.dirtyFrom = tx.jStartSeq;
       }
       ext.version = ext.version + 1;
-      if (tx.req.blk == 0 || tx.req.blk == 2) { ext.modBlk0 = true; }
-      if (tx.req.blk == 1 || tx.req.blk == 2) { ext.modBlk1 = true; }
+      if (tx.req.blk == 0 || tx.req.blk == 2 || tx.req.kind == OP_CLONERANGE) { ext.modBlk0 = true; }
+      if (tx.req.blk == 1 || tx.req.blk == 2 || tx.req.kind == OP_CLONERANGE) { ext.modBlk1 = true; }
       ext.ioWait = false;
       cache[tx.extId] = ext;
       extLastSeq[tx.extId] = tx.jStartSeq;
       announce eSpecCommitExt, (
-        extId = tx.extId, present = true, blk0 = ext.blk0, blk1 = ext.blk1
+        extId = tx.extId, present = true, blk0 = tx.semBlk0, blk1 = tx.semBlk1
       );
-    } else if (tx.req.kind == OP_REMAP_OVERWRITE) {
-      MarkSpaceFree(tx.oldPaddr);
+    } else if (tx.req.kind == OP_REMAP_OVERWRITE ||
+               (tx.req.kind == OP_CLONERANGE && !tx.useDeltaClone) ||
+               tx.req.kind == OP_WRITE_CLONERANGE) {
+      if (tx.oldPaddr >= 0) {
+        MarkSpaceFree(tx.oldPaddr);
+      }
       paddrState[tx.newPaddr] = PADDR_ALLOC_COMMITTED;
       cache[tx.extId] = (
         present = true,
@@ -899,7 +1021,7 @@ machine SeaStoreRbm {
       lbaPaddr[tx.extId] = tx.newPaddr;
       extLastSeq[tx.extId] = tx.jStartSeq;
       announce eSpecCommitExt, (
-        extId = tx.extId, present = true, blk0 = tx.newBlk0, blk1 = tx.newBlk1
+        extId = tx.extId, present = true, blk0 = tx.semBlk0, blk1 = tx.semBlk1
       );
     } else if (tx.req.kind == OP_DELETE_EXT) {
       MarkSpaceFree(tx.oldPaddr);
@@ -1707,6 +1829,10 @@ machine SeaStoreRbm {
       var newB1: int;
       var noTargetOldDirty: tSeq;
       var noTargetNewDirty: tSeq;
+      var srcExt: int;
+      var semB0: int;
+      var semB1: int;
+      var useDeltaC: bool;
 
       if (inPowerLoss) {
         send op.reply, eOpDone, (opId = op.opId, ok = false);
@@ -1720,6 +1846,51 @@ machine SeaStoreRbm {
         pendingCrashReply = op.reply;
         pendingCrashOpId = op.opId;
         send dev, eDevPowerLoss, this;
+        return;
+      }
+
+      // Handle OP_REMOUNT (clean mount after clean OP_UMOUNT)
+      if (op.req.kind == OP_REMOUNT) {
+        if (!storeClosed || hasPendingRemount) {
+          send op.reply, eOpDone, (opId = op.opId, ok = false);
+          return;
+        }
+        hasPendingRemount = true;
+        pendingRemountReply = op.reply;
+        pendingRemountOpId = op.opId;
+        send dev, eDevReadAll, this;
+        return;
+      }
+
+      // Handle OP_UMOUNT (#83624: SIGTERM shutdown -> SeaStore::umount -> TM::close -> CBJ::close -> RS::close)
+      // @ceph-anchor src/crimson/os/seastore/seastore.cc:863-880,2147
+      // @ceph-anchor src/crimson/os/seastore/transaction_manager.cc:221-236
+      // @ceph-anchor src/crimson/os/seastore/journal/circular_bounded_journal.cc:60-63
+      // @ceph-anchor src/crimson/os/seastore/journal/record_submitter.cc:462-475
+      if (op.req.kind == OP_UMOUNT) {
+        if (storeClosed || storeClosing || hasPendingUmount) {
+          send op.reply, eOpDone, (opId = op.opId, ok = false);
+          return;
+        }
+        if (!cfg.fixUmountDrain) {
+          // Upstream bug #83624: SeaStore::Shard::umount() + TransactionManager::close()
+          // stop background cleaner ONLY, then call Cache::close() & RecordSubmitter::close()
+          // WITHOUT draining in-flight user transactions / write_pipeline / CBJ!
+          DoCloseStore(op.reply, op.opId);
+          return;
+        }
+        // Fix: reject new client ops, drain write_pipeline / in-flight IOs to RS_IDLE,
+        // flush VWC if present, THEN Cache::close() + RecordSubmitter::close()!
+        storeClosing = true;
+        hasPendingUmount = true;
+        pendingUmountReply = op.reply;
+        pendingUmountOpId = op.opId;
+        MaybeFinishUmount();
+        return;
+      }
+
+      if (storeClosing || storeClosed) {
+        send op.reply, eOpDone, (opId = op.opId, ok = false);
         return;
       }
 
@@ -1749,12 +1920,13 @@ machine SeaStoreRbm {
           txSrc = TX_MUTATE, stage = STAGE_WAIT_FLUSH, conflicted = false,
           extId = -1, newPaddr = -1, oldPaddr = -1, isInplaceWrite = false,
           touchesUnjournaled = false, newBlk0 = 0, newBlk1 = 0,
+          semBlk0 = 0, semBlk1 = 0, useDeltaClone = false,
           rec = EmptyRecord(), jSlot = -1, jStartSeq = SeqNull(),
           pendingNewDirtyTail = SeqNull(), pendingNewAllocTail = SeqNull(),
           pendingHdr = cjsHdr, ioId = -1
         );
         txns[txId] = tx;
-        if (numOutstandingJIo > 0 || sizeof(dataIoToTx) > 0) {
+        if (numOutstandingJIo > 0 || sizeof(dataIoToTx) > 0 || sizeof(hdrIoToTx) > 0 || sizeof(finalizeOrder) > 0) {
           flushWaiters += (sizeof(flushWaiters), txId);
         } else if (cfg.hasVwc) {
           nextIoId = nextIoId + 1;
@@ -1766,6 +1938,7 @@ machine SeaStoreRbm {
           announce eSpecFlushDone, true;
           send op.reply, eOpDone, (opId = op.opId, ok = true);
           txns -= (txId);
+          MaybeFinishUmount();
         }
         return;
       }
@@ -1807,6 +1980,7 @@ machine SeaStoreRbm {
           extId = op.req.extId, newPaddr = paddr, oldPaddr = -1,
           isInplaceWrite = false, touchesUnjournaled = false,
           newBlk0 = op.req.val0, newBlk1 = op.req.val1,
+          semBlk0 = op.req.val0, semBlk1 = op.req.val1, useDeltaClone = false,
           rec = EmptyRecord(), jSlot = -1, jStartSeq = SeqNull(),
           pendingNewDirtyTail = SeqNull(), pendingNewAllocTail = SeqNull(),
           pendingHdr = cjsHdr, ioId = ioId
@@ -1846,12 +2020,171 @@ machine SeaStoreRbm {
           extId = op.req.extId, newPaddr = -1, oldPaddr = ext.paddr,
           isInplaceWrite = false, touchesUnjournaled = false,
           newBlk0 = newB0, newBlk1 = newB1,
+          semBlk0 = newB0, semBlk1 = newB1, useDeltaClone = false,
           rec = EmptyRecord(), jSlot = -1, jStartSeq = SeqNull(),
           pendingNewDirtyTail = SeqNull(), pendingNewAllocTail = SeqNull(),
           pendingHdr = cjsHdr, ioId = -1
         );
         txns[txId] = tx;
         PrepareAndSubmitJournal(txId);
+        return;
+      }
+
+      // Handle OP_CLONERANGE (ObjectDataHandler::clone_range via get_edge_handle_policy)
+      // @ceph-anchor src/crimson/os/seastore/object_data_handler.h:478-514
+      // @ceph-anchor src/crimson/os/seastore/object_data_handler.cc:238-268,1073-1081,1289-1355
+      if (op.req.kind == OP_CLONERANGE) {
+        srcExt = op.req.val0;
+        if (srcExt < 0 || srcExt >= 2 || op.req.extId < 0 || op.req.extId >= 2 ||
+            srcExt == op.req.extId || !cache[srcExt].present || !cache[op.req.extId].present) {
+          send op.reply, eOpDone, (opId = op.opId, ok = false);
+          return;
+        }
+        ext = cache[op.req.extId];
+        semB0 = cache[srcExt].blk0;
+        semB1 = cache[srcExt].blk1;
+        // Upstream bug: get_edge_handle_policy() omits op_type == OP_CLONERANGE, so when
+        // deltaOverwriteEnabled (len <= seastore_data_delta_based_overwrite), it picks
+        // DELTA_BASED_PUNCH -> delta_based_overwrite(..., data.bl=nullopt) -> bl.append_zero()!
+        useDeltaC = (!cfg.fixCloneRangePolicy) && cfg.deltaOverwriteEnabled;
+        if (useDeltaC) {
+          announce eSpecQueueExt, (
+            extId = op.req.extId, present = true, blk0 = semB0, blk1 = semB1
+          );
+          nextTxId = nextTxId + 1;
+          txId = nextTxId;
+          tx = (
+            txId = txId, opId = op.opId, reply = op.reply, req = op.req,
+            txSrc = TX_MUTATE, stage = STAGE_WAIT_JOURNAL, conflicted = false,
+            extId = op.req.extId, newPaddr = -1, oldPaddr = ext.paddr,
+            isInplaceWrite = false, touchesUnjournaled = false,
+            newBlk0 = 0, newBlk1 = 0,
+            semBlk0 = semB0, semBlk1 = semB1, useDeltaClone = true,
+            rec = EmptyRecord(), jSlot = -1, jStartSeq = SeqNull(),
+            pendingNewDirtyTail = SeqNull(), pendingNewAllocTail = SeqNull(),
+            pendingHdr = cjsHdr, ioId = -1
+          );
+          txns[txId] = tx;
+          PrepareAndSubmitJournal(txId);
+          return;
+        }
+        if (cfg.hasSecondarySegmented && ShouldBlockIoOnClean()) {
+          cleanWaiters += (sizeof(cleanWaiters), (reply = op.reply, opId = op.opId, req = op.req));
+          MaybeWakeBgCleaner();
+          return;
+        }
+        paddr = AllocPaddr();
+        if (paddr < 0) {
+          if (cfg.hasSecondarySegmented && HasReclaimableSegment()) {
+            if (!cleanerIsRbm) {
+              cleanWaiters += (sizeof(cleanWaiters), (reply = op.reply, opId = op.opId, req = op.req));
+              MaybeWakeBgCleaner();
+              return;
+            }
+            announce eSpecAbort, "Secondary segmented device out of space: make_transaction_manager dropped sms and instantiated RBMCleaner instead of SegmentCleaner";
+          }
+          send op.reply, eOpDone, (opId = op.opId, ok = false);
+          return;
+        }
+        announce eSpecQueueExt, (
+          extId = op.req.extId, present = true, blk0 = semB0, blk1 = semB1
+        );
+        nextTxId = nextTxId + 1;
+        txId = nextTxId;
+        nextIoId = nextIoId + 1;
+        ioId = nextIoId;
+        tx = (
+          txId = txId, opId = op.opId, reply = op.reply, req = op.req,
+          txSrc = TX_MUTATE, stage = STAGE_WAIT_OOL, conflicted = false,
+          extId = op.req.extId, newPaddr = paddr, oldPaddr = ext.paddr,
+          isInplaceWrite = false, touchesUnjournaled = false,
+          newBlk0 = semB0, newBlk1 = semB1,
+          semBlk0 = semB0, semBlk1 = semB1, useDeltaClone = false,
+          rec = EmptyRecord(), jSlot = -1, jStartSeq = SeqNull(),
+          pendingNewDirtyTail = SeqNull(), pendingNewAllocTail = SeqNull(),
+          pendingHdr = cjsHdr, ioId = ioId
+        );
+        txns[txId] = tx;
+        dataIoToTx[ioId] = txId;
+        dataIoEpoch[ioId] = bootEpoch;
+        fua = (!cfg.hasVwc) || cfg.fixNvmeFuaFlush;
+        send dev, eDevWriteData, (
+          reply = this, ioId = ioId, paddr = paddr,
+          writeBlk0 = true, writeBlk1 = true,
+          val0 = semB0, val1 = semB1,
+          isInplace = false, touchesUnjournaled = false, fua = fua
+        );
+        return;
+      }
+
+      // Handle OP_WRITE_CLONERANGE: same-tx write(dst) [is_initial_pending()] + clone_range(src -> dst)
+      // @ceph-anchor src/crimson/os/seastore/object_data_handler.h:491-501
+      // @ceph-anchor src/crimson/os/seastore/object_data_handler.cc:685-711,1082-1086
+      if (op.req.kind == OP_WRITE_CLONERANGE) {
+        srcExt = op.req.val0;
+        if (srcExt < 0 || srcExt >= 2 || op.req.extId < 0 || op.req.extId >= 2 ||
+            srcExt == op.req.extId || !cache[srcExt].present) {
+          send op.reply, eOpDone, (opId = op.opId, ok = false);
+          return;
+        }
+        if (cfg.hasSecondarySegmented && ShouldBlockIoOnClean()) {
+          cleanWaiters += (sizeof(cleanWaiters), (reply = op.reply, opId = op.opId, req = op.req));
+          MaybeWakeBgCleaner();
+          return;
+        }
+        paddr = AllocPaddr();
+        if (paddr < 0) {
+          if (cfg.hasSecondarySegmented && HasReclaimableSegment()) {
+            if (!cleanerIsRbm) {
+              cleanWaiters += (sizeof(cleanWaiters), (reply = op.reply, opId = op.opId, req = op.req));
+              MaybeWakeBgCleaner();
+              return;
+            }
+            announce eSpecAbort, "Secondary segmented device out of space: make_transaction_manager dropped sms and instantiated RBMCleaner instead of SegmentCleaner";
+          }
+          send op.reply, eOpDone, (opId = op.opId, ok = false);
+          return;
+        }
+        semB0 = cache[srcExt].blk0;
+        semB1 = cache[srcExt].blk1;
+        if (!cfg.fixCloneRangePolicy) {
+          // Upstream bug (even under default seastore_data_delta_based_overwrite == 0!):
+          // edge_mapping.is_initial_pending() returns MERGE_INPLACE -> merge_into_mapping()
+          // sees data.bl == std::nullopt -> bl.append_zero() -> zeroes dst!
+          newB0 = 0;
+          newB1 = 0;
+        } else {
+          newB0 = semB0;
+          newB1 = semB1;
+        }
+        announce eSpecQueueExt, (
+          extId = op.req.extId, present = true, blk0 = semB0, blk1 = semB1
+        );
+        nextTxId = nextTxId + 1;
+        txId = nextTxId;
+        nextIoId = nextIoId + 1;
+        ioId = nextIoId;
+        tx = (
+          txId = txId, opId = op.opId, reply = op.reply, req = op.req,
+          txSrc = TX_MUTATE, stage = STAGE_WAIT_OOL, conflicted = false,
+          extId = op.req.extId, newPaddr = paddr, oldPaddr = -1,
+          isInplaceWrite = false, touchesUnjournaled = false,
+          newBlk0 = newB0, newBlk1 = newB1,
+          semBlk0 = semB0, semBlk1 = semB1, useDeltaClone = false,
+          rec = EmptyRecord(), jSlot = -1, jStartSeq = SeqNull(),
+          pendingNewDirtyTail = SeqNull(), pendingNewAllocTail = SeqNull(),
+          pendingHdr = cjsHdr, ioId = ioId
+        );
+        txns[txId] = tx;
+        dataIoToTx[ioId] = txId;
+        dataIoEpoch[ioId] = bootEpoch;
+        fua = (!cfg.hasVwc) || cfg.fixNvmeFuaFlush;
+        send dev, eDevWriteData, (
+          reply = this, ioId = ioId, paddr = paddr,
+          writeBlk0 = true, writeBlk1 = true,
+          val0 = newB0, val1 = newB1,
+          isInplace = false, touchesUnjournaled = false, fua = fua
+        );
         return;
       }
 
@@ -1897,6 +2230,7 @@ machine SeaStoreRbm {
           extId = op.req.extId, newPaddr = paddr, oldPaddr = ext.paddr,
           isInplaceWrite = false, touchesUnjournaled = false,
           newBlk0 = newB0, newBlk1 = newB1,
+          semBlk0 = newB0, semBlk1 = newB1, useDeltaClone = false,
           rec = EmptyRecord(), jSlot = -1, jStartSeq = SeqNull(),
           pendingNewDirtyTail = SeqNull(), pendingNewAllocTail = SeqNull(),
           pendingHdr = cjsHdr, ioId = ioId
@@ -1932,6 +2266,7 @@ machine SeaStoreRbm {
           extId = op.req.extId, newPaddr = -1, oldPaddr = ext.paddr,
           isInplaceWrite = false, touchesUnjournaled = false,
           newBlk0 = 0, newBlk1 = 0,
+          semBlk0 = 0, semBlk1 = 0, useDeltaClone = false,
           rec = EmptyRecord(), jSlot = -1, jStartSeq = SeqNull(),
           pendingNewDirtyTail = SeqNull(), pendingNewAllocTail = SeqNull(),
           pendingHdr = cjsHdr, ioId = -1
@@ -1981,6 +2316,7 @@ machine SeaStoreRbm {
             extId = -1, newPaddr = -1, oldPaddr = -1,
             isInplaceWrite = false, touchesUnjournaled = false,
             newBlk0 = 0, newBlk1 = 0,
+            semBlk0 = 0, semBlk1 = 0, useDeltaClone = false,
             rec = EmptyRecord(), jSlot = -1, jStartSeq = SeqNull(),
             pendingNewDirtyTail = noTargetNewDirty, pendingNewAllocTail = trimmerAllocTail,
             pendingHdr = cjsHdr, ioId = -1
@@ -2038,6 +2374,7 @@ machine SeaStoreRbm {
             extId = targetExt, newPaddr = ext.paddr, oldPaddr = ext.paddr,
             isInplaceWrite = true, touchesUnjournaled = touchesUnj,
             newBlk0 = ext.blk0, newBlk1 = ext.blk1,
+            semBlk0 = ext.blk0, semBlk1 = ext.blk1, useDeltaClone = false,
             rec = EmptyRecord(), jSlot = -1, jStartSeq = SeqNull(),
             pendingNewDirtyTail = SeqNull(), pendingNewAllocTail = SeqNull(),
             pendingHdr = cjsHdr, ioId = ioId
@@ -2084,6 +2421,7 @@ machine SeaStoreRbm {
             extId = targetExt, newPaddr = paddr, oldPaddr = ext.paddr,
             isInplaceWrite = false, touchesUnjournaled = false,
             newBlk0 = ext.blk0, newBlk1 = ext.blk1,
+            semBlk0 = ext.blk0, semBlk1 = ext.blk1, useDeltaClone = false,
             rec = EmptyRecord(), jSlot = -1, jStartSeq = SeqNull(),
             pendingNewDirtyTail = SeqNull(), pendingNewAllocTail = SeqNull(),
             pendingHdr = cjsHdr, ioId = ioId
@@ -2112,6 +2450,7 @@ machine SeaStoreRbm {
           extId = -1, newPaddr = -1, oldPaddr = -1,
           isInplaceWrite = false, touchesUnjournaled = false,
           newBlk0 = 0, newBlk1 = 0,
+          semBlk0 = 0, semBlk1 = 0, useDeltaClone = false,
           rec = EmptyRecord(), jSlot = -1, jStartSeq = SeqNull(),
           pendingNewDirtyTail = trimmerDirtyTail, pendingNewAllocTail = trimmerHead,
           pendingHdr = cjsHdr, ioId = -1
@@ -2140,6 +2479,13 @@ machine SeaStoreRbm {
       dataIoEpoch -= (res.ioId);
 
       if (!(txId in txns)) {
+        return;
+      }
+      if (cacheClosed) {
+        announce eSpecAbort, "Cache::prepare_record called after Cache::close during SeaStore::umount (#83624)";
+        tx = txns[txId];
+        send tx.reply, eOpDone, (opId = tx.opId, ok = false);
+        txns -= (txId);
         return;
       }
       tx = txns[txId];
@@ -2179,6 +2525,7 @@ machine SeaStoreRbm {
       jIoToTx -= (res.ioId);
       jIoEpoch -= (res.ioId);
       numOutstandingJIo = numOutstandingJIo - 1;
+      UpdateRsState();
 
       // Mark journal IO done and drain write_pipeline->finalize in strict submission order
       // @ceph-anchor circular_bounded_journal.cc:127-140 + ordering_handle.h:29-31
@@ -2234,6 +2581,10 @@ machine SeaStoreRbm {
         return;
       }
       flushIoEpoch -= (ioId);
+      if (hasPendingUmount && ioId == pendingUmountFlushIoId) {
+        DoCloseStore(pendingUmountReply, pendingUmountOpId);
+        return;
+      }
       ks = keys(txns);
       i = 0;
       while (i < sizeof(ks)) {
@@ -2243,6 +2594,7 @@ machine SeaStoreRbm {
           announce eSpecFlushDone, true;
           send tx.reply, eOpDone, (opId = tx.opId, ok = true);
           txns -= (k);
+          MaybeFinishUmount();
           return;
         }
         i = i + 1;
@@ -2259,6 +2611,13 @@ machine SeaStoreRbm {
       var d: tDataExtent;
       var b0: int;
       var b1: int;
+      if (hasPendingRemount) {
+        hasPendingRemount = false;
+        InitVolatileState();
+        RunColdReplay(snap.hdrA, snap.hdrB, snap.journal, snap.extents);
+        send pendingRemountReply, eOpDone, (opId = pendingRemountOpId, ok = true);
+        return;
+      }
       if (!hasPendingRead) {
         return;
       }
@@ -2288,6 +2647,7 @@ machine SeaStoreRbm {
         );
       }
       send pendingReadReply, eOpDone, (opId = pendingReadOpId, ok = true);
+      MaybeFinishUmount();
     }
 
     // @ceph-anchor src/crimson/os/seastore/async_cleaner.cc:clean_space
@@ -2348,6 +2708,12 @@ machine SeaStoreRbm {
       }
       if (hasPendingRead) {
         send pendingReadReply, eOpDone, (opId = pendingReadOpId, ok = false);
+      }
+      if (hasPendingUmount) {
+        send pendingUmountReply, eOpDone, (opId = pendingUmountOpId, ok = false);
+      }
+      if (hasPendingRemount) {
+        send pendingRemountReply, eOpDone, (opId = pendingRemountOpId, ok = false);
       }
 
       InitVolatileState();

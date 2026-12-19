@@ -31,6 +31,7 @@ machine Osd {
   var client: machine;
   var env: machine;
   var pg: machine;
+  var finisher: machine;
 
   // on disk
   var maps: map[int, tMap];
@@ -64,6 +65,7 @@ machine Osd {
   var waitingHealthy: bool;             // STATE_WAITING_FOR_HEALTHY
   var markdowns: int;                   // osd_markdown_log
   var leaseDelayQ: seq[tMsg];           // bounded delay/reordering queue for lease & hb msgs (cfg.leaseChaos)
+  var pmDelayQ: seq[tMsg];              // bounded FIFO-per-peer latency queue for reservation msgs (cfg.pmChaos)
   var settling: bool;
 
   // AsyncReserver: local (recovery, backfill and deletion of our own PGs) and
@@ -81,6 +83,9 @@ machine Osd {
       remote = NewReserver(cfg.maxBackfills);
       others = cfg.others;
       pg = new Pg((cfg = cfg, me = me, osd = this, m = p.m));
+      if (cfg.asyncFinisher) {
+        finisher = new Finisher(pg);
+      }
     }
     on eSetup do (s: (mon: machine, osds: map[int, machine], client: machine, env: machine)) {
       mon = s.mon;
@@ -95,7 +100,8 @@ machine Osd {
       goto Run;
     }
     defer ePeer, eMaps, eWrite, eCrash, eRestart, eOut, eUpThru, ePgTempReq, eResv, eFull, ePreempt, eCommand, eBusy,
-          eOthers, eLink, eHbGrace, eHbPingReq, eClockTick, eLeaseRenewReq, eFlushLeaseDelay, eSettleLeases;
+          eOthers, eLink, eHbGrace, eHbPingReq, eClockTick, eLeaseRenewReq, eFlushLeaseDelay, eSettleLeases,
+          ePmEvent, eSettlePm;
   }
 
   state Run {
@@ -270,6 +276,37 @@ machine Osd {
         send pg, eSettleLeases;
       }
     }
+    on ePmEvent do (op: tOp) {
+      if (running) {
+        send pg, ePmEvent, op;
+      }
+    }
+    on eDelayPmMsg do {
+      var m: tMsg;
+      if (!running || sizeof(pmDelayQ) == 0) {
+        return;
+      }
+      m = pmDelayQ[0];
+      pmDelayQ -= (0);
+      DeliverPmMsg(m);
+      if (sizeof(pmDelayQ) > 0) {
+        send this, eDelayPmMsg;
+      }
+    }
+    on eSettlePm do {
+      var q: seq[tMsg];
+      var i: int;
+      settling = true;
+      if (running) {
+        q = pmDelayQ;
+        pmDelayQ = default(seq[tMsg]);
+        while (i < sizeof(q)) {
+          DeliverPmMsg(q[i]);
+          i = i + 1;
+        }
+        send pg, eSettlePm;
+      }
+    }
     on eCrash do {
       running = false;
       announce mOsdCrashed, (osd = me, inc = crashes);
@@ -298,6 +335,9 @@ machine Osd {
       send pg, ePgOthers, others;
       if (settling) {
         send pg, eSettleLeases;
+        if (cfg.poolMigrationTarget || cfg.poolMigrationSource) {
+          send pg, eSettlePm;
+        }
       }
     }
   }
@@ -313,6 +353,7 @@ machine Osd {
     heldWrites = default(seq[(wid: int, oid: int, epoch: int)]);
     outq = default(map[int, seq[tMsg]]);
     leaseDelayQ = default(seq[tMsg]);
+    pmDelayQ = default(seq[tMsg]);
     failurePending = default(set[int]);
     waitingHealthy = false;
     send pg, ePgCrash;
@@ -599,6 +640,33 @@ machine Osd {
       send this, eFlushLeaseDelay;
       return;
     }
+    if (cfg.pmChaos && !settling && (PmDelayHas(m.dst) || ((m.kind == K_PM_RESERVE || m.kind == K_RESERVE) && sizeof(pmDelayQ) < 3 && $))) {
+      pmDelayQ += (sizeof(pmDelayQ), m);
+      send this, eDelayPmMsg;
+      return;
+    }
+    DeliverPmMsg(m);
+  }
+
+  fun PmDelayHas(dst: int): bool {
+    var i: int;
+    while (i < sizeof(pmDelayQ)) {
+      if (pmDelayQ[i].dst == dst) {
+        return true;
+      }
+      i = i + 1;
+    }
+    return false;
+  }
+
+  fun DeliverPmMsg(m: tMsg) {
+    var q: seq[tMsg];
+    var n: tMap;
+    n = maps[newest];
+    if (!n.up[m.dst] || n.upFrom[m.dst] > m.epSent) {
+      return;
+    }
+    m.toAddr = n.addr[m.dst];
     if (m.dst in outCut) {
       // lossless: queued until the link heals or the peer is marked down
       if (m.dst in outq) {
@@ -722,6 +790,10 @@ machine Osd {
         }
         i = i + 1;
       }
+      // AsyncReserver::do_queues (src/common/AsyncReserver.h:98): min_priority gate
+      if (r.queue[head].prio < cfg.minRecoveryPriority) {
+        return r;
+      }
       if (sizeof(r.inProgress) >= r.max) {
         low = LowestPreemptible(r);
         if (low != -1 && r.inProgress[low].prio < r.queue[head].prio) {
@@ -771,7 +843,11 @@ machine Osd {
     ev.fromResv = true;
     ev.rseq = it.rseq;
     if (it.item == PG_ITEM()) {
-      send pg, eQueued, (evt = ev, es = it.epoch, er = it.epoch, inc = -1);
+      if (cfg.asyncFinisher) {
+        send finisher, eQueued, (evt = ev, es = it.epoch, er = it.epoch, inc = crashes);
+      } else {
+        send pg, eQueued, (evt = ev, es = it.epoch, er = it.epoch, inc = -1);
+      }
     }
   }
 
@@ -791,5 +867,20 @@ machine Osd {
     remote = ResvApply(remote, q, false);
     q.op = RQ_CANCEL;
     remote = ResvApply(remote, q, false);
+  }
+}
+
+// Faithful model of OSDService::async_recovery_finisher (src/common/AsyncReserver.h):
+// delivers AsyncReserver grant/preempt callbacks FIFO with respect to each other,
+// concurrently with the OSD's messenger and OSDMap dispatch to the PG.
+machine Finisher {
+  var pg: machine;
+  start state Run {
+    entry (p: machine) {
+      pg = p;
+    }
+    on eQueued do (q: (evt: tEvt, es: int, er: int, inc: int)) {
+      send pg, eQueued, q;
+    }
   }
 }

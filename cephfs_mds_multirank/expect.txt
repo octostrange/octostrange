@@ -1,0 +1,46 @@
+# Expected results for cephfs_mds_multirank (ceph/ceph main @ 270313dc217a6254bfa06d68d50513edf42cf472)
+# 20 paired Main (violated) / Fix (holds) scenarios (15 mined open/historical Redmine clusters +
+# 5 brand-new unreported defects on 270313dc217) + 1 combined stress + 2 unscripted P chaos suites = 43 test cases.
+tcMdsExportCapIdZeroMain        violated export_cap_id_zero
+tcMdsExportCapIdZeroFix         holds
+tcMdsImportAbortSnapEvalMain    violated import_abort_snap_eval
+tcMdsImportAbortSnapEvalFix     holds
+tcMdsFragFinishPinRefMain       violated frag_finish_pin_ref
+tcMdsFragFinishPinRefFix        holds
+tcMdsFragRollbackProjVerMain    violated frag_rollback_proj_ver
+tcMdsFragRollbackProjVerFix     holds
+tcMdsSubtreeMapReplayMain       violated subtreemap_replay_mismatch
+tcMdsSubtreeMapReplayFix        holds
+tcMdsFileLockRejoiningMain      violated file_lock_survivor_rejoining
+tcMdsFileLockRejoiningFix       holds
+tcMdsLockCacheMigrateMain       violated lock_cache_migrate_assert
+tcMdsLockCacheMigrateFix        holds
+tcMdsGetSessionInstMain         violated get_session_inst_mismatch
+tcMdsGetSessionInstFix          holds
+tcMdsRenameRollbackRefMain      violated rename_rollback_ref_underflow
+tcMdsRenameRollbackRefFix       holds
+tcMdsUnlinkStrayFirstMain       violated unlink_stray_first_assert
+tcMdsUnlinkStrayFirstFix        holds
+tcMdsRejoinFetchCompleteMain    violated rejoin_fetch_complete_assert
+tcMdsRejoinFetchCompleteFix     holds
+tcMdsRejoinWeakOrderPreFix      violated rejoin_weak_unexpected_order
+tcMdsRejoinWeakOrderMain        holds
+tcMdsOpenInoLoopMain            violated open_ino_infinite_retry
+tcMdsOpenInoLoopFix             holds
+tcMdsDiscoverSelfMain           violated discover_self_assert
+tcMdsDiscoverSelfFix            holds
+tcMdsRejoinAuthUndefMain        violated rejoin_auth_undef_assert
+tcMdsRejoinAuthUndefFix         holds
+tcMdsImportLogStartAbortMain    violated import_logstart_abort_crash
+tcMdsImportLogStartAbortFix     holds
+tcMdsConcForceOpenSessMain      violated conc_force_open_session_assert
+tcMdsConcForceOpenSessFix       holds
+tcMdsStaleExportCancelMain      violated stale_export_cancel_tid
+tcMdsStaleExportCancelFix       holds
+tcMdsRejoinWeakNullInodeMain    violated rejoin_weak_null_inode_deref
+tcMdsRejoinWeakNullInodeFix     holds
+tcMdsExportCapsRaceMain         violated export_caps_inflight_race
+tcMdsExportCapsRaceFix          holds
+tcMdsAllFixedStress             holds
+tcMdsChaosExportLockFailover    holds
+tcMdsChaosRenameRejoin          holds

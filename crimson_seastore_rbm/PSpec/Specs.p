@@ -184,3 +184,20 @@ spec SeastoreRbmSafety observes
     }
   }
 }
+
+spec SeastoreCacheSafety observes
+  eCacheAbort,
+  eCacheReadCheck
+{
+  start state Monitor {
+    on eCacheAbort do (msg: string) {
+      assert false, format("SeaStore Cache fatal abort: {0}", msg);
+    }
+
+    on eCacheReadCheck do (r: (laddr: int, expVal: int, gotVal: int)) {
+      assert r.gotVal == r.expVal,
+        format("SeaStore Cache live read corruption at laddr {0}: expected={1}, got={2}",
+               r.laddr, r.expVal, r.gotVal);
+    }
+  }
+}

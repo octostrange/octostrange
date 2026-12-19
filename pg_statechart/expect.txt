@@ -102,3 +102,35 @@ tcPgLeaseEarlyClearFix      holds
 # unscripted choose(...) PG read-lease chaos
 tcPgLeaseChaosAllFixed      holds
 tcPgLeaseChaosMultiInterval holds
+# mined open upstream Ceph trackers on main @ 270313dc217 (#84777, #77096, #77753, #84289, #81632)
+tcPgT_84777_Main            violated RemotePoolMigrationRevoked in Started/ReplicaActive/RepWaitPoolMigrationReserved
+tcPgT_84777_Fix             holds
+tcPgT_77096_Main            violated RemoteReservationRejectedTooFull in Started/Primary/Active/WaitLocalBackfillReserved
+tcPgT_77096_Fix             holds
+tcPgT_77753_Main            violated DeleteInterrupted in Started/ToDelete/WaitDeleteReserved
+tcPgT_77753_Fix             holds
+tcPgT_84289_Main            violated hot state 'NoLease'
+tcPgT_84289_Fix             holds
+tcPgT_81632_Main            violated hot state 'Inactive'
+tcPgT_81632_Fix             holds
+# brand-new live main @ 270313dc217 bugs (silent #44248 regression + pool-migration statechart/reservation bugs)
+tcPgWaitLocalBfRbrRegrMain  violated RemoteBackfillReserved in Started/Primary/Active/WaitLocalBackfillReserved
+tcPgWaitLocalBfRbrRegrFix   holds
+tcPgPmSourceDupDoMain       violated DoPoolMigration in Started/Primary/Active/
+tcPgPmSourceDupDoFix        holds
+tcPgPmRepStaleGrantMain     violated RemotePoolMigrationReserved in Started/ReplicaActive/
+tcPgPmRepStaleGrantFix      holds
+tcPgPmTargetStaleGrantMain  violated RemotePoolMigrationReserved in Started/Primary/Active/
+tcPgPmTargetStaleGrantFix   holds
+tcPgPmRetryStopLeakMain     violated hot state 'Held'
+tcPgPmRetryStopLeakFix      holds
+tcPgPmSuspendReqLeakMain    violated hot state 'Held'
+tcPgPmSuspendReqLeakFix     holds
+tcPgPmOnChangeSpaceLeakMain violated hot state 'SpaceHeld'
+tcPgPmOnChangeSpaceLeakFix  holds
+tcPgPmSuspendQueueLeakMain  violated hot state 'Held'
+tcPgPmSuspendQueueLeakFix   holds
+# unscripted choose(...) pool-migration + zero-init read-lease chaos
+tcPgPmChaosTargetFixed      holds
+tcPgPmChaosSourceFixed      holds
+tcPgLeaseChaosZeroInitFixed holds

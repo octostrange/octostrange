@@ -17,7 +17,14 @@ fun Base(): tCfg {
        fixLeaseUpFromCheck = false, leaseStaleHb = false,
        leaseRealClock = false, leaseHbPing = false, leasePruub = false, leaseChaos = false,
        fixLeaseSentPingUpFrom = false, fixLeasePruubMerge = false, fixLeaseBootPruub = false,
-       fixLeaseDeferClearPruub = false);
+       fixLeaseDeferClearPruub = false,
+       poolMigrationTarget = false, poolMigrationSource = false, pmChaos = false, pmAllowRetryLeak = false,
+       leaseInitZeroInterval = false, fixLeaseInitInterval = false,
+       pendingMerge = false, minRecoveryPriority = 0, fix81632PremergePrio = false,
+       fix84777RepWaitPmRevoked = false, fix77096WaitLocalBfTooFull = false, fix77753WaitDelInterrupted = false,
+       fixWaitLocalBfRbr = false, fixPmActiveReserved = false, fixPmRetryStopLeak = false,
+       fixPmClearTargetReq = false, fixPmActiveDoMigration = false, fixPmReplicaStale = false,
+       fixPmOnChangeUnreserve = false, fixPmEmptyTargetRelease = false, asyncFinisher = false);
   return c;
 }
 
@@ -1125,6 +1132,770 @@ machine TestPgLeaseChaosMultiInterval {
       c.leaseHbPing = true;
       c.leasePruub = true;
       c.leaseChaos = true;
+      c.fixLeaseResetFromPrimary = true;
+      c.fixLeaseResetWedge = true;
+      c.fixLeaseUpFromCheck = true;
+      c.fixLeaseSentPingUpFrom = true;
+      c.fixLeasePruubMerge = true;
+      c.fixLeaseBootPruub = true;
+      c.fixLeaseDeferClearPruub = true;
+      new Main(c);
+    }
+  }
+}
+
+// ------------------------------------------------ mined open Ceph trackers (#84777, #77096, #77753, #84289, #81632)
+
+// #84777 (live main @ 270313dc217): pool migration replica aborts on RemotePoolMigrationRevoked
+// in RepWaitPoolMigrationReserved after stale reserver preempt races with RELEASE + re-REQUEST.
+// @ceph-anchor src/osd/PeeringState.h:RepWaitPoolMigrationReserved
+// @ceph-anchor src/osd/PeeringState.cc:PeeringState::RepNotRecovering::react
+fun Pm84777Script(): seq[tStep] {
+  var s: seq[tStep];
+  s += (sizeof(s), Step(OP_WAIT_CLEAN, 0));
+  s += (sizeof(s), Step(OP_PM_TARGET_START, 0));
+  s += (sizeof(s), WaitState(0, S_MigratingTarget));
+  s += (sizeof(s), Step(OP_PREEMPT, 1));
+  s += (sizeof(s), Step(OP_PM_TARGET_STOP, 0));
+  s += (sizeof(s), Step(OP_PM_TARGET_START, 0));
+  s += (sizeof(s), Step(OP_BUSY, 1));
+  s += (sizeof(s), WaitState(1, S_RepWaitPoolMigrationReserved));
+  s += (sizeof(s), Step(OP_IDLE, 1));
+  s += (sizeof(s), WaitState(0, S_MigratingTarget));
+  s += (sizeof(s), Step(OP_PM_TARGET_STOP, 0));
+  return s;
+}
+machine TestPgT_84777_Main {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Scripted(Pm84777Script());
+      c.poolMigrationTarget = true;
+      c.preempt = true;
+      c.asyncFinisher = true;
+      c.fixPmActiveReserved = true;
+      c.fixPmRetryStopLeak = true;
+      c.fixPmClearTargetReq = true;
+      c.fixPmReplicaStale = true;
+      c.fixPmOnChangeUnreserve = true;
+      c.fixPmEmptyTargetRelease = true;
+      c.fix84777RepWaitPmRevoked = false;
+      new Main(c);
+    }
+  }
+}
+machine TestPgT_84777_Fix {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Scripted(Pm84777Script());
+      c.poolMigrationTarget = true;
+      c.preempt = true;
+      c.asyncFinisher = true;
+      c.fixPmActiveReserved = true;
+      c.fixPmRetryStopLeak = true;
+      c.fixPmClearTargetReq = true;
+      c.fixPmReplicaStale = true;
+      c.fixPmOnChangeUnreserve = true;
+      c.fixPmEmptyTargetRelease = true;
+      c.fix84777RepWaitPmRevoked = true;
+      new Main(c);
+    }
+  }
+}
+
+// #77096 (live main @ 270313dc217): RemoteReservationRejectedTooFull arrives in
+// WaitLocalBackfillReserved -> Crashed (neither WaitLocalBackfillReserved nor Active handles it).
+// @ceph-anchor src/osd/PeeringState.h:WaitLocalBackfillReserved
+// @ceph-anchor src/osd/PeeringState.cc:PeeringState::WaitRemoteBackfillReserved::react
+fun Bf77096Script(): seq[tStep] {
+  var s: seq[tStep];
+  s += (sizeof(s), Step(OP_WAIT_ACTIVE, 0));
+  s += (sizeof(s), Step(OP_WRITE, 0));
+  s += (sizeof(s), Step(OP_WAIT_ACKED, 0));
+  s += (sizeof(s), Step(OP_WRITE, 0));
+  s += (sizeof(s), Step(OP_WAIT_ACKED, 0));
+  s += (sizeof(s), Step(OP_OUT, 1));
+  s += (sizeof(s), WaitState(2, S_RepNotRecovering));
+  s += (sizeof(s), Step(OP_FULL, 2));
+  s += (sizeof(s), WaitState(0, S_WaitRemoteBackfillReserved));
+  s += (sizeof(s), Step(OP_BUSY, 0));
+  s += (sizeof(s), WaitState(0, S_WaitLocalBackfillReserved));
+  s += (sizeof(s), Step(OP_NOT_FULL, 2));
+  s += (sizeof(s), Step(OP_IDLE, 0));
+  return s;
+}
+machine TestPgT_77096_Main {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Fixed(Scripted(Bf77096Script()));
+      c.full = true;
+      c.preempt = true;
+      c.fixWaitLocalBfRbr = true;
+      c.fix77096WaitLocalBfTooFull = false;
+      new Main(c);
+    }
+  }
+}
+machine TestPgT_77096_Fix {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Fixed(Scripted(Bf77096Script()));
+      c.full = true;
+      c.preempt = true;
+      c.fixWaitLocalBfRbr = true;
+      c.fix77096WaitLocalBfTooFull = true;
+      new Main(c);
+    }
+  }
+}
+
+// #77753 (live main @ 270313dc217): DeleteInterrupted received in WaitDeleteReserved -> Crashed
+// when preempt callback races with ToDelete::react(ActMap) reprioritization back to WaitDeleteReserved.
+// @ceph-anchor src/osd/PeeringState.h:WaitDeleteReserved
+// @ceph-anchor src/osd/PeeringState.cc:PeeringState::ToDelete::react
+fun Del77753Script(): seq[tStep] {
+  var s: seq[tStep];
+  s += (sizeof(s), Step(OP_WAIT_ACTIVE, 0));
+  s += (sizeof(s), Step(OP_WRITE, 0));
+  s += (sizeof(s), Step(OP_WAIT_ACKED, 0));
+  s += (sizeof(s), Step(OP_WRITE, 0));
+  s += (sizeof(s), Step(OP_WAIT_ACKED, 0));
+  s += (sizeof(s), Step(OP_WRITE, 0));
+  s += (sizeof(s), Step(OP_WAIT_ACKED, 0));
+  s += (sizeof(s), Step(OP_OUT, 1));
+  s += (sizeof(s), WaitState(1, S_Deleting));
+  s += (sizeof(s), Step(OP_FULL, 1));
+  s += (sizeof(s), Step(OP_BUSY, 1));
+  s += (sizeof(s), WaitState(1, S_WaitDeleteReserved));
+  s += (sizeof(s), WaitState(1, S_Deleting));
+  return s;
+}
+machine TestPgT_77753_Main {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Scripted(Del77753Script());
+      c.nObjects = 6;
+      c.preempt = true;
+      c.full = true;
+      c.asyncFinisher = true;
+      c.fix77753WaitDelInterrupted = false;
+      new Main(c);
+    }
+  }
+}
+machine TestPgT_77753_Fix {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Scripted(Del77753Script());
+      c.nObjects = 6;
+      c.preempt = true;
+      c.full = true;
+      c.asyncFinisher = true;
+      c.fix77753WaitDelInterrupted = true;
+      new Main(c);
+    }
+  }
+}
+
+// #84289 (live main @ 270313dc217): PG created in current epoch never calls advance_map(),
+// leaving PeeringState::readable_interval == 0 (PeeringState.h:1722, only set at PeeringState.cc:614):
+// zero-length read lease causes ops to hang (LAGGY) and primary never obtains a live read lease.
+// @ceph-anchor src/osd/PeeringState.h:readable_interval
+// @ceph-anchor src/osd/PeeringState.cc:PeeringState::advance_map
+machine TestPgT_84289_Main {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Fixed(Base());
+      c.chaos = 0;
+      c.writes = 0;
+      c.leases = true;
+      c.leaseRealClock = true;
+      c.leaseHbPing = true;
+      c.leasePruub = true;
+      c.leaseInitZeroInterval = true;
+      c.fixLeaseInitInterval = false;
+      c.fixLeaseResetFromPrimary = true;
+      c.fixLeaseResetWedge = true;
+      c.fixLeaseUpFromCheck = true;
+      c.fixLeaseSentPingUpFrom = true;
+      c.fixLeasePruubMerge = true;
+      c.fixLeaseBootPruub = true;
+      c.fixLeaseDeferClearPruub = true;
+      new Main(c);
+    }
+  }
+}
+machine TestPgT_84289_Fix {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Fixed(Base());
+      c.chaos = 0;
+      c.writes = 0;
+      c.leases = true;
+      c.leaseRealClock = true;
+      c.leaseHbPing = true;
+      c.leasePruub = true;
+      c.leaseInitZeroInterval = true;
+      c.fixLeaseInitInterval = true;
+      c.fixLeaseResetFromPrimary = true;
+      c.fixLeaseResetWedge = true;
+      c.fixLeaseUpFromCheck = true;
+      c.fixLeaseSentPingUpFrom = true;
+      c.fixLeasePruubMerge = true;
+      c.fixLeaseBootPruub = true;
+      c.fixLeaseDeferClearPruub = true;
+      new Main(c);
+    }
+  }
+}
+
+// #81632 (live main @ 270313dc217): merge-pending PG (PG_STATE_PEERED|PG_STATE_PREMERGE, IO blocked)
+// needing backfill with full-size acting set (pg_temp) only requests OSD_BACKFILL_PRIORITY_BASE (100)
+// instead of OSD_BACKFILL_INACTIVE_PRIORITY_BASE (220); under osd_min_recovery_priority > 100 it
+// cannot acquire backfill reservations and wedges permanently.
+// @ceph-anchor src/osd/PeeringState.cc:PeeringState::get_backfill_priority
+// @ceph-anchor src/osd/PeeringState.cc:PeeringState::Active::react
+fun Merge81632Script(): seq[tStep] {
+  var s: seq[tStep];
+  s += (sizeof(s), Step(OP_WAIT_ACTIVE, 0));
+  s += (sizeof(s), Step(OP_WRITE, 0));
+  s += (sizeof(s), Step(OP_WAIT_ACKED, 0));
+  s += (sizeof(s), Step(OP_WRITE, 0));
+  s += (sizeof(s), Step(OP_WAIT_ACKED, 0));
+  s += (sizeof(s), Step(OP_PENDING_MERGE, 0));
+  s += (sizeof(s), Step(OP_OUT, 1));
+  return s;
+}
+machine TestPgT_81632_Main {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Fixed(Scripted(Merge81632Script()));
+      c.minRecoveryPriority = 150;
+      c.fix81632PremergePrio = false;
+      new Main(c);
+    }
+  }
+}
+machine TestPgT_81632_Fix {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Fixed(Scripted(Merge81632Script()));
+      c.minRecoveryPriority = 150;
+      c.fix81632PremergePrio = true;
+      new Main(c);
+    }
+  }
+}
+
+// ------------------------------------------------ brand-new live main @ 270313dc217 bugs
+
+// NEW BUG 1 (live main @ 270313dc217): commit 899f7e6d97e ("osd: pool migration peering state
+// machine") accidentally removed custom_reaction<RemoteBackfillReserved> from
+// WaitLocalBackfillReserved::reactions (PeeringState.h:1118-1120) while leaving the dead react()
+// method at lines 1122-1125 — silently regressing #44248 on main.
+// @ceph-anchor src/osd/PeeringState.h:WaitLocalBackfillReserved
+fun WaitLocalBfRbrRegrScript(): seq[tStep] {
+  var s: seq[tStep];
+  s = BackfillSetup();
+  s += (sizeof(s), WaitState(0, S_WaitRemoteBackfillReserved));
+  s += (sizeof(s), Step(OP_BUSY, 0));
+  s += (sizeof(s), WaitState(0, S_WaitLocalBackfillReserved));
+  s += (sizeof(s), WaitState(2, S_RepNotRecovering));
+  s += (sizeof(s), Step(OP_IDLE, 0));
+  return s;
+}
+machine TestPgWaitLocalBfRbrRegrMain {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Scripted(WaitLocalBfRbrRegrScript());
+      c.preempt = true;
+      c.deferWhileWaiting = true;
+      c.fixWaitLocalBfRbr = false;
+      new Main(c);
+    }
+  }
+}
+machine TestPgWaitLocalBfRbrRegrFix {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Fixed(Scripted(WaitLocalBfRbrRegrScript()));
+      c.preempt = true;
+      c.fixWaitLocalBfRbr = true;
+      new Main(c);
+    }
+  }
+}
+
+// NEW BUG 2 (live main @ 270313dc217): duplicate DoPoolMigration crashes WaitLocalPoolMigrationReserved
+// or MigratingSource because Active omits DoPoolMigration (PeeringState.h:927-961, 1129-1137, 1169-1175).
+// Triggered when PoolMigrationStoppedTooFull/DeferPoolMigration schedules a DoPoolMigration retry timer
+// while a draining copy signals PoolMigrationStoppedUnfound (PrimaryLogPG.cc:16839-16853) and
+// mark_unfound_lost queues a second DoPoolMigration (PrimaryLogPG.cc:13755-13761).
+// @ceph-anchor src/osd/PeeringState.h:MigratingSource
+// @ceph-anchor src/osd/PeeringState.cc:PeeringState::Active::react
+// @ceph-anchor src/osd/PrimaryLogPG.cc:PrimaryLogPG::stop_pool_migration_unfound
+fun PmSourceDupDoScript(): seq[tStep] {
+  var s: seq[tStep];
+  s += (sizeof(s), Step(OP_WAIT_ACTIVE, 0));
+  s += (sizeof(s), WaitState(0, S_MigratingSource));
+  s += (sizeof(s), Step(OP_PM_SRC_TOOFULL, 0));
+  s += (sizeof(s), WaitState(0, S_NotMigrating));
+  s += (sizeof(s), Step(OP_PM_SRC_UNFOUND, 0));
+  s += (sizeof(s), Step(OP_PM_SRC_MARK_LOST, 0));
+  s += (sizeof(s), WaitState(0, S_MigratingSource));
+  s += (sizeof(s), Step(OP_PM_SRC_DONE, 0));
+  return s;
+}
+machine TestPgPmSourceDupDoMain {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Fixed(Scripted(PmSourceDupDoScript()));
+      c.poolMigrationSource = true;
+      c.fixPmActiveDoMigration = false;
+      new Main(c);
+    }
+  }
+}
+machine TestPgPmSourceDupDoFix {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Fixed(Scripted(PmSourceDupDoScript()));
+      c.poolMigrationSource = true;
+      c.fixPmActiveDoMigration = true;
+      new Main(c);
+    }
+  }
+}
+
+// NEW BUG 3 (live main @ 270313dc217): stale RemotePoolMigrationReserved callback on replica crashes
+// RepRecovering (or RepWaitRecoveryReserved) because ReplicaActive and RepRecovering lack reactions
+// for RemotePoolMigrationReserved (PeeringState.h:1246-1266, 1303-1315; PeeringState.cc:7224-7243, 7376-7388).
+// @ceph-anchor src/osd/PeeringState.h:RepRecovering
+// @ceph-anchor src/osd/PeeringState.cc:PeeringState::RepWaitPoolMigrationReserved::react
+fun PmRepStaleGrantScript(): seq[tStep] {
+  var s: seq[tStep];
+  s += (sizeof(s), Step(OP_WAIT_CLEAN, 0));
+  s += (sizeof(s), Step(OP_PM_TARGET_START, 0));
+  s += (sizeof(s), Step(OP_PREEMPT, 0));
+  s += (sizeof(s), WaitState(0, S_MigratingTarget));
+  s += (sizeof(s), Step(OP_PM_TARGET_STOP, 0));
+  return s;
+}
+machine TestPgPmRepStaleGrantMain {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Scripted(PmRepStaleGrantScript());
+      c.poolMigrationTarget = true;
+      c.preempt = true;
+      c.fix84777RepWaitPmRevoked = true;
+      c.fixPmActiveReserved = true;
+      c.fixPmRetryStopLeak = true;
+      c.fixPmClearTargetReq = true;
+      c.fixPmOnChangeUnreserve = true;
+      c.fixPmReplicaStale = false;
+      new Main(c);
+    }
+  }
+}
+machine TestPgPmRepStaleGrantFix {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Scripted(PmRepStaleGrantScript());
+      c.poolMigrationTarget = true;
+      c.preempt = true;
+      c.fix84777RepWaitPmRevoked = true;
+      c.fixPmActiveReserved = true;
+      c.fixPmRetryStopLeak = true;
+      c.fixPmClearTargetReq = true;
+      c.fixPmOnChangeUnreserve = true;
+      c.fixPmReplicaStale = true;
+      new Main(c);
+    }
+  }
+}
+
+// NEW BUG 4 (live main @ 270313dc217): stale RemotePoolMigrationReserved on primary crashes
+// MigratingTarget or WaitLocalRecoveryReserved because only Clean and WaitRemotePoolMigrationReserved
+// handle it (not Active), and WaitRemotePoolMigrationReserved does not verify the sender shard
+// (PeeringState.h:927-961, 1150-1157; PeeringState.cc:6949-6991, 7894-7902).
+// @ceph-anchor src/osd/PeeringState.h:MigratingTarget
+// @ceph-anchor src/osd/PeeringState.cc:PeeringState::WaitRemotePoolMigrationReserved::react
+fun PmTargetStaleGrantScript(): seq[tStep] {
+  var s: seq[tStep];
+  s += (sizeof(s), Step(OP_WAIT_CLEAN, 0));
+  s += (sizeof(s), Step(OP_PM_TARGET_START, 0));
+  s += (sizeof(s), WaitState(1, S_RepWaitPoolMigrationReserved));
+  s += (sizeof(s), Step(OP_PREEMPT, 0));
+  s += (sizeof(s), WaitState(0, S_Clean));
+  s += (sizeof(s), Step(OP_DO_RECOVERY, 0));
+  s += (sizeof(s), WaitState(0, S_MigratingTarget));
+  s += (sizeof(s), Step(OP_PM_TARGET_STOP, 0));
+  return s;
+}
+machine TestPgPmTargetStaleGrantMain {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Fixed(Scripted(PmTargetStaleGrantScript()));
+      c.poolMigrationTarget = true;
+      c.preempt = true;
+      c.fix84777RepWaitPmRevoked = true;
+      c.fixPmReplicaStale = true;
+      c.fixPmRetryStopLeak = true;
+      c.fixPmClearTargetReq = true;
+      c.fixPmOnChangeUnreserve = true;
+      c.fixPmActiveReserved = false;
+      new Main(c);
+    }
+  }
+}
+machine TestPgPmTargetStaleGrantFix {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Fixed(Scripted(PmTargetStaleGrantScript()));
+      c.poolMigrationTarget = true;
+      c.preempt = true;
+      c.fix84777RepWaitPmRevoked = true;
+      c.fixPmReplicaStale = true;
+      c.fixPmRetryStopLeak = true;
+      c.fixPmClearTargetReq = true;
+      c.fixPmOnChangeUnreserve = true;
+      c.fixPmActiveReserved = true;
+      new Main(c);
+    }
+  }
+}
+
+// NEW BUG 5 (live main @ 270313dc217): uncancelled WaitRemotePoolMigrationReserved::retry() timer
+// (PeeringState.cc:7029-7041) fires in Clean after DoRecovery -> Recovered (PeeringState.cc:7844-7848)
+// already fulfilled the reservation and StopTargetPoolMigration released it; Clean::react(StartTargetPoolMigration)
+// (PeeringState.cc:7885-7891) re-enters MigratingTarget with empty pending_pool_migration_reservation_ops
+// (PrimaryLogPG.cc:16939), permanently leaking remote_reserver + recovery_space on all acting OSDs.
+// @ceph-anchor src/osd/PeeringState.cc:PeeringState::WaitRemotePoolMigrationReserved::retry
+// @ceph-anchor src/osd/PeeringState.cc:PeeringState::Clean::react
+fun PmRetryStopLeakScript(): seq[tStep] {
+  var s: seq[tStep];
+  s += (sizeof(s), Step(OP_WAIT_CLEAN, 0));
+  s += (sizeof(s), Step(OP_BUSY, 1));
+  s += (sizeof(s), Step(OP_PM_TARGET_START, 0));
+  s += (sizeof(s), WaitState(1, S_RepWaitPoolMigrationReserved));
+  s += (sizeof(s), Step(OP_PREEMPT, 0));
+  s += (sizeof(s), WaitState(0, S_Clean));
+  s += (sizeof(s), Step(OP_IDLE, 1));
+  s += (sizeof(s), Step(OP_DO_RECOVERY, 0));
+  s += (sizeof(s), WaitState(0, S_MigratingTarget));
+  s += (sizeof(s), Step(OP_PM_TARGET_STOP, 0));
+  return s;
+}
+machine TestPgPmRetryStopLeakMain {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Fixed(Scripted(PmRetryStopLeakScript()));
+      c.poolMigrationTarget = true;
+      c.preempt = true;
+      c.fix84777RepWaitPmRevoked = true;
+      c.fixPmReplicaStale = true;
+      c.fixPmActiveReserved = true;
+      c.fixPmClearTargetReq = true;
+      c.fixPmOnChangeUnreserve = true;
+      c.fixPmRetryStopLeak = false;
+      new Main(c);
+    }
+  }
+}
+machine TestPgPmRetryStopLeakFix {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Fixed(Scripted(PmRetryStopLeakScript()));
+      c.poolMigrationTarget = true;
+      c.preempt = true;
+      c.fix84777RepWaitPmRevoked = true;
+      c.fixPmReplicaStale = true;
+      c.fixPmActiveReserved = true;
+      c.fixPmClearTargetReq = true;
+      c.fixPmOnChangeUnreserve = true;
+      c.fixPmRetryStopLeak = true;
+      new Main(c);
+    }
+  }
+}
+
+// NEW BUG 6 (live main @ 270313dc217): MigratingTarget::react(DoRecovery / Revoked / RejectedTooFull /
+// RevokedTooFull) and WaitRemotePoolMigrationReserved::react(RejectedTooFull / RevokedTooFull) call
+// on_pool_migration_target_suspended() (replying -ECANCELED/-ENOSPC and clearing pending ops) WITHOUT
+// clearing Active::pool_migration_target_reservation_requested (PeeringState.cc:6882-6916, 7044-7092).
+// Next Recovered entry (PeeringState.cc:7844-7848) spuriously re-enters MigratingTarget with empty
+// pending ops, leaving pool_migration_reservations_granted_target = false and permanently leaking
+// remote_reserver + recovery_space on every acting OSD while wedging future RESERVE ops.
+// @ceph-anchor src/osd/PeeringState.cc:PeeringState::MigratingTarget::react
+// @ceph-anchor src/osd/PeeringState.cc:PeeringState::Recovered::Recovered
+// @ceph-anchor src/osd/PrimaryLogPG.cc:PrimaryLogPG::on_pool_migration_target_reserved
+fun PmSuspendReqLeakScript(): seq[tStep] {
+  var s: seq[tStep];
+  s += (sizeof(s), Step(OP_WAIT_CLEAN, 0));
+  s += (sizeof(s), Step(OP_PM_TARGET_START, 0));
+  s += (sizeof(s), WaitState(0, S_MigratingTarget));
+  s += (sizeof(s), Step(OP_DO_RECOVERY, 0));
+  return s;
+}
+machine TestPgPmSuspendReqLeakMain {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Fixed(Scripted(PmSuspendReqLeakScript()));
+      c.poolMigrationTarget = true;
+      c.fix84777RepWaitPmRevoked = true;
+      c.fixPmReplicaStale = true;
+      c.fixPmActiveReserved = true;
+      c.fixPmRetryStopLeak = true;
+      c.fixPmOnChangeUnreserve = true;
+      c.fixPmClearTargetReq = false;
+      new Main(c);
+    }
+  }
+}
+machine TestPgPmSuspendReqLeakFix {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Fixed(Scripted(PmSuspendReqLeakScript()));
+      c.poolMigrationTarget = true;
+      c.fix84777RepWaitPmRevoked = true;
+      c.fixPmReplicaStale = true;
+      c.fixPmActiveReserved = true;
+      c.fixPmRetryStopLeak = true;
+      c.fixPmOnChangeUnreserve = true;
+      c.fixPmClearTargetReq = true;
+      new Main(c);
+    }
+  }
+}
+
+// NEW BUG 7 (live main @ 270313dc217): PrimaryLogPG::on_change() (PrimaryLogPG.cc:14372-14376) only
+// calls unreserve_recovery_space() if pool_migration_reservations_granted_target is true, even though
+// WaitRemotePoolMigrationReserved::react(RemotePoolMigrationReserved) already called
+// try_reserve_recovery_space() (PeeringState.cc:6959). An interval change during
+// WaitRemotePoolMigrationReserved permanently leaks PG::primary_num_bytes on the target primary.
+// @ceph-anchor src/osd/PrimaryLogPG.cc:PrimaryLogPG::on_change
+// @ceph-anchor src/osd/PeeringState.cc:PeeringState::WaitRemotePoolMigrationReserved::react
+fun PmOnChangeSpaceLeakScript(): seq[tStep] {
+  var s: seq[tStep];
+  s += (sizeof(s), Step(OP_WAIT_CLEAN, 0));
+  s += (sizeof(s), Step(OP_BUSY, 1));
+  s += (sizeof(s), Step(OP_PM_TARGET_START, 0));
+  s += (sizeof(s), WaitState(1, S_RepWaitPoolMigrationReserved));
+  s += (sizeof(s), Step(OP_OUT, 1));
+  s += (sizeof(s), Step(OP_IDLE, 1));
+  return s;
+}
+machine TestPgPmOnChangeSpaceLeakMain {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Fixed(Scripted(PmOnChangeSpaceLeakScript()));
+      c.poolMigrationTarget = true;
+      c.fix84777RepWaitPmRevoked = true;
+      c.fixPmReplicaStale = true;
+      c.fixPmActiveReserved = true;
+      c.fixPmRetryStopLeak = true;
+      c.fixPmClearTargetReq = true;
+      c.fixPmOnChangeUnreserve = false;
+      new Main(c);
+    }
+  }
+}
+machine TestPgPmOnChangeSpaceLeakFix {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Fixed(Scripted(PmOnChangeSpaceLeakScript()));
+      c.poolMigrationTarget = true;
+      c.fix84777RepWaitPmRevoked = true;
+      c.fixPmReplicaStale = true;
+      c.fixPmActiveReserved = true;
+      c.fixPmRetryStopLeak = true;
+      c.fixPmClearTargetReq = true;
+      c.fixPmOnChangeUnreserve = true;
+      new Main(c);
+    }
+  }
+}
+
+// NEW BUG 8 (live main @ 270313dc217): RELEASE + RESERVE queued behind a concurrent
+// RemotePoolMigrationRevoked in MigratingTarget: on_pool_migration_target_suspended()
+// (PrimaryLogPG.cc:16969-16986) cancels and clears pending_pool_migration_reservation_ops,
+// then the queued StartTargetPoolMigration still enters MigratingTarget where
+// on_pool_migration_target_reserved() (PrimaryLogPG.cc:16939-16942) returns early without
+// setting pool_migration_reservations_granted_target or releasing reservations -> permanent
+// remote_reserver + recovery_space leak and wedge on all acting OSDs.
+// @ceph-anchor src/osd/PrimaryLogPG.cc:PrimaryLogPG::on_pool_migration_target_reserved
+// @ceph-anchor src/osd/PrimaryLogPG.cc:PrimaryLogPG::on_pool_migration_target_suspended
+fun PmSuspendQueueLeakScript(): seq[tStep] {
+  var s: seq[tStep];
+  s += (sizeof(s), Step(OP_WAIT_CLEAN, 0));
+  s += (sizeof(s), Step(OP_PM_TARGET_START, 0));
+  s += (sizeof(s), WaitState(0, S_MigratingTarget));
+  s += (sizeof(s), Step(OP_PM_TARGET_STOP, 0));
+  s += (sizeof(s), Step(OP_PM_TARGET_START, 0));
+  s += (sizeof(s), Step(OP_BUSY, 1));
+  s += (sizeof(s), WaitState(1, S_RepWaitPoolMigrationReserved));
+  s += (sizeof(s), Step(OP_IDLE, 1));
+  s += (sizeof(s), WaitState(0, S_MigratingTarget));
+  s += (sizeof(s), Step(OP_PM_TARGET_STOP, 0));
+  return s;
+}
+machine TestPgPmSuspendQueueLeakMain {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Scripted(PmSuspendQueueLeakScript());
+      c.poolMigrationTarget = true;
+      c.preempt = true;
+      c.fix84777RepWaitPmRevoked = true;
+      c.fixPmReplicaStale = true;
+      c.fixPmActiveReserved = true;
+      c.fixPmRetryStopLeak = true;
+      c.fixPmClearTargetReq = true;
+      c.fixPmOnChangeUnreserve = true;
+      c.fixPmEmptyTargetRelease = false;
+      new Main(c);
+    }
+  }
+}
+machine TestPgPmSuspendQueueLeakFix {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Scripted(PmSuspendQueueLeakScript());
+      c.poolMigrationTarget = true;
+      c.preempt = true;
+      c.fix84777RepWaitPmRevoked = true;
+      c.fixPmReplicaStale = true;
+      c.fixPmActiveReserved = true;
+      c.fixPmRetryStopLeak = true;
+      c.fixPmClearTargetReq = true;
+      c.fixPmOnChangeUnreserve = true;
+      c.fixPmEmptyTargetRelease = true;
+      new Main(c);
+    }
+  }
+}
+
+// ------------------------------------------------ unscripted pool-migration + peering chaos
+
+// Unscripted target pool-migration chaos with ALL fixes enabled (residual bug hunter!)
+machine TestPgPmChaosTargetFixed {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Fixed(Base());
+      c.nOsds = 4;
+      c.size = 3;
+      c.minSize = 1;
+      c.writes = 2;
+      c.chaos = 8;
+      c.crash = true;
+      c.falseDown = true;
+      c.outs = true;
+      c.full = true;
+      c.preempt = true;
+      c.commands = true;
+      c.poolMigrationTarget = true;
+      c.pmChaos = true;
+      c.asyncFinisher = true;
+      c.fix84777RepWaitPmRevoked = true;
+      c.fix77096WaitLocalBfTooFull = true;
+      c.fix77753WaitDelInterrupted = true;
+      c.fixWaitLocalBfRbr = true;
+      c.fixPmActiveReserved = true;
+      c.fixPmRetryStopLeak = true;
+      c.fixPmClearTargetReq = true;
+      c.fixPmActiveDoMigration = true;
+      c.fixPmReplicaStale = true;
+      c.fixPmOnChangeUnreserve = true;
+      c.fixPmEmptyTargetRelease = true;
+      new Main(c);
+    }
+  }
+}
+
+// Unscripted source pool-migration chaos with ALL fixes enabled (residual bug hunter!)
+machine TestPgPmChaosSourceFixed {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Fixed(Base());
+      c.nOsds = 3;
+      c.size = 2;
+      c.minSize = 1;
+      c.writes = 2;
+      c.chaos = 8;
+      c.crash = true;
+      c.falseDown = true;
+      c.outs = true;
+      c.full = true;
+      c.preempt = true;
+      c.commands = true;
+      c.poolMigrationSource = true;
+      c.pmChaos = true;
+      c.asyncFinisher = true;
+      c.fix84777RepWaitPmRevoked = true;
+      c.fix77096WaitLocalBfTooFull = true;
+      c.fix77753WaitDelInterrupted = true;
+      c.fixWaitLocalBfRbr = true;
+      c.fixPmActiveReserved = true;
+      c.fixPmRetryStopLeak = true;
+      c.fixPmClearTargetReq = true;
+      c.fixPmActiveDoMigration = true;
+      c.fixPmReplicaStale = true;
+      c.fixPmOnChangeUnreserve = true;
+      c.fixPmEmptyTargetRelease = true;
+      new Main(c);
+    }
+  }
+}
+
+// Unscripted read-lease chaos with #84289 zero-length lease init check enabled & fixed
+machine TestPgLeaseChaosZeroInitFixed {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Fixed(Base());
+      c.nOsds = 4;
+      c.size = 3;
+      c.minSize = 2;
+      c.writes = 2;
+      c.chaos = 7;
+      c.crash = true;
+      c.falseDown = true;
+      c.outs = true;
+      c.minSizeChange = true;
+      c.partitions = true;
+      c.leases = true;
+      c.leaseRealClock = true;
+      c.leaseHbPing = true;
+      c.leasePruub = true;
+      c.leaseChaos = true;
+      c.leaseInitZeroInterval = true;
+      c.fixLeaseInitInterval = true;
       c.fixLeaseResetFromPrimary = true;
       c.fixLeaseResetWedge = true;
       c.fixLeaseUpFromCheck = true;

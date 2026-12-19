@@ -82,8 +82,8 @@ models:
     known_regressions: []
 
   pg_statechart:
-    synced_commit: 86c0b88b685225074d38441539c0b842cb38cf8e
-    synced_at: "2026-12-11T07:00:00Z"
+    synced_commit: 270313dc217a6254bfa06d68d50513edf42cf472
+    synced_at: "2026-12-19T07:15:00Z"
     promoted_prs: []
     known_regressions: []
 
@@ -95,7 +95,7 @@ models:
 
   crimson_seastore_rbm:
     synced_commit: 270313dc217a6254bfa06d68d50513edf42cf472
-    synced_at: "2026-12-17T20:55:00Z"
+    synced_at: "2026-12-19T06:00:00Z"
     promoted_prs: []
     known_regressions: []
 
@@ -119,12 +119,24 @@ models:
 
   rbd_exclusive_lock:
     synced_commit: 270313dc217a6254bfa06d68d50513edf42cf472
-    synced_at: "2026-12-18T07:33:00Z"
+    synced_at: "2026-12-19T05:35:00Z"
     promoted_prs: []
     known_regressions: []
 
   rbd_layering_snap:
     synced_commit: 270313dc217a6254bfa06d68d50513edf42cf472
     synced_at: "2026-12-18T07:04:00Z"
+    promoted_prs: []
+    known_regressions: []
+
+  cephfs_mds_multirank:
+    synced_commit: 270313dc217a6254bfa06d68d50513edf42cf472
+    synced_at: "2026-12-19T05:30:00Z"
+    promoted_prs: []
+    known_regressions: []
+
+  osd_fast_ec:
+    synced_commit: 270313dc217a6254bfa06d68d50513edf42cf472
+    synced_at: "2026-12-19T05:25:00Z"
     promoted_prs: []
     known_regressions: []
