@@ -3,7 +3,7 @@
  * No test case name may be a prefix of another (p check -tc matches by prefix).
  */
 
-module System = { Driver, Store, Rgw, DataSyncWorker, MetaSyncWorker };
+module System = { Driver, MsChaosDriver, Store, Rgw, DataSyncWorker, MetaSyncWorker };
 
 // Combined end-to-end and active-active stress tests
 test tcMsAllFixed [main=TestMsAllFixed]:
@@ -65,3 +65,35 @@ test tcMs71098Post [main=TestMs71098Post]:
 
 test tcMs71098Fix [main=TestMs71098Fix]:
   assert OlhZonesConverge, MetadataZonesConverge, ForwardedS3IamContract in (union System, { TestMs71098Fix });
+
+// Chaos-discovered cls_rgw.cc suspended-bucket stale null link_olh / unlink_instance bugs
+test tcMsStaleNullLinkMain [main=TestMsStaleNullLinkMain]:
+  assert OlhZonesConverge, MetadataZonesConverge, ForwardedS3IamContract in (union System, { TestMsStaleNullLinkMain });
+
+test tcMsStaleNullLinkFix [main=TestMsStaleNullLinkFix]:
+  assert OlhZonesConverge, MetadataZonesConverge, ForwardedS3IamContract in (union System, { TestMsStaleNullLinkFix });
+
+test tcMsStaleNullUnlinkMain [main=TestMsStaleNullUnlinkMain]:
+  assert OlhZonesConverge, MetadataZonesConverge, ForwardedS3IamContract in (union System, { TestMsStaleNullUnlinkMain });
+
+test tcMsStaleNullUnlinkFix [main=TestMsStaleNullUnlinkFix]:
+  assert OlhZonesConverge, MetadataZonesConverge, ForwardedS3IamContract in (union System, { TestMsStaleNullUnlinkFix });
+
+test tcMsNullUnlinkEpochMain [main=TestMsNullUnlinkEpochMain]:
+  assert OlhZonesConverge, MetadataZonesConverge, ForwardedS3IamContract in (union System, { TestMsNullUnlinkEpochMain });
+
+test tcMsNullUnlinkEpochFix [main=TestMsNullUnlinkEpochFix]:
+  assert OlhZonesConverge, MetadataZonesConverge, ForwardedS3IamContract in (union System, { TestMsNullUnlinkEpochFix });
+
+test tcMsClearOlhResurrectMain [main=TestMsClearOlhResurrectMain]:
+  assert OlhZonesConverge, MetadataZonesConverge, ForwardedS3IamContract in (union System, { TestMsClearOlhResurrectMain });
+
+test tcMsClearOlhResurrectFix [main=TestMsClearOlhResurrectFix]:
+  assert OlhZonesConverge, MetadataZonesConverge, ForwardedS3IamContract in (union System, { TestMsClearOlhResurrectFix });
+
+// Unscripted nondeterministic P chaos exploration (choose(...))
+test tcMsChaosDataSync [main=TestMsChaosDataSync]:
+  assert OlhZonesConverge, MetadataZonesConverge, ForwardedS3IamContract in (union System, { TestMsChaosDataSync });
+
+test tcMsChaosMetaIam [main=TestMsChaosMetaIam]:
+  assert OlhZonesConverge, MetadataZonesConverge, ForwardedS3IamContract in (union System, { TestMsChaosMetaIam });

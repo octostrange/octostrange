@@ -44,6 +44,7 @@ event eFinishRecovery: (e: int, inc: int);
 event eRequeueWrite: (w: tW, inc: int);
 event eRequeueMsg: (m: tMsg, inc: int);
 event eLeaseTick: (ep: int, inc: int);
+event eCheckReadable: (ep: int, inc: int);
 // the PG to its OSD, stamped with the process incarnation: what a PG sent
 // before a crash dies with the process
 event eUpThru: (want: int, inc: int);
@@ -156,6 +157,11 @@ machine Pg {
   var actingReadableUntilUb: map[int, int];
   var realClock: int;
   var hbUpFrom: map[int, int];
+  var hbStamps: map[int, tHbStamp];
+  var priorReadableUntilUb: int;
+  var priorReadableDownOsds: set[int];
+  var checkReadablePending: bool;
+  var settledLeases: bool;
   var leaseTicksLeft: int;
 
   start state Init {
@@ -167,10 +173,15 @@ machine Pg {
       maps[1] = p.m;
       newest = 1;
       pgEpoch = 1;
-      realClock = 1110;
+      if (cfg.leaseRealClock) {
+        realClock = 1000;
+      } else {
+        realClock = 1110;
+      }
       o = 0;
       while (o < cfg.nOsds) {
         hbUpFrom[o] = 1;
+        hbStamps[o] = (hasLb = true, lb = 0, hasUb = true, ub = 0, upFrom = 1);
         o = o + 1;
       }
       // the PG was created in epoch 1 on its acting set, empty
@@ -195,7 +206,8 @@ machine Pg {
       goto Run;
     }
     defer ePgMaps, ePgMsg, ePgWrite, ePgCrash, ePgRestart, ePgFull, eQueued, eRecoveryTick, eFinishRecovery,
-          eRequeueWrite, eRequeueMsg, ePgOthers, eLeaseTick;
+          eRequeueWrite, eRequeueMsg, ePgOthers, eLeaseTick, eCheckReadable, eHbPingReq, eClockTick,
+          eLeaseRenewReq, eSettleLeases;
   }
 
   state Run {
@@ -209,6 +221,9 @@ machine Pg {
         maps[b.maps[i].epoch] = b.maps[i];
         newest = b.maps[i].epoch;
         i = i + 1;
+      }
+      if (cfg.leaseRealClock) {
+        SyncClock();
       }
       // OSD::consume_map: forget a withheld creation for a PG whose acting
       // set no longer has this OSD
@@ -298,6 +313,7 @@ machine Pg {
       pendingCreate = false;
       heldWrites = default(seq[tW]);          // the OSD's slot waiters die with it
       hbUpFrom = default(map[int, int]);      // OSD process died; OSDService::hb_stamps cleared
+      hbStamps = default(map[int, tHbStamp]);
       ClearMemory();
     }
     on ePgRestart do {
@@ -320,12 +336,83 @@ machine Pg {
         return;
       }
       leaseTicksLeft = leaseTicksLeft - 1;
-      realClock = realClock + 15;
+      if (cfg.leaseRealClock) {
+        SyncClock();
+        if (settledLeases) {
+          realClock = realClock + 2;
+        } else if (cfg.leaseChaos) {
+          realClock = realClock + 2 + choose(10);
+        } else {
+          realClock = realClock + 5;
+        }
+      } else {
+        realClock = realClock + 15;
+      }
       Handle(Evt(E_RenewLease));
       if (leaseTicksLeft > 0) {
         send this, eLeaseTick, (ep = info.h.sis, inc = incarnation);
       }
       AfterEvent();
+    }
+    on eCheckReadable do (t: (ep: int, inc: int)) {
+      var target: int;
+      if (!running || !hasPg || t.inc != incarnation || !cfg.leasePruub) {
+        return;
+      }
+      if (lpr > t.ep) {
+        return;
+      }
+      checkReadablePending = false;
+      SyncClock();
+      if (Test(B_WAIT) && priorReadableUntilUb > Mnow()) {
+        if (settledLeases || $) {
+          target = priorReadableUntilUb + MyStartup();
+          if (target > realClock) {
+            realClock = target;
+          }
+        }
+      }
+      Handle(Evt(E_CheckReadable));
+      AfterEvent();
+    }
+    on eHbPingReq do (peer: int) {
+      if (running && cfg.leaseHbPing) {
+        SendHbPing(peer);
+      }
+    }
+    on eClockTick do (delta: int) {
+      if (running && cfg.leaseRealClock && delta > 0) {
+        SyncClock();
+        realClock = realClock + delta;
+        if (hasPg && cfg.leasePruub && Test(B_WAIT) && Mnow() >= priorReadableUntilUb) {
+          QueueCheckReadable();
+        }
+      }
+    }
+    on eLeaseRenewReq do {
+      if (running && hasPg && cfg.leases && IsIn(S_Active)) {
+        Handle(Evt(E_RenewLease));
+        AfterEvent();
+      }
+    }
+    on eSettleLeases do {
+      var target: int;
+      settledLeases = true;
+      if (!running || !hasPg || !cfg.leases) {
+        return;
+      }
+      SyncClock();
+      if (cfg.leasePruub && Test(B_WAIT)) {
+        target = priorReadableUntilUb + MyStartup();
+        if (target > realClock) {
+          realClock = target;
+        }
+        QueueCheckReadable();
+      }
+      if (IsPrimary() && IsIn(S_Active) && readableUntil <= Mnow()) {
+        leaseTicksLeft = 2;
+        send this, eLeaseTick, (ep = info.h.sis, inc = incarnation);
+      }
     }
   }
 
@@ -514,7 +601,7 @@ machine Pg {
   fun EnterState(s: tS, why: tE) {
     chart += (sizeof(chart), s);
     print format("osd.{0} e{1} enter {2} ({3})", me, pgEpoch, StateName(s), EventName(why));
-    if (Parent(s) == S_Active || Parent(s) == S_ReplicaActive || Parent(s) == S_ToDelete) {
+    if (Parent(s) == S_Active || Parent(s) == S_ReplicaActive || Parent(s) == S_ToDelete || (cfg.leases && s == S_GetInfo)) {
       send env, eNoteState, (osd = me, st = s);
     }
     Enter(s);
@@ -548,6 +635,14 @@ machine Pg {
     acting = ActingSet(maps[pgEpoch]);
     lpr = pgEpoch;
     if (cfg.leases) {
+      if (cfg.leasePruub && cfg.fixLeasePruubMerge && info.h.pruub > 0) {
+        priorReadableUntilUb = Mnow() + info.h.pruub;
+      }
+      if (cfg.leasePruub && cfg.fixLeaseBootPruub && incarnation > 0 && (info.lis > 0 || info.h.lis > 0)) {
+        if (Mnow() + LEASE_INTERVAL() > priorReadableUntilUb) {
+          priorReadableUntilUb = Mnow() + LEASE_INTERVAL();
+        }
+      }
       OnNewIntervalLease();
     }
     EnterState(S_Initial, E_NullEvt);
@@ -585,6 +680,9 @@ machine Pg {
     readableUntilUbFromPrimary = 0;
     readableUntilUbSent = 0;
     actingReadableUntilUb = default(map[int, int]);
+    priorReadableUntilUb = 0;
+    priorReadableDownOsds = default(set[int]);
+    checkReadablePending = false;
     leaseTicksLeft = 0;
     RecoveryClear();
   }
@@ -700,6 +798,10 @@ machine Pg {
         (!osdActive || !Map().up[m.dst])) {
       return;
     }
+    if (cfg.leaseRealClock) {
+      SyncClock();
+      m.sendReal = realClock;
+    }
     m.epSent = pgEpoch;
     m.pinc = incarnation;
     send osd, eOut, m;
@@ -708,6 +810,17 @@ machine Pg {
   // a peer message the OSD has the map for
   fun HandleMsg(m: tMsg) {
     var ev: tEvt;
+    if (m.kind == K_HB_PING) {
+      HandleHbPing(m);
+      return;
+    }
+    if (m.kind == K_HB_PING_REPLY) {
+      HandleHbPingReply(m);
+      return;
+    }
+    if (cfg.leaseRealClock && m.sendReal > realClock) {
+      realClock = m.sendReal;
+    }
     if (!hasPg) {
       NoPg(m);
       return;
@@ -893,9 +1006,18 @@ machine Pg {
   // @ceph-anchor src/osd/PeeringState.cc:recalc_readable_until
   // @ceph-anchor src/osd/PeeringState.cc:proc_lease
   // @ceph-anchor src/osd/PeeringState.cc:proc_lease_ack
-  // @ceph-anchor src/osd/OSD.h:get_peer_clock_delta
+  // @ceph-anchor src/osd/PeeringState.h:sent_ping
+  // @ceph-anchor src/osd/PeeringState.h:got_ping
+  // @ceph-anchor src/osd/PeeringState.h:got_ping_reply
+  // @ceph-anchor src/osd/PeeringState.h:get_peer_clock_delta
+  // @ceph-anchor src/osd/PeeringState.cc:check_prior_readable_down_osds
+  // @ceph-anchor src/osd/PrimaryLogPG.cc:recheck_readable
 
   fun LEASE_INTERVAL(): int { return 10; }
+
+  fun IsNonPrimary(): bool {
+    return Contains(acting, me) && !IsPrimary();
+  }
 
   fun StartupTimeOf(upFrom: int): int {
     if (upFrom <= 1) {
@@ -907,6 +1029,17 @@ machine Pg {
   fun SyncClock() {
     var base: int;
     var minStart: int;
+    if (cfg.leaseRealClock) {
+      base = maps[newest].realTime;
+      minStart = MyStartup();
+      if (minStart > base) {
+        base = minStart;
+      }
+      if (base > realClock) {
+        realClock = base;
+      }
+      return;
+    }
     base = 1000 + info.h.sis * 100 + 10;
     minStart = MyStartup() + 10;
     if (minStart > base) {
@@ -918,6 +1051,12 @@ machine Pg {
   }
 
   fun MyStartup(): int {
+    if (cfg.leaseRealClock) {
+      if (me in maps[newest].upStart) {
+        return maps[newest].upStart[me];
+      }
+      return 0;
+    }
     return StartupTimeOf(Map().upFrom[me]);
   }
 
@@ -926,11 +1065,209 @@ machine Pg {
     return realClock - MyStartup();
   }
 
+  // pg_history_t::refresh_prior_readable_until_ub (src/osd/osd_types.h:3240-3251)
+  fun RefreshPruub(now: int, ub: int): int {
+    if (now >= ub) {
+      info.h.pruub = 0;
+      return 0;
+    }
+    info.h.pruub = ub - now;
+    return ub;
+  }
+
+  // PeeringState::clear_prior_readable_until_ub (PeeringState.h:2505-2509)
+  fun ClearPriorReadableUntilUb() {
+    priorReadableUntilUb = 0;
+    priorReadableDownOsds = default(set[int]);
+    info.h.pruub = 0;
+  }
+
+  // PeeringState::check_prior_readable_down_osds (PeeringState.cc:1470-1492)
+  // On upstream main @ 270313dc217, GetInfo::get_infos (line 8911) and
+  // Peering::react(AdvMap) (line 6164) call this during peering and clear
+  // prior_readable_until_ub BEFORE probe peers have replied (incomplete #53326 fix).
+  fun CheckPriorReadableDownOsds(m: tMap, allowClear: bool): bool {
+    var o: int;
+    var rem: set[int];
+    var changed: bool;
+    foreach (o in priorReadableDownOsds) {
+      if (IsDead(m, o)) {
+        changed = true;
+      } else {
+        rem += (o);
+      }
+    }
+    priorReadableDownOsds = rem;
+    if (changed && sizeof(priorReadableDownOsds) == 0 && (allowClear || !cfg.fixLeaseDeferClearPruub)) {
+      ClearPriorReadableUntilUb();
+      return true;
+    }
+    return false;
+  }
+
+  fun QueueCheckReadable() {
+    if (!checkReadablePending) {
+      checkReadablePending = true;
+      send this, eCheckReadable, (ep = lpr, inc = incarnation);
+    }
+  }
+
+  // PrimaryLogPG::recheck_readable (PrimaryLogPG.cc:967-1011)
+  fun RecheckReadable() {
+    var mnow: int;
+    var w: seq[tW];
+    var i: int;
+    if (!Test(B_WAIT) && !Test(B_LAGGY)) {
+      return;
+    }
+    mnow = Mnow();
+    if (Test(B_WAIT)) {
+      if (mnow < priorReadableUntilUb) {
+        QueueCheckReadable();
+      } else {
+        Clear(B_WAIT);
+        ClearPriorReadableUntilUb();
+        if (Test(B_ACTIVE)) {
+          announce mIntervalWritable, (osd = me, sis = info.h.sis, realTime = realClock, acting = acting);
+          if (readableUntil > mnow) {
+            announce mActiveLease, (osd = me, inc = incarnation, sis = info.h.sis, realRu = readableUntil + MyStartup());
+          }
+        }
+      }
+    }
+    if (Test(B_LAGGY)) {
+      if (readableUntil > 0 && mnow < readableUntil) {
+        Clear(B_LAGGY);
+      }
+    }
+    if (!Test(B_WAIT) && !Test(B_LAGGY)) {
+      w = queuedWrites;
+      queuedWrites = default(seq[tW]);
+      i = 0;
+      while (i < sizeof(w)) {
+        send this, eRequeueWrite, (w = w[i], inc = incarnation);
+        i = i + 1;
+      }
+    }
+  }
+
+  // OSD::heartbeat -> HeartbeatStamps::sent_ping (OSD.cc:6366, PeeringState.h:176-185)
+  fun SendHbPing(peer: int) {
+    var m: tMsg;
+    var st: tHbStamp;
+    if (!running || peer == me || peer < 0 || peer >= cfg.nOsds || !maps[newest].up[peer]) {
+      return;
+    }
+    SyncClock();
+    m = Msg(K_HB_PING, me, peer, newest, newest);
+    m.hbUpFrom = maps[newest].upFrom[me];
+    m.hbSendMono = Mnow();
+    m.sendReal = realClock;
+    if (peer in hbStamps) {
+      st = hbStamps[peer];
+      if (st.hasLb) {
+        if (!cfg.fixLeaseSentPingUpFrom || st.upFrom == maps[newest].upFrom[peer]) {
+          m.hbHasDeltaUb = true;
+          m.hbDeltaUb = 0 - st.lb;
+        }
+      }
+    }
+    m.pinc = incarnation;
+    send osd, eOut, m;
+  }
+
+  // OSD::handle_osd_ping PING -> HeartbeatStamps::got_ping (OSD.cc:5966, PeeringState.h:187-202)
+  fun HandleHbPing(m: tMsg) {
+    var st: tHbStamp;
+    var newLb: int;
+    var r: tMsg;
+    if (!running || !cfg.leaseHbPing) {
+      return;
+    }
+    SyncClock();
+    if (cfg.leaseRealClock && m.sendReal > realClock) {
+      realClock = m.sendReal;
+    }
+    if (m.src in hbStamps) {
+      st = hbStamps[m.src];
+    }
+    if (m.hbUpFrom < st.upFrom) {
+      return;
+    }
+    if (m.hbUpFrom > st.upFrom) {
+      st.upFrom = m.hbUpFrom;
+    }
+    newLb = m.hbSendMono - Mnow();
+    st.hasLb = true;
+    st.lb = newLb;
+    if (m.hbHasDeltaUb && (!cfg.fixLeaseSentPingUpFrom || m.hbDeltaUb >= newLb)) {
+      st.hasUb = true;
+      st.ub = m.hbDeltaUb;
+    } else {
+      st.hasUb = false;
+      st.ub = 0;
+    }
+    hbStamps[m.src] = st;
+    r = Msg(K_HB_PING_REPLY, me, m.src, newest, newest);
+    r.toAddr = m.hbFromAddr;
+    r.hbUpFrom = maps[newest].upFrom[me];
+    r.hbSendMono = Mnow();
+    r.hbHasDeltaUb = true;
+    r.hbDeltaUb = 0 - newLb;
+    r.sendReal = realClock;
+    r.pinc = incarnation;
+    send osd, eOut, r;
+  }
+
+  // OSD::handle_osd_ping PING_REPLY -> HeartbeatStamps::got_ping_reply (OSD.cc:6225, PeeringState.h:204-210)
+  fun HandleHbPingReply(m: tMsg) {
+    var st: tHbStamp;
+    var newLb: int;
+    if (!running || !cfg.leaseHbPing) {
+      return;
+    }
+    SyncClock();
+    if (cfg.leaseRealClock && m.sendReal > realClock) {
+      realClock = m.sendReal;
+    }
+    if (m.src in hbStamps) {
+      st = hbStamps[m.src];
+    }
+    if (cfg.fixLeaseSentPingUpFrom) {
+      if (m.hbUpFrom < st.upFrom) {
+        return;
+      }
+      if (m.hbUpFrom > st.upFrom) {
+        st.upFrom = m.hbUpFrom;
+      }
+    }
+    newLb = m.hbSendMono - Mnow();
+    st.hasLb = true;
+    st.lb = newLb;
+    if (m.hbHasDeltaUb && (!cfg.fixLeaseSentPingUpFrom || m.hbDeltaUb >= newLb)) {
+      st.hasUb = true;
+      st.ub = m.hbDeltaUb;
+    } else {
+      st.hasUb = false;
+      st.ub = 0;
+    }
+    hbStamps[m.src] = st;
+  }
+
   fun OnNewIntervalLease() {
     var i: int;
     var o: int;
     SyncClock();
+    announce mOsdLeftInterval, (osd = me, sis = info.h.sis);
     leaseTicksLeft = 0;
+    if (cfg.leasePruub) {
+      if (readableUntilUb > priorReadableUntilUb) {
+        priorReadableUntilUb = readableUntilUb;
+      }
+      priorReadableUntilUb = RefreshPruub(Mnow(), priorReadableUntilUb);
+      priorReadableDownOsds = default(set[int]);
+      checkReadablePending = false;
+    }
     if (!cfg.leaseStaleHb) {
       i = 0;
       while (i < sizeof(acting)) {
@@ -953,7 +1290,15 @@ machine Pg {
         readableUntil = 0;
         readableUntilUb = 0;
       }
-      RenewLease(Mnow());
+      if (!cfg.leasePruub) {
+        RenewLease(Mnow());
+      } else {
+        readableUntilUbSent = 0;
+      }
+    } else if (cfg.leasePruub && cfg.fixLeaseResetWedge) {
+      readableUntil = 0;
+      readableUntilUb = 0;
+      readableUntilUbSent = 0;
     }
   }
 
@@ -967,6 +1312,12 @@ machine Pg {
     }
     if (IsIn(S_Active)) {
       announce mPrimaryLeaseRu, (osd = me, sis = info.h.sis, realRu = readableUntil + MyStartup(), acting = acting, mnowReal = realClock);
+      if (Test(B_ACTIVE) && !Test(B_WAIT) && readableUntil > now) {
+        announce mActiveLease, (osd = me, inc = incarnation, sis = info.h.sis, realRu = readableUntil + MyStartup());
+      }
+      if (readableUntil > now) {
+        send env, eNoteLease, info.h.sis;
+      }
     }
   }
 
@@ -999,6 +1350,7 @@ machine Pg {
       o = acting[i];
       if (o != me) {
         m = Msg(K_LEASE, me, o, pgEpoch, pgEpoch);
+        m.hasLease = true;
         m.leaseRu = readableUntil;
         m.leaseRuub = readableUntilUbSent;
         m.leaseInterval = LEASE_INTERVAL();
@@ -1009,15 +1361,21 @@ machine Pg {
     }
   }
 
-  // PeeringState::proc_lease (PeeringState.cc:1085-1115)
+  // PeeringState::proc_lease (PeeringState.cc:1367-1410)
   fun ProcLease(m: tMsg) {
     var pOsd: int;
     var haveDelta: bool;
+    var haveLb: bool;
+    var haveUb: bool;
     var delta: int;
     var deltaLb: int;
     var deltaUb: int;
+    var st: tHbStamp;
     var ru: int;
     var ruub: int;
+    if (cfg.leasePruub && !IsNonPrimary()) {
+      return;
+    }
     SyncClock();
     if (m.sendReal > realClock) {
       realClock = m.sendReal;
@@ -1026,19 +1384,40 @@ machine Pg {
       readableUntilUbFromPrimary = m.leaseRuub;
     }
     pOsd = Primary();
-    haveDelta = (pOsd in hbUpFrom);
-    if (haveDelta && cfg.fixLeaseUpFromCheck && hbUpFrom[pOsd] != Map().upFrom[pOsd]) {
-      haveDelta = false;
-    }
-    if (haveDelta) {
-      delta = StartupTimeOf(Map().upFrom[me]) - StartupTimeOf(hbUpFrom[pOsd]);
-      deltaLb = delta - 1;
-      deltaUb = delta + 1;
-      ru = m.leaseRu - deltaUb;
-      ruub = m.leaseRuub - deltaLb;
-    } else {
+    if (cfg.leaseHbPing) {
+      if (pOsd in hbStamps) {
+        st = hbStamps[pOsd];
+        if (!cfg.fixLeaseUpFromCheck || st.upFrom == Map().upFrom[pOsd]) {
+          haveLb = st.hasLb;
+          deltaLb = st.lb;
+          haveUb = st.hasUb;
+          deltaUb = st.ub;
+        }
+      }
       ru = 0;
-      ruub = Mnow() + m.leaseInterval;
+      if (m.leaseRu > 0 && haveUb) {
+        ru = m.leaseRu - deltaUb;
+      }
+      if (haveLb) {
+        ruub = m.leaseRuub - deltaLb;
+      } else {
+        ruub = Mnow() + m.leaseInterval;
+      }
+    } else {
+      haveDelta = (pOsd in hbUpFrom);
+      if (haveDelta && cfg.fixLeaseUpFromCheck && hbUpFrom[pOsd] != Map().upFrom[pOsd]) {
+        haveDelta = false;
+      }
+      if (haveDelta) {
+        delta = StartupTimeOf(Map().upFrom[me]) - StartupTimeOf(hbUpFrom[pOsd]);
+        deltaLb = delta - 1;
+        deltaUb = delta + 1;
+        ru = m.leaseRu - deltaUb;
+        ruub = m.leaseRuub - deltaLb;
+      } else {
+        ru = 0;
+        ruub = Mnow() + m.leaseInterval;
+      }
     }
     if (ru > readableUntil) {
       readableUntil = ru;
@@ -1050,13 +1429,22 @@ machine Pg {
       readableUntilUb = ruub;
     }
     announce mReplicaLeaseUb, (osd = me, sis = info.h.sis, realRuub = readableUntilUb + MyStartup());
+    if (readableUntil > 0) {
+      announce mReplicaLeaseRu, (osd = me, sis = info.h.sis, realRu = readableUntil + MyStartup(), mnowReal = realClock);
+      if (Test(B_ACTIVE) && readableUntil > Mnow()) {
+        announce mActiveLease, (osd = me, inc = incarnation, sis = info.h.sis, realRu = readableUntil + MyStartup());
+      }
+    }
   }
 
-  // PeeringState::proc_lease_ack (PeeringState.cc:1117-1139)
+  // PeeringState::proc_lease_ack (PeeringState.cc:1412-1436)
   fun ProcLeaseAck(from: int, ackRuub: int) {
     var wasMin: bool;
     var a: int;
+    var oldRu: int;
+    var now: int;
     SyncClock();
+    now = Mnow();
     a = ackRuub;
     if (cfg.fixLeaseResetFromPrimary && a > readableUntilUbSent) {
       a = readableUntilUbSent;
@@ -1070,9 +1458,16 @@ machine Pg {
       actingReadableUntilUb[from] = a;
     }
     if (wasMin) {
+      oldRu = readableUntil;
       RecalcReadableUntil();
+      if (cfg.leasePruub && now >= oldRu) {
+        RecheckReadable();
+      }
     }
     announce mPrimaryLeaseRu, (osd = me, sis = info.h.sis, realRu = readableUntil + MyStartup(), acting = acting, mnowReal = realClock);
+    if (Test(B_ACTIVE) && !Test(B_WAIT) && readableUntil > Mnow()) {
+      announce mActiveLease, (osd = me, inc = incarnation, sis = info.h.sis, realRu = readableUntil + MyStartup());
+    }
     if (readableUntil > Mnow()) {
       send env, eNoteLease, info.h.sis;
     }
@@ -1101,6 +1496,24 @@ machine Pg {
   // PeeringState::update_history
   fun UpdateHistory(h: tHistory) {
     var nh: tHistory;
+    var mnow: int;
+    if (cfg.leasePruub) {
+      mnow = Mnow();
+      priorReadableUntilUb = RefreshPruub(mnow, priorReadableUntilUb);
+      nh = MergeHistoryLease(info.h, h, cfg.fixLeasePruubMerge);
+      if (nh != info.h) {
+        info.h = nh;
+        if (info.h.lec >= info.h.sis) {
+          pi = EmptyPI();
+        }
+        if (info.h.pruub == 0) {
+          priorReadableUntilUb = 0;
+        } else {
+          priorReadableUntilUb = mnow + info.h.pruub;
+        }
+      }
+      return;
+    }
     nh = MergeHistory(info.h, h);
     if (nh != info.h) {
       info.h = nh;
@@ -1113,6 +1526,9 @@ machine Pg {
   // PeeringState::build_prior
   fun BuildPriorSet() {
     prior = BuildPrior(pi, info.h.les, up, acting, Map());
+    if (cfg.leasePruub) {
+      priorReadableDownOsds = prior.down;
+    }
     if (prior.pgDown) {
       Set(B_DOWN);
     }
@@ -1130,6 +1546,9 @@ machine Pg {
         Send(m);
         infoRequested += (o);
       }
+    }
+    if (cfg.leasePruub) {
+      CheckPriorReadableDownOsds(Map(), false);
     }
   }
 
@@ -1337,13 +1756,20 @@ machine Pg {
     var o: int;
     var m: tMsg;
     var p: tInfo;
+    if (cfg.leasePruub) {
+      priorReadableUntilUb = RefreshPruub(Mnow(), priorReadableUntilUb);
+    }
     foreach (o in arb) {
       if (o != me) {
         if (o in peerInfo) {
           p = peerInfo[o];
           p.les = info.les;
           p.lis = info.lis;
-          p.h = MergeHistory(p.h, info.h);
+          if (cfg.leasePruub) {
+            p.h = MergeHistoryLease(p.h, info.h, cfg.fixLeasePruubMerge);
+          } else {
+            p.h = MergeHistory(p.h, info.h);
+          }
           peerInfo[o] = p;
         }
         m = Msg(K_INFO, me, o, pgEpoch, pgEpoch);
@@ -1373,6 +1799,9 @@ machine Pg {
 
   fun SendNotify() {
     var m: tMsg;
+    if (cfg.leasePruub) {
+      priorReadableUntilUb = RefreshPruub(Mnow(), priorReadableUntilUb);
+    }
     m = Msg(K_NOTIFY, me, Primary(), pgEpoch, pgEpoch);
     m.info = info;
     m.pi = pi;
@@ -1404,8 +1833,21 @@ machine Pg {
     return RES_DISCARD;
   }
   fun R_Reset_ActMap(ev: tEvt): tResult {
+    var i: int;
+    var o: int;
     if (sendNotify && Primary() >= 0) {
       SendNotify();
+    }
+    // PeeringState::Reset::react(ActMap): ps->update_heartbeat_peers() (PeeringState.cc:5981, OSD.cc:5793,6366)
+    if (cfg.leaseHbPing) {
+      i = 0;
+      while (i < sizeof(acting)) {
+        o = acting[i];
+        if (o != me && $) {
+          SendHbPing(o);
+        }
+        i = i + 1;
+      }
     }
     Transit(S_Reset, S_Started, ev.e);
     return RES_TRANSIT;
@@ -1507,6 +1949,9 @@ machine Pg {
     }
     if (needUpThru && m.upThru[me] >= info.h.sis) {
       needUpThru = false;
+    }
+    if (cfg.leasePruub) {
+      CheckPriorReadableDownOsds(m, false);
     }
     return RES_FORWARD;
   }
@@ -1950,6 +2395,16 @@ machine Pg {
     if (!IsPrimary()) {
       return;
     }
+    if (cfg.leasePruub) {
+      RenewLease(Mnow());
+      if (cfg.fixLeaseDeferClearPruub) {
+        CheckPriorReadableDownOsds(Map(), true);
+      }
+      if (sizeof(priorReadableDownOsds) == 0) {
+        ClearPriorReadableUntilUb();
+      }
+      priorReadableUntilUb = RefreshPruub(Mnow(), priorReadableUntilUb);
+    }
     foreach (o in arb) {
       if (o != me) {
         assert o in peerInfo, format("osd.{0} activating without info from osd.{1}", me, o);
@@ -1963,6 +2418,13 @@ machine Pg {
           if (!(VNum(p.lu) == 0 && p.lu == p.tail)) {
             m = Msg(K_INFO, me, o, pgEpoch, pgEpoch);
             m.info = info;
+            if (cfg.leasePruub) {
+              m.hasLease = true;
+              m.leaseRu = readableUntil;
+              m.leaseRuub = readableUntilUbSent;
+              m.leaseInterval = LEASE_INTERVAL();
+              m.sendReal = realClock;
+            }
             Send(m);
           } else {
             m = Msg(K_LOG, me, o, pgEpoch, lpr);
@@ -2005,6 +2467,13 @@ machine Pg {
               }
               i = i + 1;
             }
+          }
+          if (cfg.leasePruub) {
+            m.hasLease = true;
+            m.leaseRu = readableUntil;
+            m.leaseRuub = readableUntilUbSent;
+            m.leaseInterval = LEASE_INTERVAL();
+            m.sendReal = realClock;
           }
           Send(m);
         }
@@ -2065,6 +2534,10 @@ machine Pg {
   // Active::all_activated_and_committed
   fun AllActivatedAndCommitted() {
     assert IsPrimary(), format("osd.{0} all_activated_and_committed but not primary", me);
+    if (cfg.leasePruub) {
+      RenewLease(Mnow());
+      SendLeases();
+    }
     Post(Evt(E_AllReplicasActivated));
   }
 
@@ -2128,6 +2601,9 @@ machine Pg {
         Set(B_UNDERSIZED);
       }
     }
+    if (cfg.leasePruub && CheckPriorReadableDownOsds(m, true)) {
+      RecheckReadable();
+    }
     return RES_FORWARD;
   }
   fun R_Active_ActMap(ev: tEvt): tResult {
@@ -2156,6 +2632,9 @@ machine Pg {
   fun R_Active_MInfoRec(ev: tEvt): tResult {
     assert IsPrimary(), format("osd.{0} Active info but not primary", me);
     assert sizeof(arb) > 0, format("osd.{0} Active info with no acting_recovery_backfill", me);
+    if (cfg.leasePruub && ev.m.hasLeaseAck) {
+      ProcLeaseAck(ev.m.src, ev.m.leaseAckRuub);
+    }
     if (ev.m.src in arb && !(ev.m.src in peerActivated)) {
       peerActivated += (ev.m.src);
       if (sizeof(peerActivated) == sizeof(arb)) {
@@ -2200,6 +2679,17 @@ machine Pg {
     } else {
       Set(B_ACTIVE);
     }
+    if (cfg.leasePruub) {
+      if (priorReadableUntilUb > Mnow()) {
+        Set(B_WAIT);
+        QueueCheckReadable();
+      } else if (Test(B_ACTIVE)) {
+        announce mIntervalWritable, (osd = me, sis = info.h.sis, realTime = realClock, acting = acting);
+        if (readableUntil > Mnow()) {
+          announce mActiveLease, (osd = me, inc = incarnation, sis = info.h.sis, realRu = readableUntil + MyStartup());
+        }
+      }
+    }
     info.h.les = info.les;
     info.h.lis = info.lis;
     SharePgInfo();
@@ -2217,7 +2707,9 @@ machine Pg {
     }
     ReplayPeered();
     if (cfg.leases) {
-      SendLeases();
+      if (!cfg.leasePruub) {
+        SendLeases();
+      }
       leaseTicksLeft = 2;
       send this, eLeaseTick, (ep = info.h.sis, inc = incarnation);
     }
@@ -2243,7 +2735,12 @@ machine Pg {
     }
     return RES_DISCARD;
   }
-  fun R_Active_CheckReadable(ev: tEvt): tResult { return RES_DISCARD; }
+  fun R_Active_CheckReadable(ev: tEvt): tResult {
+    if (cfg.leasePruub) {
+      RecheckReadable();
+    }
+    return RES_DISCARD;
+  }
   fun R_Active_PgCreateEvt(ev: tEvt): tResult { return RES_DISCARD; }
 
   // PrimaryLogPG::on_activate_complete
@@ -2391,6 +2888,9 @@ machine Pg {
       st = MergeLog(Store(), info.lb, ev.m.log, ev.m.tail, ev.m.info.lu);
       SetStore(st);
     }
+    if (cfg.leasePruub && ev.m.hasLease) {
+      ProcLease(ev.m);
+    }
     assert Head(log, info.tail) == info.lu, format("osd.{0} log head {1} != last_update {2}", me, Head(log, info.tail), info.lu);
     Post(ActivateEvt(ev.m.info.les));
     Transit(S_Stray, S_ReplicaActive, ev.e);
@@ -2401,6 +2901,9 @@ machine Pg {
     if (info.lu > ev.m.info.lu) {
       st = RewindDivergent(Store(), info.lb, ev.m.info.lu);
       SetStore(st);
+    }
+    if (cfg.leasePruub && ev.m.hasLease) {
+      ProcLease(ev.m);
     }
     assert ev.m.info.lu == info.lu,
       format("osd.{0} Stray got info at {1} while at {2}", me, ev.m.info.lu, info.lu);
@@ -2443,6 +2946,9 @@ machine Pg {
     st = MergeLog(Store(), info.lb, ev.m.log, ev.m.tail, ev.m.info.lu);
     SetStore(st);
     assert Head(log, info.tail) == info.lu, format("osd.{0} log head {1} != last_update {2}", me, Head(log, info.tail), info.lu);
+    if (cfg.leasePruub && ev.m.hasLease) {
+      ProcLease(ev.m);
+    }
     return RES_DISCARD;
   }
   fun R_ReplicaActive_MTrim(ev: tEvt): tResult {
@@ -2461,11 +2967,18 @@ machine Pg {
     i.h.lis = i.h.sis;
     m = Msg(K_INFO, me, Primary(), pgEpoch, pgEpoch);
     m.info = i;
+    if (cfg.leasePruub) {
+      m.hasLeaseAck = true;
+      m.leaseAckRuub = readableUntilUbFromPrimary;
+    }
     Send(m);
     if (Writeable()) {
       Set(B_ACTIVE);
     } else {
       Set(B_PEERED);
+    }
+    if (cfg.leasePruub && Test(B_ACTIVE) && readableUntil > Mnow()) {
+      announce mActiveLease, (osd = me, inc = incarnation, sis = info.h.sis, realRu = readableUntil + MyStartup());
     }
     ReplayPeered();                           // PG::on_activate_committed
     return RES_DISCARD;
@@ -4038,8 +4551,8 @@ machine Pg {
 
   fun TryWrite(w: tW) {
     var i: int;
-    if (!Test(B_ACTIVE)) {
-      queuedWrites += (sizeof(queuedWrites), w);  // waiting_for_active
+    if (!Test(B_ACTIVE) || (cfg.leasePruub && Test(B_WAIT))) {
+      queuedWrites += (sizeof(queuedWrites), w);  // waiting_for_active / waiting_for_readable (PG_STATE_WAIT)
       return;
     }
     if (w.oid in missing || IsDegradedOrBackfilling(w.oid)) {

@@ -74,7 +74,16 @@ type tCfg = (
   fixLeaseResetFromPrimary: bool,   // reset readable_until_ub_from_primary on new interval + clamp in proc_lease_ack
   fixLeaseResetWedge: bool,         // reset readable_until / recalc unconditionally on new interval + <= in proc_lease_ack
   fixLeaseUpFromCheck: bool,        // verify hb_stamps[0]->up_from == osdmap->get_up_from(primary) in proc_lease
-  leaseStaleHb: bool                // model heartbeat lag keeping previous up_from in hb_stamps across primary restart
+  leaseStaleHb: bool,               // model heartbeat lag keeping previous up_from in hb_stamps across primary restart
+  // Faithful unscripted read-lease chaos extensions + newly-discovered live main fixes
+  leaseRealClock: bool,             // Mon-tracked causal real clock & per-incarnation upStart
+  leaseHbPing: bool,                // faithful HeartbeatStamps sent_ping/got_ping/got_ping_reply exchange
+  leasePruub: bool,                 // faithful prior_readable_until_ub, pg_history_t::merge, PG_STATE_WAIT, piggybacked leases
+  leaseChaos: bool,                 // enable unscripted Env read-lease chaos + Osd lease/hb delay/reordering
+  fixLeaseSentPingUpFrom: bool,     // check hb_stamps[peer].up_from == upFrom[peer] in sent_ping + up_from in got_ping_reply + lb<=ub guard
+  fixLeasePruubMerge: bool,         // fix pg_history_t::merge min-clobber on equal lis + restore persisted pruub in init()/load
+  fixLeaseBootPruub: bool,          // initialize conservative prior_readable_until_ub = mnow + readable_interval on fast OSD restart
+  fixLeaseDeferClearPruub: bool     // defer clear_prior_readable_until_ub in check_prior_readable_down_osds until activate()/Active
 );
 
 enum tOp {
@@ -84,13 +93,16 @@ enum tOp {
   OP_CUT, OP_CUT1, OP_HEAL, // the cluster link osd<->peer fails (OP_CUT1: osd->peer only), heals
   OP_ISOLATE,               // every cluster link of osd fails
   OP_WAIT_ACTIVE, OP_WAIT_UP, OP_WAIT_ACKED, OP_WAIT_CLEAN, OP_HOLD_MAPS, OP_RELEASE_MAPS,
-  OP_WAIT_LEASE, OP_WAIT_REP_LEASE
+  OP_WAIT_LEASE, OP_WAIT_REP_LEASE,
+  OP_HB_PING, OP_CLOCK_TICK, OP_RENEW_LEASE
 }
 type tStep = (op: tOp, osd: int, st: tS, peer: int);   // st: OP_WAIT_STATE's state; peer: OP_CUT*
 
 // ---------------------------------------------------------------- PG data
 
-type tHistory = (created: int, les: int, lis: int, lec: int, sis: int);
+type tHbStamp = (hasLb: bool, lb: int, hasUb: bool, ub: int, upFrom: int);
+
+type tHistory = (created: int, les: int, lis: int, lec: int, sis: int, pruub: int);
 
 type tInfo = (
   lu: int,                  // last_update
@@ -125,7 +137,10 @@ type tMap = (
   fullOsds: set[int],       // OSDs with the FULL state bit (OSDMap::check_full)
   pgTemp: seq[int],
   size: int,
-  minSize: int
+  minSize: int,
+  realTime: int,            // (model) Mon real clock when epoch published
+  upStart: map[int, int],   // (model) real startup_time of each OSD's current upFrom incarnation
+  deadAt: map[int, int]     // OSDMap::osd_xinfo_t::dead_epoch
 );
 
 fun LB_MAX(): int { return 1000; }
@@ -153,7 +168,9 @@ enum tKind {
   K_REMOVE,                 // MOSDPGRemove
   K_BACKFILL_REMOVE,        // MOSDPGBackfillRemove
   K_LEASE,                  // MOSDPGLease
-  K_LEASE_ACK               // MOSDPGLeaseAck
+  K_LEASE_ACK,              // MOSDPGLeaseAck
+  K_HB_PING,                // MOSDPing::PING
+  K_HB_PING_REPLY           // MOSDPing::PING_REPLY
 }
 
 // MRecoveryReserve and MBackfillReserve ops
@@ -192,11 +209,19 @@ type tMsg = (
   res: tRes,
   prio: int,
   // PG read lease payloads
+  hasLease: bool,
+  hasLeaseAck: bool,
   leaseRu: int,
   leaseRuub: int,
   leaseInterval: int,
   leaseAckRuub: int,
-  sendReal: int
+  sendReal: int,
+  // HeartbeatStamps ping payloads (MOSDPing)
+  hbUpFrom: int,
+  hbSendMono: int,
+  hbHasDeltaUb: bool,
+  hbDeltaUb: int,
+  hbFromAddr: int
 );
 
 // ------------------------------------------------------------- events
@@ -239,7 +264,7 @@ event eResv: tResvReq;
 
 event ePeer: tMsg;
 event eMaps: seq[tMap];
-event eBoot: (osd: int, have: int, addr: int);
+event eBoot: (osd: int, have: int, addr: int, restarted: bool);
 event eAlive: (osd: int, addr: int, want: int, version: int);
 event ePgTemp: (osd: int, addr: int, want: seq[int], epoch: int, forced: bool);
 event eDied: (osd: int, addr: int);
@@ -276,6 +301,11 @@ event eNoteExit: int;       // an OSD shut itself down (marked down too often)
 event eNoteState: (osd: int, st: tS);
 event eNoteLease: int;      // primary received lease ack in interval sis
 event eNoteRepLease: int;   // replica received non-zero readable_until in interval sis
+event eHbPingReq: int;      // Env -> Osd -> Pg: trigger MOSDPing::PING to peer
+event eClockTick: int;      // Env -> Osd -> Pg: advance local realClock by delta
+event eLeaseRenewReq;       // Env -> Osd -> Pg: trigger RenewLease on primary
+event eFlushLeaseDelay;     // Osd self-event: deliver one delayed lease/hb message
+event eSettleLeases;        // Env -> Osd -> Pg: flush delayed lease/hb msgs & settle WAIT/leases
 
 // monitor-only
 event mMap: (epoch: int, sis: int);
@@ -292,6 +322,11 @@ event mDeleted: int;
 event mReserve: (osd: int, pgOsd: int, local: bool, held: bool);
 event mReplicaLeaseUb: (osd: int, sis: int, realRuub: int);
 event mPrimaryLeaseRu: (osd: int, sis: int, realRu: int, acting: seq[int], mnowReal: int);
+event mReplicaLeaseRu: (osd: int, sis: int, realRu: int, mnowReal: int);
+event mActiveLease: (osd: int, inc: int, sis: int, realRu: int);
+event mIntervalWritable: (osd: int, sis: int, realTime: int, acting: seq[int]);
+event mOsdCrashed: (osd: int, inc: int);
+event mOsdLeftInterval: (osd: int, sis: int);
 
 // ------------------------------------------------------------- helpers
 
@@ -377,8 +412,12 @@ fun HasBeenUpSince(m: tMap, o: int, e: int): bool {
   return m.up[o] && m.upFrom[o] <= e;
 }
 
+fun IsDead(m: tMap, o: int): bool {
+  return o in m.deadAt && m.deadAt[o] > m.upFrom[o];
+}
+
 fun EmptyHistory(): tHistory {
-  return (created = 0, les = 0, lis = 0, lec = 0, sis = 0);
+  return (created = 0, les = 0, lis = 0, lec = 0, sis = 0, pruub = 0);
 }
 
 fun EmptyInfo(): tInfo {
@@ -395,6 +434,44 @@ fun MergeHistory(h: tHistory, o: tHistory): tHistory {
   if (o.lis > h.lis) { h.lis = o.lis; }
   if (o.lec > h.lec) { h.lec = o.lec; }
   return h;
+}
+
+// pg_history_t::merge (src/osd/osd_types.h:3105-3117)
+fun MergeHistoryLease(h: tHistory, o: tHistory, fixPruubMerge: bool): tHistory {
+  var created: int;
+  var les: int;
+  var lis: int;
+  var lec: int;
+  var pruub: int;
+  created = h.created;
+  les = h.les;
+  lis = h.lis;
+  lec = h.lec;
+  pruub = h.pruub;
+  if (o.created > created) { created = o.created; }
+  if (o.les > les) { les = o.les; }
+  if (o.lis > lis) {
+    lis = o.lis;
+    if (fixPruubMerge) {
+      if (o.pruub > pruub) {
+        pruub = o.pruub;
+      }
+    } else {
+      pruub = o.pruub;
+    }
+  } else if (o.lis == lis) {
+    if (fixPruubMerge) {
+      if (o.pruub > pruub) {
+        pruub = o.pruub;
+      }
+    } else {
+      if (o.pruub < pruub) {
+        pruub = o.pruub;
+      }
+    }
+  }
+  if (o.lec > lec) { lec = o.lec; }
+  return (created = created, les = les, lis = lis, lec = lec, sis = h.sis, pruub = pruub);
 }
 
 fun Supersedes(newer: set[int], older: set[int]): bool {

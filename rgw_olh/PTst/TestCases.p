@@ -171,3 +171,23 @@ test tcOlhT_83208_Post [main=TestOlhT_83208_Post]:
 
 test tcOlhT_83208_Fix [main=TestOlhT_83208_Fix]:
   assert OlhInvariants in { Driver, Store, Rgw, TestOlhT_83208_Fix };
+
+// Unscripted nondeterministic P chaos tests (choose(...))
+test tcOlhChaosVersioned [main=TestOlhChaosVersioned]:
+  assert OlhInvariants in { OlhChaosDriver, Store, Rgw, TestOlhChaosVersioned };
+
+test tcOlhChaosSuspended [main=TestOlhChaosSuspended]:
+  assert OlhInvariants in { OlhChaosDriver, Store, Rgw, TestOlhChaosSuspended };
+
+// Chaos-discovered upstream bug: unguarded unconditional writes over pure OLH head
+test tcOlhPureOlhUncondPutMain [main=TestOlhPureOlhUncondPutMain]:
+  assert OlhInvariants in { Driver, Store, Rgw, TestOlhPureOlhUncondPutMain };
+
+test tcOlhPureOlhUncondPutFix [main=TestOlhPureOlhUncondPutFix]:
+  assert OlhInvariants in { Driver, Store, Rgw, TestOlhPureOlhUncondPutFix };
+
+test tcOlhPureOlhCopySelfMain [main=TestOlhPureOlhCopySelfMain]:
+  assert OlhInvariants in { Driver, Store, Rgw, TestOlhPureOlhCopySelfMain };
+
+test tcOlhPureOlhCopySelfFix [main=TestOlhPureOlhCopySelfFix]:
+  assert OlhInvariants in { Driver, Store, Rgw, TestOlhPureOlhCopySelfFix };

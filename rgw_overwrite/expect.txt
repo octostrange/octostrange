@@ -631,3 +631,19 @@ tcT_82183_Post                     violated recreated a deleted old bucket index
 tcT_82183_Fix                      holds
 tcT_74207_Post                     violated cursor jumped backwards
 tcT_74207_Fix                      holds
+
+# Unscripted nondeterministic P chaos tests (choose(...))
+tcChaosRgwCore                     holds
+tcChaosRgwMpuReshard               holds
+
+# Chaos-discovered upstream bug: CompleteMultipartUpload check_previously_completed() ignores preconditions
+tcCondCompleteReplayMain           violated without changing the head of key 1
+tcCondCompleteReplayFix            holds
+
+# Chaos-discovered cross-PR bug (#74065 x #72103/#75026 x #72116): orphaned mpIndex on recovery
+tcRecoverMpIndexOrphanMain         violated orphaned in the multipart namespace
+tcRecoverMpIndexOrphanFix          holds
+
+# Chaos-discovered upstream bug: UploadPart after crashed/failed Complete + Put + GC returns 409 BucketAlreadyExists
+tcPartUpdateAfterCompleteMain      violated BucketAlreadyExists
+tcPartUpdateAfterCompleteFix       holds

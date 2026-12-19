@@ -45,7 +45,12 @@ All 6 monitors live in [PSpec/Monitors.p](PSpec/Monitors.p):
   3. **RADOS `-ENOENT` Read Bypass (`tcPercBugEnoentReadBypass` / `tcPercFixedEnoentReadBypass`):** Reading a non-existent RADOS object returns `-ENOENT` before `cls_percolator::get` executes, skipping `max_ts` updates. Fixed by keeping newly created objects unsynced (`synced_interval = 0`) and requiring `assert_exists()` on `sync_max_ts`.
   4. **Partial Async Commit Fallback + Recovery Split-Brain (`tcPercBugPartialAsyncFallback`, `tcPercBugBadFallbackRollback`, `tcPercFixedPartialAsyncFallback`):** If Primary prewrites `use_async_commit=true` and a Secondary falls back to 2PC (`use_async_commit=false`), ignoring `!use_async_commit` in `CheckSecondaryLocks` causes split-brain `commit_ts` / retroactive SI violations, whereas naively rolling back the secondary inside `CheckSecondaryLocks` causes an **Atomicity violation** if Primary already committed via 2PC! Fixed by returning `STATUS_NON_ASYNC_LOCK` without rolling back secondary and re-running `CheckTxnStatus(primary, fallback_2pc=true)`.
 
-## Scenarios (26 total: 14 sound `holds` + 12 paired buggy `violated`)
+## Scenarios (28 total: 16 sound `holds` + 12 paired buggy `violated`)
+
+Includes 2 unscripted `choose(...)` P chaos suites (`tcPercChaosMultiTxn` and `tcPercChaosFailover`, verified across 40,000 Ramp-3 schedules each — 80,000 Ramp-3 / 100,000 cumulative schedules across `--sch-random`, `--sch-pct 5`, `--sch-pos`, and `--sch-feedbackpct 5` with 0 violations):
+
+- **`tcPercChaosMultiTxn`**: 3 RADOS objects, 2 waves of concurrent 1PC / Async Commit / 2PC / Read-Modify-Write / snapshot-reader transactions with arbitrary key permutations, `-ENOENT` objects, mid-prewrite & post-ack crashes, staggered causal chains, lock resolution, and 3-phase MVCC GC.
+- **`tcPercChaosFailover`**: All of the above combined with a concurrent `PercFailoverInjector` injecting OSD restarts (`ePgFailover`), `A -> B -> A` peering flaps (`ePgAbaLeave`/`ePgAbaReturn` restoring stale RAM), TSO clock bumps, interval-1 `sync_max_ts`, and partial Async Commit 2PC fallbacks.
 
 Run with:
 
@@ -53,4 +58,4 @@ Run with:
 ./run.sh rados_percolator 20000 16
 ```
 
-See [expect.txt](expect.txt) for all 26 test cases (all verified at 20,000 PCT-3 schedules).
+See [expect.txt](expect.txt) for all 28 test cases.

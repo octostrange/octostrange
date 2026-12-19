@@ -57,6 +57,7 @@ fun CfgMain(): tCfg {
     fixNvmeFuaFlush = false,
     fixInplaceConflictGuard = false,
     fixInplaceSafeWrites = false,
+    fixPostRollCommittedTo = false,
     fixSecondarySegCleaner = true,
     hasVwc = false,
     allowHeaderTear = false,
@@ -80,6 +81,7 @@ fun CfgAllFixed(): tCfg {
     fixNvmeFuaFlush = true,
     fixInplaceConflictGuard = true,
     fixInplaceSafeWrites = true,
+    fixPostRollCommittedTo = true,
     fixSecondarySegCleaner = true,
     hasVwc = false,
     allowHeaderTear = false,
@@ -274,30 +276,44 @@ machine TestRbmHdrOrderMain {
       var f1: seq[tOpReq];
       var f2: seq[tOpReq];
       var f3: seq[tOpReq];
+      var f4: seq[tOpReq];
       var post: seq[tOpReq];
 
       c = CfgAllFixed();
       c.fixHeaderUpdateOrder = false;
-      c.fixMutateUpdatesCjsTail = false; // upstream main: MUTATE does not write CBJ header
-      c.fixRollReplayOverlap = false;    // upstream main: replay does not bound rolled scan at oldTail.off
       c.deltaOverwriteEnabled = true;
 
-      setup += (0, OpCreate(0, 11, 12));   // (0,0) -> dirtyTail=(0,0)
-      setup += (1, OpDelta(0, 0, 15, 0));  // (0,1) -> ext 0 dirtyFrom=(0,1)
-      setup += (2, OpCreate(1, 21, 22));   // (0,2) -> ext 1 created at (0,2) (> (0,1)!)
-      setup += (3, OpTrimAlloc());         // (0,3) -> persists header dirtyTail=(0,1)
+      // Advance cleanly to seg 1 so ext 0's dirty delta lands at (1,0) and ext 1 at (1,1)
+      setup += (0, OpCreate(0, 11, 12));   // (0,0)
+      setup += (1, OpCreate(1, 21, 22));   // (0,1)
+      setup += (2, OpTrimAlloc());         // (0,2)
+      setup += (3, OpTrimAlloc());         // (0,3)
       setup += (4, OpTrimAlloc());         // (0,4)
       setup += (5, OpTrimAlloc());         // (0,5)
-      setup += (6, OpTrimAlloc());         // (0,6) -> diskHdr.dirtyTail=(0,1)
+      setup += (6, OpTrimAlloc());         // (0,6)
+      setup += (7, OpTrimAlloc());         // (0,7) -> writtenTo=(0,8)
+      setup += (8, OpDelta(0, 0, 15, 0));  // (1,0) -> ext 0 dirtyFrom=(1,0), diskHdr.dirtyTail=(1,0)
+      setup += (9, OpRemap(1, 2, 29, 30)); // (1,1) -> ext 1=(29,30) (> (1,0)!)
+      setup += (10, OpTrimAlloc());        // (1,2) -> diskHdr.dirtyTail=(1,0), used=3
+      setup += (11, OpTrimAlloc());        // (1,3) -> used=4
+      setup += (12, OpTrimAlloc());        // (1,4) -> used=5
+      setup += (13, OpTrimAlloc());        // (1,5) -> writtenTo=(1,6), diskHdr.dirtyTail=(1,0), used=6, avail=1
 
-      f1 += (0, OpTrimDirty(0, false));    // (0,7) -> cleans ext 0, advances dirtyTail (0,1)->(0,7), write_header in-flight!
-      f2 += (0, OpRead(1));                // lets f1 pass STAGE_WAIT_OOL into STAGE_WAIT_HEADER
-      f2 += (1, OpRemap(0, 2, 16, 17));    // rolls to (1,0), used=1<4, commits -> committed_to=(1,1)!
-      f2 += (2, OpDelta(0, 0, 18, 0));     // writes (1,1) (used=2<4, committed_to.seg=1) OVER old_dirty_tail=(0,1)!
-      f2 += (3, OpCrash());                // powerloss drops write_header((0,7)) -> skips (0,2)..(0,7), LOSES ext 1!
+      // f1 holds WritePipeline::Finalize across write_header((1,6)) while advancing dirtyTail (1,0)->(1,6)
+      // in RAM BEFORE write_header hits disk! f2 and f3 wake from spaceWaiters, enter OrderedConcurrent
+      // device_submission: f2 writes (1,7), f3 rolls to (2,0) with committedTo=(1,7), overwriting slot (1,0)!
+      f1 += (0, OpTrimDirty(0, false));    // (1,6) -> cleans ext 0, advances dirtyTail=(1,6) before write_header!
+      f2 += (0, OpDelta(1, 0, 31, 0));     // (1,7) -> blocks in spaceWaiters until f1 advances dirtyTail
+      f3 += (0, OpRemap(0, 2, 16, 17));    // rolls to (2,0) with committedTo=(1,7), overwriting old_dirty_tail=(1,0)!
+      f4 += (0, OpRead(1));
+      f4 += (1, OpRead(1));
+      f4 += (2, OpRead(1));
+      f4 += (3, OpCrash());                // powerloss drops write_header((1,6)) -> rejects (1,0), LOSES ext 1!
 
       fibers += (0, f1);
       fibers += (1, f2);
+      fibers += (2, f3);
+      fibers += (3, f4);
       new FiberDriver((cfg = c, setup = setup, fibers = fibers, post = post));
     }
   }
@@ -311,29 +327,40 @@ machine TestRbmHdrOrderFix {
       var fibers: seq[seq[tOpReq]];
       var f1: seq[tOpReq];
       var f2: seq[tOpReq];
+      var f3: seq[tOpReq];
+      var f4: seq[tOpReq];
       var post: seq[tOpReq];
 
       c = CfgAllFixed();
-      c.fixMutateUpdatesCjsTail = false; // identical to Main except fixHeaderUpdateOrder=true!
-      c.fixRollReplayOverlap = false;
       c.deltaOverwriteEnabled = true;
 
       setup += (0, OpCreate(0, 11, 12));
-      setup += (1, OpDelta(0, 0, 15, 0));
-      setup += (2, OpCreate(1, 21, 22));
+      setup += (1, OpCreate(1, 21, 22));
+      setup += (2, OpTrimAlloc());
       setup += (3, OpTrimAlloc());
       setup += (4, OpTrimAlloc());
       setup += (5, OpTrimAlloc());
       setup += (6, OpTrimAlloc());
+      setup += (7, OpTrimAlloc());
+      setup += (8, OpDelta(0, 0, 15, 0));
+      setup += (9, OpRemap(1, 2, 29, 30));
+      setup += (10, OpTrimAlloc());
+      setup += (11, OpTrimAlloc());
+      setup += (12, OpTrimAlloc());
+      setup += (13, OpTrimAlloc());
 
       f1 += (0, OpTrimDirty(0, false));
-      f2 += (0, OpRead(1));
-      f2 += (1, OpRemap(0, 2, 16, 17));
-      f2 += (2, OpDelta(0, 0, 18, 0));
-      f2 += (3, OpCrash());
+      f2 += (0, OpDelta(1, 0, 31, 0));
+      f3 += (0, OpRemap(0, 2, 16, 17));
+      f4 += (0, OpRead(1));
+      f4 += (1, OpRead(1));
+      f4 += (2, OpRead(1));
+      f4 += (3, OpCrash());
 
       fibers += (0, f1);
       fibers += (1, f2);
+      fibers += (2, f3);
+      fibers += (3, f4);
       new FiberDriver((cfg = c, setup = setup, fibers = fibers, post = post));
     }
   }
@@ -832,6 +859,372 @@ machine TestRbmT_75598_Fix {
       c.hasSecondarySegmented = true;
       c.fixSecondarySegCleaner = true;
       new Driver((cfg = c, script = ScriptT_75598()));
+    }
+  }
+}
+
+// ============================================================================
+// Scenario 10 (DISCOVERED BY CHAOS): Pipelined post-roll record at (seg, off>0)
+// carries committed_to.segment_seq = seg-1; once min(dirty_tail, alloc_tail)
+// advances to (seg, off>0), cold mount starts scan_valid_records_cursor(tail)
+// with cursor.last_committed = JOURNAL_SEQ_NULL -> is_record_segment_seq_invalid()
+// rejects the first live record -> SILENT PERMANENT DATA LOSS! (Default RBM+CBJ)
+// @ceph-anchor circular_bounded_journal.cc:121-132,280-327
+// @ceph-anchor record_submitter.cc:319-349 + seastore_types.h:1008,3112,3157-3159
+// ============================================================================
+fun ScriptPostRollTail(): seq[seq[tOpReq]] {
+  var sc: seq[seq[tOpReq]];
+  // Advance seg 0 cleanly to the roll boundary writtenTo=(0,8), committedTo=(0,8)
+  sc += (sizeof(sc), One(OpCreate(0, 10, 20)));     // (0,0)
+  sc += (sizeof(sc), One(OpRemap(0, 2, 11, 21)));   // (0,1)
+  sc += (sizeof(sc), One(OpRemap(0, 2, 12, 22)));   // (0,2)
+  sc += (sizeof(sc), One(OpRemap(0, 2, 13, 23)));   // (0,3)
+  sc += (sizeof(sc), One(OpRemap(0, 2, 14, 24)));   // (0,4)
+  sc += (sizeof(sc), One(OpRemap(0, 2, 15, 25)));   // (0,5)
+  sc += (sizeof(sc), One(OpRemap(0, 2, 16, 26)));   // (0,6)
+  sc += (sizeof(sc), One(OpTrimDirty(-1, false)));  // (0,7) -> writtenTo=(0,8), dirtyTail=(0,7)
+  // Pipeline TRIM_DIRTY at (1,0) and DELTA(0, (77,88)) at (1,1):
+  // DELTA is stamped with committedTo=(0,8) while (1,0) is still in flight;
+  // then dirtyTail/allocTail advance to (1,1) and header is persisted to disk!
+  sc += (sizeof(sc), Two(
+    OpTrimDirty(-1, false),
+    OpDelta(0, 2, 77, 88)
+  ));
+  // Persist header at dirtyTail=(1,1) via TRIM_DIRTY on clean ext 1 (reproduces even without Fix #4)
+  sc += (sizeof(sc), One(OpTrimDirty(1, false)));
+  // Powerloss + cold mount starting at tail=(1,1) with cursor.last_committed=NULL!
+  sc += (sizeof(sc), One(OpCrash()));
+  return sc;
+}
+
+machine TestRbmPostRollTailMain {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = CfgAllFixed();
+      c.fixPostRollCommittedTo = false;
+      new Driver((cfg = c, script = ScriptPostRollTail()));
+    }
+  }
+}
+
+machine TestRbmPostRollTailFix {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = CfgAllFixed();
+      c.fixPostRollCommittedTo = true;
+      new Driver((cfg = c, script = ScriptPostRollTail()));
+    }
+  }
+}
+
+// ============================================================================
+// Unscripted choose(...) Chaos Drivers (AllFixed)
+// ============================================================================
+machine RbmChaosDriver {
+  var store: SeaStoreRbm;
+  var cfg: tCfg;
+  var inplaceMode: bool;
+  var phasesLeft: int;
+  var pendingOps: int;
+  var nextOpId: int;
+  var nextVal: int;
+  var slotsSinceTrim: int;
+  // Post-crash verification & cleanup state machine:
+  // 0 = normal chaos, 1 = post-crash verify ext 0, 2 = post-crash verify ext 1,
+  // 3 = trim-drain step 1 (TRIM_DIRTY), 4 = trim-drain step 2 (TRIM_ALLOC), 5 = trim-drain step 3 (TRIM_DIRTY),
+  // 6 = final crash, 7 = final verify ext 0, 8 = final verify ext 1, 9 = done
+  var subStage: int;
+  var sawCrash: bool;
+
+  fun SendOne(r: tOpReq) {
+    nextOpId = nextOpId + 1;
+    pendingOps = pendingOps + 1;
+    send store, eRunOp, (reply = this, opId = nextOpId, req = r);
+  }
+
+  fun LaunchChaosBatch() {
+    var batchSize: int;
+    var i: int;
+    var k: int;
+    var ext: int;
+    var blk: int;
+    var v0: int;
+    var v1: int;
+    var usedMut0: bool;
+    var usedMut1: bool;
+    var usedRead: bool;
+    var usedCrash: bool;
+    var wantFlush: bool;
+    var launchedAny: bool;
+    var mergeAdj: bool;
+
+    // Periodic trim drain so journal never stalls user ops in spaceWaiters or overflows 8-slot ring
+    // (@ceph-anchor async_cleaner.cc:608-635: JournalTrimmerImpl trims dirty & alloc together)
+    if (slotsSinceTrim >= 2) {
+      subStage = 3;
+      mergeAdj = $;
+      SendOne(OpTrimDirty(-1, mergeAdj));
+      return;
+    }
+
+    batchSize = 1 + choose(3); // 1..3 concurrent ops per phase
+    usedMut0 = false;
+    usedMut1 = false;
+    usedRead = false;
+    usedCrash = false;
+    wantFlush = false;
+    launchedAny = false;
+    i = 0;
+    while (i < batchSize) {
+      nextVal = nextVal + 3;
+      v0 = nextVal;
+      v1 = nextVal + 1;
+      ext = choose(2);
+
+      if (inplaceMode) {
+        // Heavily exercise DELTA + TRIM_DIRTY(mergeAdj) + DELETE/REMAP + FLUSH + mid-flight POWERLOSS
+        k = choose(11);
+      } else {
+        // Default RBM+CBJ + VWC + header tears + secondary cleaner + mid-flight POWERLOSS
+        k = choose(10);
+      }
+
+      if (k == 0) {
+        if ((!cfg.tailIncludeAlloc || slotsSinceTrim < 2) &&
+            ((ext == 0 && !usedMut0) || (ext == 1 && !usedMut1))) {
+          if (ext == 0) { usedMut0 = true; } else { usedMut1 = true; }
+          slotsSinceTrim = slotsSinceTrim + 1;
+          SendOne(OpCreate(ext, v0, v1));
+          launchedAny = true;
+        }
+      } else if (k == 1 || (inplaceMode && k == 10)) {
+        if ((!cfg.tailIncludeAlloc || slotsSinceTrim < 2) &&
+            ((ext == 0 && !usedMut0) || (ext == 1 && !usedMut1))) {
+          if (ext == 0) { usedMut0 = true; } else { usedMut1 = true; }
+          blk = choose(3);
+          slotsSinceTrim = slotsSinceTrim + 1;
+          SendOne(OpDelta(ext, blk, v0, v1));
+          launchedAny = true;
+        }
+      } else if (k == 2 || k == 3) {
+        if ((!cfg.tailIncludeAlloc || slotsSinceTrim < 2) &&
+            ((ext == 0 && !usedMut0) || (ext == 1 && !usedMut1))) {
+          if (ext == 0) { usedMut0 = true; } else { usedMut1 = true; }
+          blk = choose(3);
+          slotsSinceTrim = slotsSinceTrim + 1;
+          SendOne(OpRemap(ext, blk, v0, v1));
+          launchedAny = true;
+        }
+      } else if (k == 4) {
+        if ((!cfg.tailIncludeAlloc || slotsSinceTrim < 2) &&
+            ((ext == 0 && !usedMut0) || (ext == 1 && !usedMut1))) {
+          if (ext == 0) { usedMut0 = true; } else { usedMut1 = true; }
+          slotsSinceTrim = slotsSinceTrim + 1;
+          SendOne(OpDelete(ext));
+          launchedAny = true;
+        }
+      } else if (k == 5 || k == 6) {
+        // Concurrent TRIM_DIRTY (races with DELTA/DELETE/REMAP/POWERLOSS on same ext!)
+        if (!cfg.tailIncludeAlloc || slotsSinceTrim < 2) {
+          mergeAdj = $;
+          if ($) { ext = -1; }
+          if (cfg.tailIncludeAlloc) {
+            slotsSinceTrim = slotsSinceTrim + 1;
+          }
+          SendOne(OpTrimDirty(ext, mergeAdj));
+          launchedAny = true;
+        }
+      } else if (k == 7) {
+        if (cfg.tailIncludeAlloc) {
+          if (slotsSinceTrim < 2) {
+            slotsSinceTrim = slotsSinceTrim + 1;
+            SendOne(OpTrimAlloc());
+            launchedAny = true;
+          }
+        } else {
+          wantFlush = true;
+        }
+      } else if (k == 8) {
+        if ($) {
+          wantFlush = true;
+        } else if (!usedRead && ((ext == 0 && !usedMut0) || (ext == 1 && !usedMut1))) {
+          usedRead = true;
+          if (ext == 0) { usedMut0 = true; } else { usedMut1 = true; }
+          SendOne(OpRead(ext));
+          launchedAny = true;
+        }
+      } else {
+        // Sudden mid-flight powerloss + cold mount replay!
+        if (!usedCrash) {
+          usedCrash = true;
+          sawCrash = true;
+          launchedAny = true;
+        }
+      }
+      i = i + 1;
+    }
+
+    // Emit FLUSH after user writes in the batch (so flush covers writes submitted before flush)
+    if (wantFlush) {
+      SendOne(OpFlush());
+      launchedAny = true;
+    }
+    // Emit mid-flight POWERLOSS concurrently with active writes/flushes/trims
+    if (usedCrash) {
+      SendOne(OpCrash());
+      // After cold replay finishes, verify ext 0 & 1 and then drain tails before further writes
+      subStage = 1;
+      slotsSinceTrim = 2;
+      return;
+    }
+    if (!launchedAny) {
+      SendOne(OpFlush());
+    }
+  }
+
+  fun Advance() {
+    var mergeAdj: bool;
+    if (subStage == 1) {
+      subStage = 2;
+      SendOne(OpRead(0));
+      return;
+    }
+    if (subStage == 2) {
+      subStage = 0;
+      SendOne(OpRead(1));
+      return;
+    }
+    if (subStage == 3) {
+      subStage = 4;
+      mergeAdj = $;
+      SendOne(OpTrimDirty(-1, mergeAdj));
+      return;
+    }
+    if (subStage == 4) {
+      if (cfg.tailIncludeAlloc) {
+        subStage = 5;
+        SendOne(OpTrimAlloc());
+      } else {
+        subStage = 5;
+        mergeAdj = $;
+        SendOne(OpTrimDirty(-1, mergeAdj));
+      }
+      return;
+    }
+    if (subStage == 5) {
+      slotsSinceTrim = 0;
+      subStage = 0;
+      // Continue with next chaos phase (do not decrement phasesLeft for trim drain)
+      if (phasesLeft > 0) {
+        phasesLeft = phasesLeft - 1;
+        LaunchChaosBatch();
+      } else {
+        subStage = 6;
+        Advance();
+      }
+      return;
+    }
+    if (subStage == 6) {
+      // Final powerloss + cold replay + post-mount read verification
+      subStage = 7;
+      SendOne(OpCrash());
+      return;
+    }
+    if (subStage == 7) {
+      subStage = 8;
+      SendOne(OpRead(0));
+      return;
+    }
+    if (subStage == 8) {
+      subStage = 9;
+      SendOne(OpRead(1));
+      return;
+    }
+    if (subStage == 9) {
+      return;
+    }
+
+    // subStage == 0: normal chaos phase
+    if (phasesLeft > 0) {
+      phasesLeft = phasesLeft - 1;
+      LaunchChaosBatch();
+    } else {
+      subStage = 6;
+      Advance();
+    }
+  }
+
+  start state Run {
+    entry (p: (cfg: tCfg, inplaceMode: bool, numPhases: int)) {
+      var dev: BlockDevice;
+      cfg = p.cfg;
+      inplaceMode = p.inplaceMode;
+      phasesLeft = p.numPhases;
+      pendingOps = 0;
+      nextOpId = 0;
+      nextVal = 100;
+      slotsSinceTrim = 0;
+      subStage = 0;
+      sawCrash = false;
+
+      dev = new BlockDevice(cfg);
+      store = new SeaStoreRbm((cfg = cfg, dev = dev));
+
+      // Seed initial extent(s) nondeterministically so DELTA/REMAP/DELETE/TRIM hit live state early
+      if ($) {
+        SendOne(OpCreate(0, 10, 20));
+        slotsSinceTrim = 1;
+        if ($) {
+          SendOne(OpCreate(1, 30, 40));
+          slotsSinceTrim = 2;
+        }
+      } else {
+        Advance();
+      }
+    }
+
+    on eOpDone do (res: (opId: int, ok: bool)) {
+      pendingOps = pendingOps - 1;
+      if (pendingOps == 0) {
+        Advance();
+      }
+    }
+  }
+}
+
+machine TestRbmChaosPowerloss {
+  start state Init {
+    entry {
+      var c: tCfg;
+      var numPhases: int;
+      c = CfgAllFixed();
+      c.hasVwc = true;
+      c.allowHeaderTear = true;
+      c.tailIncludeAlloc = $;
+      c.hasSecondarySegmented = $;
+      c.deltaOverwriteEnabled = false;
+      numPhases = 6 + choose(4); // 6..9 chaos phases + final crash/verify
+      new RbmChaosDriver((cfg = c, inplaceMode = false, numPhases = numPhases));
+    }
+  }
+}
+
+machine TestRbmChaosInplaceDelta {
+  start state Init {
+    entry {
+      var c: tCfg;
+      var numPhases: int;
+      c = CfgAllFixed();
+      c.deltaOverwriteEnabled = true;
+      c.hasVwc = true;
+      c.allowHeaderTear = true;
+      c.allowMultiBlockTear = true;
+      c.tailIncludeAlloc = $;
+      c.hasSecondarySegmented = false;
+      numPhases = 6 + choose(4); // 6..9 chaos phases + final crash/verify
+      new RbmChaosDriver((cfg = c, inplaceMode = true, numPhases = numPhases));
     }
   }
 }

@@ -63,6 +63,8 @@ machine Osd {
   var failurePending: set[int];         // peers reported failed and not yet cancelled
   var waitingHealthy: bool;             // STATE_WAITING_FOR_HEALTHY
   var markdowns: int;                   // osd_markdown_log
+  var leaseDelayQ: seq[tMsg];           // bounded delay/reordering queue for lease & hb msgs (cfg.leaseChaos)
+  var settling: bool;
 
   // AsyncReserver: local (recovery, backfill and deletion of our own PGs) and
   // remote (replica side of other OSDs' recovery and backfill)
@@ -93,7 +95,7 @@ machine Osd {
       goto Run;
     }
     defer ePeer, eMaps, eWrite, eCrash, eRestart, eOut, eUpThru, ePgTempReq, eResv, eFull, ePreempt, eCommand, eBusy,
-          eOthers, eLink, eHbGrace;
+          eOthers, eLink, eHbGrace, eHbPingReq, eClockTick, eLeaseRenewReq, eFlushLeaseDelay, eSettleLeases;
   }
 
   state Run {
@@ -225,8 +227,52 @@ machine Osd {
         send pg, eQueued, (evt = Evt(e), es = newest, er = newest, inc = -1);
       }
     }
+    on eHbPingReq do (peer: int) {
+      if (running) {
+        send pg, eHbPingReq, peer;
+      }
+    }
+    on eClockTick do (delta: int) {
+      if (running) {
+        send pg, eClockTick, delta;
+      }
+    }
+    on eLeaseRenewReq do {
+      if (running) {
+        send pg, eLeaseRenewReq;
+      }
+    }
+    on eFlushLeaseDelay do {
+      var idx: int;
+      var m: tMsg;
+      if (!running || sizeof(leaseDelayQ) == 0) {
+        return;
+      }
+      idx = choose(sizeof(leaseDelayQ));
+      m = leaseDelayQ[idx];
+      leaseDelayQ -= (idx);
+      DeliverLeaseMsg(m);
+      if (sizeof(leaseDelayQ) > 0) {
+        send this, eFlushLeaseDelay;
+      }
+    }
+    on eSettleLeases do {
+      var q: seq[tMsg];
+      var i: int;
+      settling = true;
+      if (running) {
+        q = leaseDelayQ;
+        leaseDelayQ = default(seq[tMsg]);
+        while (i < sizeof(q)) {
+          DeliverLeaseMsg(q[i]);
+          i = i + 1;
+        }
+        send pg, eSettleLeases;
+      }
+    }
     on eCrash do {
       running = false;
+      announce mOsdCrashed, (osd = me, inc = crashes);
       crashes = crashes + 1;
       send mon, eDied, (osd = me, addr = addr);
       held = default(seq[tMsg]);
@@ -247,9 +293,12 @@ machine Osd {
       pgTempHasPending = false;
       waitingHealthy = false;
       markdowns = 0;
-      send mon, eBoot, (osd = me, have = newest, addr = addr);
+      send mon, eBoot, (osd = me, have = newest, addr = addr, restarted = true);
       send pg, ePgRestart;
       send pg, ePgOthers, others;
+      if (settling) {
+        send pg, eSettleLeases;
+      }
     }
   }
 
@@ -263,6 +312,7 @@ machine Osd {
     held = default(seq[tMsg]);
     heldWrites = default(seq[(wid: int, oid: int, epoch: int)]);
     outq = default(map[int, seq[tMsg]]);
+    leaseDelayQ = default(seq[tMsg]);
     failurePending = default(set[int]);
     waitingHealthy = false;
     send pg, ePgCrash;
@@ -337,7 +387,7 @@ machine Osd {
       waitingHealthy = false;
       nonce = nonce + 1;
       addr = nonce;
-      send mon, eBoot, (osd = me, have = newest, addr = addr);
+      send mon, eBoot, (osd = me, have = newest, addr = addr, restarted = false);
     }
   }
 
@@ -345,6 +395,9 @@ machine Osd {
   // message's epoch_sent; a data message's min_epoch (the primary's interval
   // start or last peering reset)
   fun MapNeeded(m: tMsg): int {
+    if (m.kind == K_HB_PING || m.kind == K_HB_PING_REPLY) {
+      return 0;
+    }
     if (m.kind == K_REPOP || m.kind == K_REPOP_REPLY || m.kind == K_PUSH || m.kind == K_PUSH_REPLY ||
         m.kind == K_PULL || m.kind == K_SCAN || m.kind == K_SCAN_DIGEST || m.kind == K_BACKFILL_PROGRESS ||
         m.kind == K_BACKFILL_FINISH || m.kind == K_BACKFILL_FINISH_ACK || m.kind == K_BACKFILL_REMOVE) {
@@ -416,6 +469,7 @@ machine Osd {
       if (markdowns > cfg.maxMarkdowns) {
         // shut down: as a crash, but the environment is told
         running = false;
+        announce mOsdCrashed, (osd = me, inc = crashes);
         crashes = crashes + 1;
         send mon, eDied, (osd = me, addr = addr);
         full = false;
@@ -484,24 +538,67 @@ machine Osd {
     }
   }
 
+  fun DeliverLeaseMsg(m: tMsg) {
+    var q: seq[tMsg];
+    if (m.kind == K_HB_PING || m.kind == K_HB_PING_REPLY) {
+      if (!(m.dst in outCut)) {
+        send osds[m.dst], ePeer, m;
+      }
+      return;
+    }
+    if (m.dst in outCut) {
+      if (m.dst in outq) {
+        q = outq[m.dst];
+      }
+      q += (sizeof(q), m);
+      outq[m.dst] = q;
+      return;
+    }
+    send osds[m.dst], ePeer, m;
+  }
+
   // the send rules. m.epSent is the PG's epoch (from_epoch); m.req == -1
   // marks a reply to a PG-less query, sent against our newest map
   fun Out(m: tMsg) {
     var from: int;
     var n: tMap;
     var q: seq[tMsg];
+    n = maps[newest];
+    if (m.kind == K_HB_PING || m.kind == K_HB_PING_REPLY) {
+      if (m.dst in outCut) {
+        return;
+      }
+      if (m.kind == K_HB_PING) {
+        if (!n.up[m.dst]) {
+          return;
+        }
+        m.hbFromAddr = addr;
+        m.toAddr = n.addr[m.dst];
+      }
+      if (cfg.leaseChaos && !settling && sizeof(leaseDelayQ) < 3 && $) {
+        leaseDelayQ += (sizeof(leaseDelayQ), m);
+        send this, eFlushLeaseDelay;
+        return;
+      }
+      send osds[m.dst], ePeer, m;
+      return;
+    }
     if (m.kind == K_QUERY_INFO || m.kind == K_QUERY_LOG || m.kind == K_NOTIFY || m.kind == K_INFO) {
       // OSD::dispatch_context
-      if (booting || !maps[newest].up[me]) {
+      if (booting || !n.up[me]) {
         return;
       }
     }
     from = m.epSent;
-    n = maps[newest];
     if (!n.up[m.dst] || n.upFrom[m.dst] > from) {
       return;
     }
     m.toAddr = n.addr[m.dst];
+    if ((m.kind == K_LEASE || m.kind == K_LEASE_ACK) && cfg.leaseChaos && !settling && sizeof(leaseDelayQ) < 3 && $) {
+      leaseDelayQ += (sizeof(leaseDelayQ), m);
+      send this, eFlushLeaseDelay;
+      return;
+    }
     if (m.dst in outCut) {
       // lossless: queued until the link heals or the peer is marked down
       if (m.dst in outq) {

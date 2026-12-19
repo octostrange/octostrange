@@ -64,3 +64,13 @@ tcOlhT_82181_Post                  violated replayed version
 tcOlhT_82181_Fix                   holds
 tcOlhT_83208_Post                  violated replayed version
 tcOlhT_83208_Fix                   holds
+
+# Unscripted nondeterministic P chaos tests (choose(...))
+tcOlhChaosVersioned                holds
+tcOlhChaosSuspended                holds
+
+# Chaos-discovered upstream bug: unguarded unconditional writes over pure OLH head
+tcOlhPureOlhUncondPutMain          violated leaked: nothing references it at quiesce
+tcOlhPureOlhUncondPutFix           holds
+tcOlhPureOlhCopySelfMain           violated leaked: nothing references it at quiesce
+tcOlhPureOlhCopySelfFix            holds

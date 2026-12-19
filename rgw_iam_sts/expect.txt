@@ -109,3 +109,9 @@ tcT_75569_Post                  violated crashed RGW
 tcT_75569_Fix                   holds
 tcT_73441_Post                  violated expected ExpiredToken
 tcT_73441_Fix                   holds
+tcKeyIndexRaceMain              violated key index
+tcKeyIndexRaceFix               holds
+tcUserPolicyOldInfoMain         violated user 20
+tcUserPolicyOldInfoFix          holds
+tcIamChaosEntities              holds
+tcIamChaosStsCrash              holds

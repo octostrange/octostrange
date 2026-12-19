@@ -1,7 +1,7 @@
 // Test cases for Crimson OSD pipeline, OBC locking, replication, and recovery model
 // Every test name is strictly non-prefix of every other test name.
 
-module System = { CrimsonCluster, OsdDriver };
+module System = { CrimsonCluster, OsdDriver, OsdChaosDriver };
 
 test tcOsdEmptyRepopCloneMain [main=TestOsdEmptyRepopCloneMain]:
   assert CrimsonOsdSafety in (union System, { TestOsdEmptyRepopCloneMain });
@@ -96,3 +96,9 @@ test tcOsdT_70501_Post [main=TestOsdT_70501_Post]:
   assert CrimsonOsdSafety in (union System, { TestOsdT_70501_Post });
 test tcOsdT_70501_Fix [main=TestOsdT_70501_Fix]:
   assert CrimsonOsdSafety in (union System, { TestOsdT_70501_Fix });
+
+// Unscripted choose(...) chaos suites (AllFixed)
+test tcOsdChaosClientRecovery [main=TestOsdChaosClientRecovery]:
+  assert CrimsonOsdSafety in (union System, { TestOsdChaosClientRecovery });
+test tcOsdChaosPeeringBackfill [main=TestOsdChaosPeeringBackfill]:
+  assert CrimsonOsdSafety in (union System, { TestOsdChaosPeeringBackfill });

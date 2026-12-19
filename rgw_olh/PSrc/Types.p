@@ -88,6 +88,10 @@ type tCfg = (
   // #72118: guard pure OLH head with cmpxattr(ID_TAG == "") in suspended bucket
   guardPureOlhEmptyTag: bool,
 
+  // Unconditional pure-OLH write race (rgw_rados.cc:3499-3501, 8048-8061):
+  // guard pure OLH head with cmpxattr(ID_TAG == "") for unconditional Put/Copy too
+  guardPureOlhUncondWrite: bool,
+
   // #72101: guard copy_itself on source ID_TAG (introduced by #72101) and check resolved astate->obj (#75156)
   copySelfGuardsSource: bool,
   copySelfChecksResolvedObj: bool,
@@ -129,6 +133,7 @@ fun MainCfg(): tCfg {
     preserveTailOnOlhFail = false,
     cleanupRefusedInst = false,
     guardPureOlhEmptyTag = false,
+    guardPureOlhUncondWrite = false,
     copySelfGuardsSource = true,
     copySelfChecksResolvedObj = false,
     setOlhMisbindsNullVerid = false,
@@ -162,6 +167,7 @@ fun FixedAllCfg(): tCfg {
     preserveTailOnOlhFail = false,
     cleanupRefusedInst = true,
     guardPureOlhEmptyTag = true,
+    guardPureOlhUncondWrite = true,
     copySelfGuardsSource = true,
     copySelfChecksResolvedObj = true,
     setOlhMisbindsNullVerid = false,
@@ -185,6 +191,7 @@ type tOlhHead = (
   nullDataExists: bool,
   nullIdTag: int,
   nullDataObj: int,
+  nullPayloadOrigin: int, // logical payload origin carried across chained rewrites
   nullStorageClass: int,  // 0 = STANDARD, 1 = LUKEWARM/CLOUD, 2 = RESTORED
   // OLH xattr fields (preserved by remove_rgw_head_obj)
   isOlh: bool,

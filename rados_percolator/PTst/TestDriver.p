@@ -659,3 +659,426 @@ machine T_PercFixedEnoentReadBypass {
 machine T_PercFixedPartialAsyncFallback {
   start state Init { entry { var c: tCfg; c = BaseCfg(); c.useAsyncCommit = true; c.allowCrash = true; new PartialFallbackDriver(c); } }
 }
+
+// ============================================================================
+// Unscripted Nondeterministic P Chaos Drivers (choose(...))
+// ============================================================================
+event ePercChaosTick;
+
+// Concurrent failover / A->B->A peering flap / TSO bump / interval-1 sync injector
+machine PercFailoverInjector {
+  var osds: map[int, machine];
+  var tso: machine;
+  var nObjs: int;
+  var stepsLeft: int;
+  var inAba: map[int, bool];
+  var pendingSyncObj: int;
+
+  start state Active {
+    entry (p: (osds: map[int, machine], tso: machine, nObjs: int, rounds: int)) {
+      var i: int;
+      osds = p.osds;
+      tso = p.tso;
+      nObjs = p.nObjs;
+      stepsLeft = p.rounds;
+      inAba = default(map[int, bool]);
+      i = 0;
+      while (i < nObjs) {
+        inAba[i] = false;
+        i = i + 1;
+      }
+      pendingSyncObj = -1;
+      send this, ePercChaosTick;
+    }
+
+    on ePercChaosTick do {
+      var act: int;
+      var oid: int;
+      if (stepsLeft <= 0) {
+        goto Done;
+      }
+      stepsLeft = stepsLeft - 1;
+      act = choose(5);
+      oid = choose(nObjs);
+      if (act == 0) {
+        // Real OSD restart / PG primary failover (wipes volatile maxTs & syncedInterval, bumps curInterval)
+        inAba[oid] = false;
+        send osds[oid], ePgFailover, oid;
+        send this, ePercChaosTick;
+      } else if (act == 1) {
+        // A -> B -> A peering flap: leave osd.A saving stale RAM, or return to osd.A restoring stale RAM!
+        if (!inAba[oid]) {
+          inAba[oid] = true;
+          send osds[oid], ePgAbaLeave, oid;
+        } else {
+          inAba[oid] = false;
+          send osds[oid], ePgAbaReturn, oid;
+        }
+        send this, ePercChaosTick;
+      } else if (act == 2) {
+        // Explicit interval-1 sync_max_ts with freshly allocated TSO timestamp (tests epoch mismatch if >1,
+        // or sets up osd.A's syncedInterval=1 RAM before a subsequent A->B->A flap!)
+        pendingSyncObj = oid;
+        send tso, eAllocTs, (replyTo = this, tag = 101);
+      } else if (act == 3) {
+        // TSO clock bump (creates startTs gaps so stale readers race newer writers!)
+        send tso, eAllocTs, (replyTo = this, tag = 102);
+      } else {
+        // Yield a scheduling step without injecting a fault
+        send this, ePercChaosTick;
+      }
+    }
+
+    on eAllocTsResp do (r: (ts: int, tag: int)) {
+      var delta: int;
+      if (r.tag == 101) {
+        send osds[pendingSyncObj], eClientSyncMaxTsReq, (
+          replyTo = this,
+          obj = pendingSyncObj,
+          expectedInterval = 1,
+          freshTs = r.ts
+        );
+      } else if (r.tag == 102) {
+        delta = 1 + choose(4);
+        send tso, eTsoAdvanceTo, (replyTo = this, minTs = r.ts + delta);
+      }
+    }
+
+    on eClientSyncMaxTsResp do (resp: (status: tStatus, obj: int, interval: int)) {
+      send this, ePercChaosTick;
+    }
+
+    on eTsoAdvanceToResp do {
+      send this, ePercChaosTick;
+    }
+  }
+
+  state Done {
+    ignore ePercChaosTick, eAllocTsResp, eClientSyncMaxTsResp, eTsoAdvanceToResp;
+  }
+}
+
+// Unscripted multi-wave chaos driver mixing 1PC / Async Commit / 2PC, overlapping
+// 1..3-key read/write sets, -ENOENT objects, client crashes, lock resolution,
+// MVCC GC, staggered causal chains, TSO bumps, and optional concurrent PG failovers.
+machine PercChaosDriver {
+  var cfg: tCfg;
+  var enableFailover: bool;
+  var wavesLeft: int;
+  var tso: machine;
+  var osds: map[int, machine];
+  var remaining: int;
+  var nextTxnId: int;
+  var staggerLeft: int;
+  var safeGcPoint: int;
+
+  fun RandPerm3(): seq[int] {
+    var p: int;
+    var s: seq[int];
+    p = choose(6);
+    if (p == 0) {
+      s += (0, 0); s += (1, 1); s += (2, 2);
+    } else if (p == 1) {
+      s += (0, 0); s += (1, 2); s += (2, 1);
+    } else if (p == 2) {
+      s += (0, 1); s += (1, 0); s += (2, 2);
+    } else if (p == 3) {
+      s += (0, 1); s += (1, 2); s += (2, 0);
+    } else if (p == 4) {
+      s += (0, 2); s += (1, 0); s += (2, 1);
+    } else {
+      s += (0, 2); s += (1, 1); s += (2, 0);
+    }
+    return s;
+  }
+
+  fun TakePrefix(src: seq[int], n: int): seq[int] {
+    var out: seq[int];
+    var i: int;
+    i = 0;
+    while (i < n && i < sizeof(src)) {
+      out += (sizeof(out), src[i]);
+      i = i + 1;
+    }
+    return out;
+  }
+
+  fun BuildVals(tid: int, wkeys: seq[int]): map[int, int] {
+    var m: map[int, int];
+    var i: int;
+    var k: int;
+    i = 0;
+    while (i < sizeof(wkeys)) {
+      k = wkeys[i];
+      m[k] = tid * 10 + k + 1;
+      i = i + 1;
+    }
+    return m;
+  }
+
+  fun SpawnRandomTxn() {
+    var kind: int;
+    var rPerm: seq[int];
+    var wPerm: seq[int];
+    var rKeys: seq[int];
+    var wKeys: seq[int];
+    var wVals: map[int, int];
+    var uAsync: bool;
+    var u1pc: bool;
+    var secFirst: bool;
+    var canCrash: bool;
+    var nR: int;
+    var nW: int;
+
+    nextTxnId = nextTxnId + 1;
+    rPerm = RandPerm3();
+    wPerm = RandPerm3();
+    rKeys = default(seq[int]);
+    wKeys = default(seq[int]);
+    uAsync = false;
+    u1pc = false;
+    secFirst = false;
+    canCrash = false;
+
+    kind = choose(6);
+    if (kind == 0) {
+      // Point / multi-key snapshot reader (exercises -ENOENT, stale readers, lock resolution)
+      nR = 1 + choose(3);
+      rKeys = TakePrefix(rPerm, nR);
+    } else if (kind == 1) {
+      // 1PC single-key write (with optional point read; may fall back to 2PC if unsynced!)
+      if ($) {
+        rKeys = TakePrefix(rPerm, 1);
+      }
+      wKeys = TakePrefix(wPerm, 1);
+      u1pc = true;
+      canCrash = $;
+    } else if (kind == 2) {
+      // 2PC multi-key write (1..3 keys, optional prewrite-secondary-first & crashes)
+      nR = choose(3);
+      nW = 1 + choose(3);
+      rKeys = TakePrefix(rPerm, nR);
+      wKeys = TakePrefix(wPerm, nW);
+      secFirst = $;
+      canCrash = $;
+    } else if (kind == 3) {
+      // Async Commit multi-key write (2..3 keys; triggers partial 2PC fallback on unsynced secondaries!)
+      nR = choose(3);
+      nW = 2 + choose(2);
+      rKeys = TakePrefix(rPerm, nR);
+      wKeys = TakePrefix(wPerm, nW);
+      uAsync = true;
+      secFirst = $;
+      canCrash = $;
+    } else if (kind == 4) {
+      // Read-Modify-Write across overlapping keys (2PC or Async Commit)
+      nR = 1 + choose(2);
+      nW = 2 + choose(2);
+      rKeys = TakePrefix(rPerm, nR);
+      wKeys = TakePrefix(wPerm, nW);
+      uAsync = $;
+      secFirst = $;
+      canCrash = $;
+    } else {
+      // Mixed Async/1PC contention writer (1..2 keys)
+      nW = 1 + choose(2);
+      wKeys = TakePrefix(wPerm, nW);
+      uAsync = $;
+      u1pc = $;
+      secFirst = $;
+      canCrash = $;
+    }
+
+    wVals = BuildVals(nextTxnId, wKeys);
+    remaining = remaining + 1;
+    new TxnClient((
+      cfg = cfg,
+      txnId = nextTxnId,
+      tso = tso,
+      osds = osds,
+      driver = this,
+      readKeys = rKeys,
+      writeKeys = wKeys,
+      writeVals = wVals,
+      useAsync = uAsync,
+      use1pc = u1pc,
+      prewriteSecFirst = secFirst,
+      allowCrashHere = canCrash,
+      rgwRole = 0
+    ));
+  }
+
+  fun LaunchWave() {
+    var nTxns: int;
+    var i: int;
+    var gcObj: int;
+
+    remaining = 0;
+    staggerLeft = choose(2); // 0..1 staggered causal follow-up txn when a wave txn completes
+    nTxns = 2 + choose(2);   // 2..3 concurrent txns per wave
+    i = 0;
+    while (i < nTxns) {
+      SpawnRandomTxn();
+      i = i + 1;
+    }
+    // Optional concurrent safe GC tick at previously established safePoint
+    if ($) {
+      gcObj = choose(cfg.nObjs);
+      send osds[gcObj], eGcTick, safeGcPoint;
+    }
+    // Optional concurrent failover / A->B->A / TSO-bump injector
+    if (enableFailover) {
+      new PercFailoverInjector((
+        osds = osds,
+        tso = tso,
+        nObjs = cfg.nObjs,
+        rounds = 2 + choose(3)
+      ));
+    }
+  }
+
+  start state Setup {
+    entry (p: (cfg: tCfg, enableFailover: bool, waves: int)) {
+      var i: int;
+      cfg = p.cfg;
+      enableFailover = p.enableFailover;
+      wavesLeft = p.waves;
+      nextTxnId = 0;
+      safeGcPoint = 1;
+      announce mWorkloadKind, cfg.workload;
+      tso = new Tso();
+      i = 0;
+      while (i < cfg.nObjs) {
+        osds[i] = new OsdShard((cfg = cfg, objId = i, tso = tso));
+        i = i + 1;
+      }
+      wavesLeft = wavesLeft - 1;
+      LaunchWave();
+      goto WaitWave;
+    }
+  }
+
+  state WaitWave {
+    on eClientDone do (tid: int) {
+      remaining = remaining - 1;
+      if (staggerLeft > 0 && $) {
+        // Spawn a follow-up txn strictly AFTER tid finished (exercises ExternalConsistency + overlap!)
+        staggerLeft = staggerLeft - 1;
+        SpawnRandomTxn();
+      }
+      if (remaining == 0) {
+        // Advance TSO past any crashed Async Commit lock's minCommitTs, then sweep & resolve all locks
+        send tso, eAllocTs, (replyTo = this, tag = 201);
+        goto PrepSettle;
+      }
+    }
+  }
+
+  state PrepSettle {
+    on eAllocTsResp do (r: (ts: int, tag: int)) {
+      var i: int;
+      if (r.tag == 201) {
+        send tso, eTsoAdvanceTo, (replyTo = this, minTs = r.ts + 16);
+      } else if (r.tag == 202) {
+        // All Wave locks are resolved and zero txns are active -> safe 3-phase MVCC GC!
+        safeGcPoint = r.ts;
+        i = 0;
+        while (i < cfg.nObjs) {
+          send osds[i], eGcTick, safeGcPoint;
+          i = i + 1;
+        }
+        wavesLeft = wavesLeft - 1;
+        LaunchWave();
+        goto WaitWave;
+      }
+    }
+
+    on eTsoAdvanceToResp do {
+      var allKeys: seq[int];
+      var i: int;
+      allKeys = default(seq[int]);
+      i = 0;
+      while (i < cfg.nObjs) {
+        allKeys += (sizeof(allKeys), i);
+        i = i + 1;
+      }
+      nextTxnId = nextTxnId + 1;
+      remaining = 1;
+      new TxnClient((
+        cfg = cfg,
+        txnId = nextTxnId,
+        tso = tso,
+        osds = osds,
+        driver = this,
+        readKeys = allKeys,
+        writeKeys = default(seq[int]),
+        writeVals = default(map[int, int]),
+        useAsync = false,
+        use1pc = false,
+        prewriteSecFirst = false,
+        allowCrashHere = false,
+        rgwRole = 0
+      ));
+      goto WaitSettle;
+    }
+  }
+
+  state WaitSettle {
+    on eClientDone do (tid: int) {
+      var i: int;
+      if (wavesLeft > 0) {
+        // Optional inter-wave MVCC GC before launching next wave
+        if ($) {
+          send tso, eAllocTs, (replyTo = this, tag = 202);
+          goto PrepSettle;
+        }
+        wavesLeft = wavesLeft - 1;
+        LaunchWave();
+        goto WaitWave;
+      }
+      i = 0;
+      while (i < cfg.nObjs) {
+        send osds[i], eVerifyFinal;
+        i = i + 1;
+      }
+      goto Done;
+    }
+  }
+
+  state Done {}
+}
+
+machine T_PercChaosMultiTxn {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = BaseCfg();
+      c.nObjs = 3;
+      c.useAsyncCommit = true;
+      c.use1pc = true;
+      c.allowCrash = true;
+      c.allowGc = true;
+      c.startObjectsNonExistent = $;
+      c.preSyncObjects = $;
+      new PercChaosDriver((cfg = c, enableFailover = false, waves = 2));
+    }
+  }
+}
+
+machine T_PercChaosFailover {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = BaseCfg();
+      c.nObjs = 3;
+      c.useAsyncCommit = true;
+      c.use1pc = true;
+      c.allowCrash = true;
+      c.allowFailover = true;
+      c.allowGc = true;
+      c.startObjectsNonExistent = $;
+      c.preSyncObjects = $;
+      new PercChaosDriver((cfg = c, enableFailover = true, waves = 2));
+    }
+  }
+}

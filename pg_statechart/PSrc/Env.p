@@ -272,6 +272,12 @@ machine Env {
         }
         o = o + 1;
       }
+    } else if (s.op == OP_HB_PING) {
+      send osds[s.osd], eHbPingReq, s.peer;
+    } else if (s.op == OP_CLOCK_TICK) {
+      send osds[s.osd], eClockTick, s.peer;
+    } else if (s.op == OP_RENEW_LEASE) {
+      send osds[s.osd], eLeaseRenewReq;
     } else {
       announce mIssued, nextWid;
       unacked += (nextWid);
@@ -299,6 +305,8 @@ machine Env {
     var o: int;
     var p: int;
     var a: int;
+    var k: int;
+    var delta: int;
     r = Running();
     // keep a majority of the PG's copies' worth of OSDs available to settle on
     if (cfg.crash && sizeof(r) > 1) { acts += (sizeof(acts), 0); }
@@ -314,6 +322,9 @@ machine Env {
     if (cfg.commands && sizeof(r) > 0) { acts += (sizeof(acts), 10); }
     if (cfg.pgChurn) { acts += (sizeof(acts), 11); }
     if (cfg.partitions && cfg.nOsds > 1) { acts += (sizeof(acts), 12); }
+    if (cfg.leaseChaos && cfg.leaseRealClock && sizeof(r) > 0) { acts += (sizeof(acts), 13); }
+    if (cfg.leaseChaos && cfg.leaseHbPing && sizeof(r) > 1) { acts += (sizeof(acts), 14); }
+    if (cfg.leaseChaos && cfg.leases && sizeof(r) > 0) { acts += (sizeof(acts), 15); }
     if (sizeof(acts) == 0) {
       return;
     }
@@ -378,6 +389,26 @@ machine Env {
           Cut(p, o, true);
         }
       }
+    } else if (a == 13) {
+      o = choose(r);
+      k = choose(3);
+      if (k == 0) {
+        delta = 1 + choose(4);
+      } else if (k == 1) {
+        delta = 5 + choose(6);
+      } else {
+        delta = 12 + choose(8);
+      }
+      send osds[o], eClockTick, delta;
+    } else if (a == 14) {
+      o = choose(r);
+      p = choose(r);
+      while (p == o) {
+        p = choose(r);
+      }
+      send osds[o], eHbPingReq, p;
+    } else if (a == 15) {
+      send osds[choose(r)], eLeaseRenewReq;
     } else {
       if ($) {
         send osds[choose(r)], eCommand, E_SetForceRecovery;
@@ -476,6 +507,9 @@ machine Env {
     o = 0;
     while (o < cfg.nOsds) {
       send osds[o], eBusy, false;
+      if (cfg.leases && (cfg.leaseChaos || cfg.leasePruub)) {
+        send osds[o], eSettleLeases;
+      }
       o = o + 1;
     }
     crashed = default(set[int]);

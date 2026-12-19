@@ -47,6 +47,8 @@ type tCfg = (
   renameAddsBeforeRemoves: bool,           // #72511: StoreUser adds new-name IX_MEMBERS before removing old-name IX_MEMBERS
   adminAssumeMissingCrashes: bool,         // #75569 (PR #23504 -> fix #67863): admin AssumeRole on nonexistent role derefs null role
   expiredTokenReturns400: bool,            // #73441 (PR #23504 -> fix #65847): STSEngine::authenticate returns 400 ExpiredToken instead of 403 AccessDenied
+  keyIndexReconcilesFresh: bool,           // svc_user_rados.cc:316-345,411-419: reconcile user_keys_pool index against fresh OK_USER after Put/Rm
+  userPolicyPassesOldInfo: bool,           // rgw_rest_user_policy.cc:215,401,505,619: pass &old_info to store_user so policy ops don't resurrect stale indexes
   // environment
   maxRoles: int,            // the account's limits; -1 is none
   maxUsers: int,

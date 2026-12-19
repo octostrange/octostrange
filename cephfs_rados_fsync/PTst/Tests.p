@@ -73,6 +73,8 @@ fun Pr70356Cfg(): tCfg {
     fsyncWaitsFlushingWhenClean = false,
     confChangeSafeRankLookup = false,
     perMdsFeatureCheck = false,
+    fsyncWaitsFlushingWhenNoRados = false,
+    trackNonRadosDirtyWrites = false,
     mixedMdsCluster = false,
     onlyRank1Session = false,
     initSize = 0,
@@ -92,6 +94,8 @@ fun AllFixedCfg(): tCfg {
     fsyncWaitsFlushingWhenClean = true,
     confChangeSafeRankLookup = true,
     perMdsFeatureCheck = true,
+    fsyncWaitsFlushingWhenNoRados = true,
+    trackNonRadosDirtyWrites = true,
     mixedMdsCluster = false,
     onlyRank1Session = false,
     initSize = 0,
@@ -287,6 +291,41 @@ machine TestRfMixedMdsFix {
   start state S { entry { var c: tCfg; c = AllFixedCfg(); c.mixedMdsCluster = true; new Driver((cfg = c, script = ScriptOffByOne())); } }
 }
 
+// --- Bug 10 (chaos-discovered): !doRadosFsync + background check_caps leaves dirty_caps==0 -> fsync skips waiting on flushing CAP_FW ---
+fun ScriptNoRadosBgFlush(): seq[seq[tReq]] {
+  var sc: seq[seq[tReq]];
+  sc += (0, One(ReqDirect(0, 4096, 110)));
+  sc += (1, One(ReqBgFlush()));
+  sc += (2, One(ReqFsync()));
+  sc += (3, One(ReqCrash()));
+  return sc;
+}
+
+machine TestRfNoRadosBgFlushPr70356 {
+  start state S { entry { var c: tCfg; c = AllFixedCfg(); c.mixedMdsCluster = true; c.fsyncWaitsFlushingWhenNoRados = false; new Driver((cfg = c, script = ScriptNoRadosBgFlush())); } }
+}
+machine TestRfNoRadosBgFlushFix {
+  start state S { entry { var c: tCfg; c = AllFixedCfg(); c.mixedMdsCluster = true; new Driver((cfg = c, script = ScriptNoRadosBgFlush())); } }
+}
+
+// --- Bug 11 (chaos-discovered): runtime doRadosFsync false->true flip skips MDS flush for prior dirty writes issued with cattr==0 ---
+fun ScriptConfFlip(): seq[seq[tReq]] {
+  var sc: seq[seq[tReq]];
+  sc += (0, One(ReqConfSetRadosFsync(0)));
+  sc += (1, One(ReqDirect(0, 4096, 110)));
+  sc += (2, One(ReqConfSetRadosFsync(1)));
+  sc += (3, One(ReqFsync()));
+  sc += (4, One(ReqCrash()));
+  return sc;
+}
+
+machine TestRfConfFlipPr70356 {
+  start state S { entry { var c: tCfg; c = AllFixedCfg(); c.trackNonRadosDirtyWrites = false; new Driver((cfg = c, script = ScriptConfFlip())); } }
+}
+machine TestRfConfFlipFix {
+  start state S { entry { var c: tCfg; c = AllFixedCfg(); new Driver((cfg = c, script = ScriptConfFlip())); } }
+}
+
 // --- Full unmodified PR #70356 vs Full All-Fixed multi-op stress ---
 fun ScriptCombinedStress(): seq[seq[tReq]] {
   var sc: seq[seq[tReq]];
@@ -306,4 +345,285 @@ machine TestRfFullPr70356 {
 }
 machine TestRfAllFixedStress {
   start state S { entry { var c: tCfg; c = AllFixedCfg(); new Driver((cfg = c, script = ScriptCombinedStress())); } }
+}
+
+// ============================================================================
+// Unscripted Nondeterministic P Chaos Drivers (choose(...))
+// ============================================================================
+event eRfChaosTick;
+
+fun ReqConfSetRadosFsync(enable: int): tReq {
+  return (kind = OP_CONF_SET_RADOS_FSYNC, oid = enable, endSize = 0, opMtime = 0, newMode = 0);
+}
+fun ReqMdsHandshake(which: int): tReq {
+  return (kind = OP_MDS_HANDSHAKE, oid = which, endSize = 0, opMtime = 0, newMode = 0);
+}
+
+// Asynchronous MDS journal committer: lets delayed in-flight cap flushes
+// nondeterministically commit at arbitrary interleavings (or stay unacked until crash).
+machine MdsAsyncCommitter {
+  var mds: Mds;
+  var ticksLeft: int;
+
+  start state Pump {
+    entry (p: (mds: Mds, ticks: int)) {
+      mds = p.mds;
+      ticksLeft = p.ticks;
+      send this, eRfChaosTick;
+    }
+
+    on eRfChaosTick do {
+      if (ticksLeft <= 0) {
+        goto Done;
+      }
+      ticksLeft = ticksLeft - 1;
+      send mds, eMdsFlushPending;
+      send this, eRfChaosTick;
+    }
+  }
+
+  state Done {
+    ignore eRfChaosTick;
+  }
+}
+
+machine RfChaosDriver {
+  var client: Client;
+  var mds: Mds;
+  var multiMdsMode: bool;
+  var roundsLeft: int;
+  var pendingOps: int;
+  var nextRid: int;
+  var curTime: int;
+  var hasFsynced: bool;
+  var authChangedSinceFsync: bool;
+  var finalStage: int; // 0 = random ops, 1 = final fsync, 2 = final crash, 3 = done
+
+  fun PickSize(): int {
+    var k: int;
+    k = choose(3);
+    if (k == 0) { return 4096; }
+    if (k == 1) { return 8192; }
+    return 12288;
+  }
+
+  fun PickMode(): int {
+    var k: int;
+    k = choose(4);
+    if (k == 0) { return 600; }
+    if (k == 1) { return 640; }
+    if (k == 2) { return 644; }
+    return 755;
+  }
+
+  fun TickTime(): int {
+    // Nondeterministically keep same tick (exercises Locker same-size/same-mtime!) or advance
+    if ($) {
+      curTime = curTime + 10;
+    }
+    return curTime;
+  }
+
+  fun DispatchOne(r: tReq) {
+    nextRid = nextRid + 1;
+    pendingOps = pendingOps + 1;
+    send client, eRunOp, (reply = this, rid = nextRid, req = r);
+  }
+
+  fun LaunchNextRound() {
+    var act: int;
+    var nChoices: int;
+    var oid1: int;
+    var oid2: int;
+    var sz1: int;
+    var sz2: int;
+    var t1: int;
+    var t2: int;
+
+    if (finalStage == 1) {
+      finalStage = 2;
+      DispatchOne(ReqFsync());
+      return;
+    }
+    if (finalStage == 2) {
+      finalStage = 3;
+      DispatchOne(ReqCrash());
+      return;
+    }
+    if (finalStage >= 3) {
+      return;
+    }
+
+    // Sudden mid-run client crash after at least one fsync (or proceed to final fsync + crash).
+    // Only skip the final fsync if no newer chmod/chown happened since the last fsync, because
+    // Specs.p checks rec.mode == syncedMode (a newer background-flushed chmod legitimately updates mode).
+    if (roundsLeft <= 0) {
+      if (hasFsynced && !authChangedSinceFsync && $) {
+        finalStage = 3;
+        DispatchOne(ReqCrash());
+      } else {
+        finalStage = 2;
+        authChangedSinceFsync = false;
+        DispatchOne(ReqFsync());
+      }
+      return;
+    }
+
+    roundsLeft = roundsLeft - 1;
+    if (multiMdsMode) {
+      nChoices = 13;
+    } else {
+      nChoices = 10;
+    }
+    act = choose(nChoices);
+
+    if (act == 0) {
+      // Single O_DIRECT write
+      oid1 = choose(2);
+      sz1 = PickSize();
+      t1 = TickTime();
+      DispatchOne(ReqDirect(oid1, sz1, t1));
+    } else if (act == 1) {
+      // Concurrent out-of-order O_DIRECT FwFx writebacks (2 concurrent DirectWriteWorkers!)
+      oid1 = choose(2);
+      oid2 = choose(2);
+      sz1 = PickSize();
+      sz2 = PickSize();
+      t1 = TickTime();
+      t2 = TickTime();
+      DispatchOne(ReqDirect(oid1, sz1, t1));
+      DispatchOne(ReqDirect(oid2, sz2, t2));
+    } else if (act == 2) {
+      // Buffered write on segment 0 or 1 (triggers ObjectCacher::Object::merge_left)
+      oid1 = choose(2);
+      if (oid1 == 0) { sz1 = 4096; } else { sz1 = 8192; }
+      t1 = TickTime();
+      DispatchOne(ReqBuf(oid1, sz1, t1));
+    } else if (act == 3) {
+      // Partial buffered overwrite triggering ObjectCacher::Object::split
+      t1 = TickTime();
+      DispatchOne(ReqSplit(4096, t1));
+    } else if (act == 4) {
+      // _do_setattr file metadata (truncate extend / utimensat, including future mtime!)
+      if ($) { sz1 = PickSize(); } else { sz1 = 0; }
+      if ($) {
+        curTime = curTime + 50;
+        t1 = curTime;
+      } else {
+        t1 = TickTime();
+      }
+      DispatchOne(ReqSetattrFile(sz1, t1));
+    } else if (act == 5) {
+      // _do_setattr chmod/chown under CEPH_CAP_AUTH_EXCL
+      authChangedSinceFsync = true;
+      DispatchOne(ReqSetattrAuth(PickMode()));
+    } else if (act == 6) {
+      // Background check_caps -> mark_caps_flushing
+      DispatchOne(ReqBgFlush());
+    } else if (act == 7) {
+      // Mid-run fsync
+      hasFsynced = true;
+      authChangedSinceFsync = false;
+      DispatchOne(ReqFsync());
+    } else if (act == 8) {
+      // Sudden crash if already fsynced (without newer chmod), else another buffered write
+      if (hasFsynced && !authChangedSinceFsync && $) {
+        finalStage = 3;
+        DispatchOne(ReqCrash());
+      } else {
+        t1 = TickTime();
+        DispatchOne(ReqBuf(choose(2), PickSize(), t1));
+      }
+    } else if (act == 9) {
+      // Concurrent O_DIRECT write racing with background check_caps OR buffered write!
+      oid1 = choose(2);
+      sz1 = PickSize();
+      t1 = TickTime();
+      DispatchOne(ReqDirect(oid1, sz1, t1));
+      if ($) {
+        DispatchOne(ReqBgFlush());
+      } else {
+        t2 = TickTime();
+        DispatchOne(ReqBuf(choose(2), PickSize(), t2));
+      }
+    } else if (act == 10) {
+      // Runtime handle_conf_change("client_fsync_to_rados") flip off/on (plus rank-0 absence check!)
+      DispatchOne(ReqConfSetRadosFsync(choose(2)));
+    } else if (act == 11) {
+      // Multi-MDS session handshake (rank 0, rank 1, or rank 1 rolling upgrade)
+      DispatchOne(ReqMdsHandshake(choose(3)));
+    } else {
+      // Concurrent O_DIRECT write racing with mid-I/O config flip or MDS rolling upgrade!
+      oid1 = choose(2);
+      sz1 = PickSize();
+      t1 = TickTime();
+      DispatchOne(ReqDirect(oid1, sz1, t1));
+      if ($) {
+        DispatchOne(ReqConfSetRadosFsync(choose(2)));
+      } else {
+        DispatchOne(ReqMdsHandshake(choose(3)));
+      }
+    }
+  }
+
+  start state Run {
+    entry (p: (cfg: tCfg, multiMdsMode: bool, rounds: int)) {
+      var osds: RadosOsds;
+
+      osds = new RadosOsds(p.cfg);
+      mds = new Mds((cfg = p.cfg, osds = osds));
+      client = new Client((cfg = p.cfg, osds = osds, mds = mds));
+      new MdsAsyncCommitter((mds = mds, ticks = 12));
+
+      multiMdsMode = p.multiMdsMode;
+      roundsLeft = p.rounds;
+      pendingOps = 0;
+      nextRid = 0;
+      curTime = p.cfg.initMtime;
+      hasFsynced = false;
+      authChangedSinceFsync = false;
+      finalStage = 0;
+      LaunchNextRound();
+    }
+
+    on eOpDone do (res: (rid: int, ok: bool)) {
+      pendingOps = pendingOps - 1;
+      if (pendingOps == 0) {
+        LaunchNextRound();
+      }
+    }
+  }
+}
+
+machine TestRfChaosClientCrash {
+  start state S {
+    entry {
+      var c: tCfg;
+      c = AllFixedCfg();
+      if ($) {
+        // Existing inode (exercises same-size/same-tick Locker recovery + existing OSD state)
+        c.initSize = 4096;
+        c.initMtime = 200;
+        c.initCattr = 1;
+      }
+      new RfChaosDriver((cfg = c, multiMdsMode = false, rounds = 4 + choose(3)));
+    }
+  }
+}
+
+machine TestRfChaosMultiMds {
+  start state S {
+    entry {
+      var c: tCfg;
+      c = AllFixedCfg();
+      c.mixedMdsCluster = $;
+      c.onlyRank1Session = $;
+      if ($) {
+        c.initSize = 4096;
+        c.initMtime = 200;
+        c.initCattr = 1;
+      }
+      new RfChaosDriver((cfg = c, multiMdsMode = true, rounds = 4 + choose(3)));
+    }
+  }
 }

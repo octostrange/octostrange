@@ -1,6 +1,6 @@
 # Formal P Models
 
-OctoStrange maintains **14 formal [P](https://p-org.github.io/P/) 3.1.0 models** (**66,733 P LOC** including `common/`, **1,115 verified scenarios**, and **543 `@ceph-anchor` bindings**) covering Ceph RGW, CephFS, RBD, Classic OSD peering/statechart, Multi-RADOS Percolator transactions, Crimson OSD / SeaStore RBM, RADOS Objecter, and Classic/Crimson Messenger v2.
+OctoStrange maintains **14 formal [P](https://p-org.github.io/P/) 3.1.0 models** (**72,085 P LOC** including `common/`, **1,169 verified scenarios**, and **588 `@ceph-anchor` bindings** — **all 14 models equipped with unscripted `choose(...)` chaos exploration** across **1,020,000+ cumulative 4-strategy PChecker schedules**) covering Ceph RGW, CephFS, RBD, Classic OSD peering/statechart, Multi-RADOS Percolator transactions, Crimson OSD / SeaStore RBM, RADOS Objecter, and Classic/Crimson Messenger v2.
 
 Each model faithfully encodes Ceph's implementation **as it is** behind configuration flags (`tCfg`), alongside toggleable mechanisms and proposed fixes. Every bug scenario is paired: a `violated` configuration proves the model can observe the failure, and a `holds` configuration verifies the fix under thousands of concurrent schedules.
 
@@ -8,22 +8,22 @@ Each model faithfully encodes Ceph's implementation **as it is** behind configur
 
 | Model | Subsystem | P LOC | Scenarios (`holds` / `violated`) | `@ceph-anchor`s | Synced `ceph/ceph` SHA |
 |---|---|---:|---:|---:|---|
-| [`rgw_overwrite`](../rgw_overwrite/README.md) | RGW | 8,042 | 604 (`422` / `182`) | 22 | `e8673cb1f8` |
-| [`rgw_olh`](../rgw_olh/README.md) | RGW | 3,378 | 55 (`29` / `26`) | 17 | `e8673cb1f8` |
-| [`rgw_iam_sts`](../rgw_iam_sts/README.md) | RGW | 2,714 | 111 (`81` / `30`) | 10 | `e8673cb1f8` |
-| [`rgw_multisite_sync`](../rgw_multisite_sync/README.md) | RGW | 2,670 | 18 (`10` / `8`) | 12 | `e8673cb1f8` |
-| [`cephfs_rados_fsync`](../cephfs_rados_fsync/README.md) | CephFS | 1,225 | 20 (`10` / `10`) | 15 | `e8673cb1f8` |
+| [`rgw_overwrite`](../rgw_overwrite/README.md) | RGW | 8,596 | 612 (`427` / `185`) | 22 | `e8673cb1f8` |
+| [`rgw_olh`](../rgw_olh/README.md) | RGW | 3,742 | 61 (`33` / `28`) | 17 | `e8673cb1f8` |
+| [`rgw_iam_sts`](../rgw_iam_sts/README.md) | RGW | 3,076 | 117 (`85` / `32`) | 14 | `e8673cb1f8` |
+| [`rgw_multisite_sync`](../rgw_multisite_sync/README.md) | RGW | 3,214 | 28 (`16` / `12`) | 16 | `e8673cb1f8` |
+| [`cephfs_rados_fsync`](../cephfs_rados_fsync/README.md) | CephFS | 1,678 | 26 (`14` / `12`) | 15 | `e8673cb1f8` |
 | [`pg_peering`](../pg_peering/README.md) | Classic OSD | 2,874 | 15 (`10` / `5`) | 16 | `86c0b88b68` |
-| [`pg_statechart`](../pg_statechart/README.md) | Classic OSD | 8,977 | 61 (`39` / `22`) | 24 | `86c0b88b68` |
-| [`rados_percolator`](../rados_percolator/README.md) | RADOS Txn | 2,374 | 26 (`14` / `12`) | 2 | `e8673cb1f8` |
-| [`crimson_seastore_rbm`](../crimson_seastore_rbm/README.md) | Crimson | 3,911 | 21 (`11` / `10`) | 53 | `270313dc21` |
-| [`crimson_osd_pipeline`](../crimson_osd_pipeline/README.md) | Crimson | 3,055 | 37 (`23` / `14`) | 43 | `270313dc21` |
+| [`pg_statechart`](../pg_statechart/README.md) | Classic OSD | 10,163 | 71 (`45` / `26`) | 29 | `86c0b88b68` |
+| [`rados_percolator`](../rados_percolator/README.md) | RADOS Txn | 2,806 | 28 (`16` / `12`) | 2 | `e8673cb1f8` |
+| [`crimson_seastore_rbm`](../crimson_seastore_rbm/README.md) | Crimson | 4,541 | 25 (`14` / `11`) | 62 | `270313dc21` |
+| [`crimson_osd_pipeline`](../crimson_osd_pipeline/README.md) | Crimson | 3,882 | 39 (`25` / `14`) | 66 | `270313dc21` |
 | [`objecter_client`](../objecter_client/README.md) | RADOS Client | 6,273 | 35 (`19` / `16`) | 72 | `270313dc21` |
 | [`msgr_v2`](../msgr_v2/README.md) | Messenger v2 | 7,052 | 46 (`25` / `21`) | 66 | `270313dc21` |
 | [`rbd_layering_snap`](../rbd_layering_snap/README.md) | RBD | 7,275 | 39 (`21` / `18`) | 114 | `270313dc21` |
 | [`rbd_exclusive_lock`](../rbd_exclusive_lock/README.md) | RBD | 6,724 | 27 (`15` / `12`) | 77 | `270313dc21` |
 | [`common/`](../common/) | Shared | 189 | — | — | — |
-| **Total** | — | **66,733** | **1,115 (`729` / `386`)** | **543** | — |
+| **Total** | — | **72,085** | **1,169 (`765` / `404`)** | **588** | — |
 
 Per-model upstream watermarks, promoted PRs, and tracked regressions live in [`baseline.yaml`](../baseline.yaml).
 
@@ -78,8 +78,8 @@ Models one replicated PG's peering protocol (`src/osd/PeeringState.cc`, `OSDMoni
 ### [`pg_statechart`](../pg_statechart/README.md)
 A complete machine-checked translation of `PeeringState`'s `boost::statechart` (all **35 states** and **184 reactions**), generated directly from `src/osd/PeeringState.h` and `src/osd/PGPeeringEvent.h` via [`pg_statechart/chartgen.py`](../pg_statechart/chartgen.py).
 
-- **Scope:** Everything after peering activation: client writes/repops/log trimming, log-based recovery (`MissingLoc`, pull/push, unfound objects), backfill (scan, digest, `BackfillTooFull`), local/remote `AsyncReserver` with preemption, PG deletion (`ToDelete`/`Deleting`), `mgr` fast commands (`force-recovery`, `scrub`), `osd_max_pg_per_osd_hard_ratio` withheld PG creation, cluster network link failures and heartbeats, PG read leases (`PeeringState::proc_lease` / `HeartbeatStamps::get_peer_clock_delta()`, live `main` bug `#84704` + historical `#54932` `T42`/`T43`), plus 5 historical Redmine peering regressions (`#76751`, `#71493`, `#71010`, `#44248`, `#41255`) (`61/61` verified).
-- **Key properties:** Zero `Crashed` state transitions (`ceph_abort`) and zero failed `ceph_assert`s, `AckedWritesDurable`, `PgGoesActive`, `PgGoesClean`, `WritesComplete`, `ReservationsReleased`, `MapsSettle`, `Slots`.
+- **Scope:** Everything after peering activation: client writes/repops/log trimming, log-based recovery (`MissingLoc`, pull/push, unfound objects), backfill (scan, digest, `BackfillTooFull`), local/remote `AsyncReserver` with preemption, PG deletion (`ToDelete`/`Deleting`), `mgr` fast commands (`force-recovery`, `scrub`), `osd_max_pg_per_osd_hard_ratio` withheld PG creation, cluster network link failures and heartbeats, PG read leases (`PeeringState::proc_lease` / `HeartbeatStamps` / `prior_readable_until_ub`, live `main` bug `#84704` + 4 live-confirmed chaos discoveries + historical `#54932` `T42`/`T43`), plus 5 historical Redmine peering regressions (`#76751`, `#71493`, `#71010`, `#44248`, `#41255`) and unscripted read-lease chaos (`tcPgLeaseChaosAllFixed`, `tcPgLeaseChaosMultiInterval`, `60,000` schedules) (`71/71` verified).
+- **Key properties:** Zero `Crashed` state transitions (`ceph_abort`) and zero failed `ceph_assert`s, `AckedWritesDurable`, `PgGoesActive`, `PgGoesClean`, `WritesComplete`, `ReservationsReleased`, `MapsSettle`, `Slots`, `LeaseSafety`, `ReplicaLeaseSafety`, `PriorLeaseSafety`, `PgLeaseAdvances`.
 
 ---
 
@@ -98,13 +98,13 @@ Models a TiKV-inspired **Percolator + Async Commit + 1PC** multi-RADOS object tr
 ### [`crimson_seastore_rbm`](../crimson_seastore_rbm/README.md)
 Models Crimson SeaStore's default single-device RandomBlockManager (`BlockRBManager`, `RBMCleaner`, `RandomBlockOolWriter`, `CircularBoundedJournal`, `CircularJournalSpace`, `RecordSubmitter`, `RecordScanner`, `Cache`, `TransactionManager`, `JournalTrimmerImpl`, and `KernelNVMeIODriver` / `SPDKNVMeIODriver`) over a powerloss-capable async NVMe `BlockDevice`.
 
-- **Scope:** Out-of-order NVMe IO settlement, volatile write cache (VWC) reordering and missing FUA/flush, single-block CBJ header tears, RAM vs disk `dirty_tail` ordering, `MUTATE`/`DELETE` stale journal tail aborts, no-op `CircularBoundedJournal::flush()`, multi-tier `alloc_tail` wrap-around, multi-device `TransactionManager` cleaner wiring (`T41` `#75598`), and delta-based inplace overwrite races (`seastore_data_delta_based_overwrite > 0`) (`21/21` verified).
+- **Scope:** Out-of-order NVMe IO settlement, volatile write cache (VWC) reordering and missing FUA/flush, single-block CBJ header tears, RAM vs disk `dirty_tail` ordering, `MUTATE`/`DELETE` stale journal tail aborts, no-op `CircularBoundedJournal::flush()`, multi-tier `alloc_tail` wrap-around, post-roll pipelined `committed_to` cold-mount silent data loss (`RBM-BUG-10`, live-confirmed on `EphemeralRBMDevice` + `NVMeBlockDevice`), multi-device `TransactionManager` cleaner wiring (`T41` `#75598`), delta-based inplace overwrite races (`seastore_data_delta_based_overwrite > 0`), and unscripted powerloss/inplace chaos (`tcRbmChaosPowerloss`, `tcRbmChaosInplaceDelta`, `60,000` schedules) (`25/25` verified).
 - **Key properties (`SeastoreRbmSafety`):** Post-powerloss durability and byte integrity (`eSpecPostCrashExt`), live read integrity (`eSpecReadResult`), crash/abort freedom & mountability (`eSpecAbort`), and journal space integrity (`eSpecAllocTailOverwritten`).
 
 ### [`crimson_osd_pipeline`](../crimson_osd_pipeline/README.md)
 Models Crimson OSD's Seastar-native per-PG / per-OBC pipeline (`ClientRequest`, `ReplicatedBackend`, `ObjectContextLoader` / `obc_registry`, `SnapTrimObjSubEvent`, `ReplicatedRecoveryBackend`, `PG::handle_rep_op`, `LogMissingRequestReply`, `PGPCTRequest`, and peering interval changes).
 
-- **Scope:** Empty `MOSDRepOp` clone handling, replica reads (`BALANCE_READS`/`LOCALIZE_READS`) vs repops, clone RW-lock downgrade, `pg_committed_to` and `last_complete_ondisk` watermarks, `request_committed` iterator bounds, multi-chunk OMAP recovery cursors & empty-string `""` keys, interval-change requeue `indata`/`outdata` handling, unloaded OBC `lock_excl_sync()` aborts, recovery delete cache eviction, `recovering` map leaks, stale-epoch replica replies, and historical replay regressions `T39` (`#72342`) & `T40` (`#70501`) (`37/37` verified).
+- **Scope:** Empty `MOSDRepOp` clone handling, replica reads (`BALANCE_READS`/`LOCALIZE_READS`) vs repops, clone RW-lock downgrade, `pg_committed_to` and `last_complete_ondisk` watermarks, `request_committed` iterator bounds, multi-chunk OMAP recovery cursors & empty-string `""` keys, interval-change requeue `indata`/`outdata` handling, unloaded OBC `lock_excl_sync()` aborts, recovery delete cache eviction, `recovering` map leaks, stale-epoch replica replies, historical replay regressions `T39` (`#72342`) & `T40` (`#70501`), and unscripted client/recovery/peering/backfill chaos (`tcOsdChaosClientRecovery`, `tcOsdChaosPeeringBackfill`, `60,000` schedules) (`39/39` verified).
 - **Key properties (`CrimsonOsdSafety`):** Failover durability (`eOsdSpecDataLoss`), OBC cache coherency (`eOsdSpecObcStale`), OBC lock mutual exclusion (`eOsdSpecLockViolation`), PGLog watermark monotonicity (`eOsdSpecWatermarkViolation`), crash/abort freedom (`eOsdSpecAbort`), and recovery liveness & requeue idempotence (`eOsdSpecRecoveryViolation`, `eOsdSpecReplyViolation`).
 
 ---

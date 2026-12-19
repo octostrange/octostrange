@@ -95,7 +95,7 @@ machine Rgw {
       } else if (p.req.kind == R_DELETE && p.req.cond.kind == C_NONE) {
         announce mReqKind, (rid = rid, key = p.req.key, kind = 4);
       } else if (p.req.kind == R_PUT || p.req.kind == R_DELETE || p.req.kind == R_COMPLETE ||
-                 p.req.kind == R_COPY || p.req.kind == R_DEDUP) {
+                 p.req.kind == R_COPY || p.req.kind == R_DEDUP || p.req.kind == R_DEL_BYPASS_GC) {
         announce mReqKind, (rid = rid, key = p.req.key, kind = 3);
       }
       if (p.req.cond.kind != C_NONE) {
@@ -624,6 +624,15 @@ machine Rgw {
       Respond(ECANCELED);
       return;
     }
+    // src/rgw/driver/rados/rgw_dedup.cc:2278-2350, 2489: has_shared_tail_objects()
+    // skips dedup if src and tgt already share any tail object (e.g., from CopyObject
+    // or a prior dedup pass).
+    foreach (o in s.manifest) {
+      if (o in t.manifest) {
+        Respond(ECANCELED);
+        return;
+      }
+    }
     // inc_ref_count_by_manifest: the source's tail, under the target's tag
     foreach (o in s.manifest) {
       rc = RefGet(o, t.tailTag);
@@ -678,7 +687,10 @@ machine Rgw {
       Respond(r.rc);
       return;
     }
-    IndexCompleteAs(key, IX_ADD, 1, r.epoch, st.writer, st.size, 1, default(set[int]), rid);
+    if (IndexCompleteAs(key, IX_ADD, 1, r.epoch, st.writer, st.size, 1, default(set[int]), rid) == EINVAL &&
+        cfg.lateCompleteRelinks) {
+      Relink(key, r.epoch, false, default(set[int]));
+    }
     Respond(OK);
   }
 
@@ -928,7 +940,9 @@ machine Rgw {
       wmRc = EIO;
       return FAILED();
     }
-    IndexComplete(key, IX_ADD, 1, r.epoch, size, default(set[int]));
+    if (IndexComplete(key, IX_ADD, 1, r.epoch, size, default(set[int])) == EINVAL && cfg.lateCompleteRelinks) {
+      Relink(key, r.epoch, false, default(set[int]));
+    }
     return WRITTEN();
   }
 
@@ -1003,16 +1017,20 @@ machine Rgw {
     // the lock keeps racing completions and aborts off the parts
     m = TryLock(u);
     if (m.rc == ENOENT) {
-      // check_previously_completed: the head's ETag against the list's
-      h = ReadCurrent(MPKEY());
-      if (h.present && h.etag == MPETAG(list)) {
-        if (cfg.replayAnswersEtag) {
-          announce mCompleted, (rid = rid, etag = h.etag, want = MPETAG(list));
-        } else {
-          announce mCompleted, (rid = rid, etag = 0, want = MPETAG(list));
+      // check_previously_completed: the head's ETag against the list's.
+      // Bug on main (src/rgw/rgw_op.cc:7949, 8145): bypasses if_match / if_nomatch
+      // preconditions and returns 200 OK even when conditional headers are present.
+      if (!(cfg.completeReplayChecksCond && cond.kind != C_NONE)) {
+        h = ReadCurrent(MPKEY());
+        if (h.present && h.etag == MPETAG(list)) {
+          if (cfg.replayAnswersEtag) {
+            announce mCompleted, (rid = rid, etag = h.etag, want = MPETAG(list));
+          } else {
+            announce mCompleted, (rid = rid, etag = 0, want = MPETAG(list));
+          }
+          Respond(OK);
+          return;
         }
-        Respond(OK);
-        return;
       }
       uploadMissing = true;
       // Bug (#75534 / PR #16732 -> fix #68186): -ENOENT from try_lock on a
@@ -1103,6 +1121,10 @@ machine Rgw {
           Finish(u, EBUSY);
           return;
         }
+        if (mk.mark < 0) {
+          Finish(u, ERR_NO_SUCH_UPLOAD);
+          return;
+        }
         // check_completed: head must still carry the recorded tag and matching ETag
         h = ReadHead(mk.slot);
         if (MarkMatches(h, mk.mark) && h.etag == MPETAG(list)) {
@@ -1133,12 +1155,16 @@ machine Rgw {
                 recChain += (OBJ(pt.prefix, pnum));
                 recRemoveKeys += (OBJ(pt.prefix, pnum));
                 pset += (pt.prefix);
+              } else if (cfg.recoverRemovesAllParts) {
+                recRemoveKeys += (OBJ(pt.prefix, pnum));
               }
               foreach (ppref in pt.past) {
                 if (!(OBJ(ppref, pnum) in h.manifest)) {
                   recChain += (OBJ(ppref, pnum));
                   recRemoveKeys += (OBJ(ppref, pnum));
                   pset += (ppref);
+                } else if (cfg.recoverRemovesAllParts) {
+                  recRemoveKeys += (OBJ(ppref, pnum));
                 }
               }
               processed[pnum] = pset;
@@ -1180,6 +1206,10 @@ machine Rgw {
           Finish(u, EBUSY);
           return;
         }
+        if (mk.mark < 0) {
+          Finish(u, ERR_NO_SUCH_UPLOAD);
+          return;
+        }
         h = MarkedHead(mk.slot);
         if (!MarkMatches(h, mk.mark) || h.etag != MPETAG(list)) {
           Finish(u, ERR_NO_SUCH_UPLOAD);
@@ -1209,12 +1239,16 @@ machine Rgw {
               recChain += (OBJ(pt.prefix, pnum));
               recRemoveKeys += (OBJ(pt.prefix, pnum));
               pset += (pt.prefix);
+            } else if (cfg.recoverRemovesAllParts) {
+              recRemoveKeys += (OBJ(pt.prefix, pnum));
             }
             foreach (ppref in pt.past) {
               if (!(OBJ(ppref, pnum) in h.manifest)) {
                 recChain += (OBJ(ppref, pnum));
                 recRemoveKeys += (OBJ(ppref, pnum));
                 pset += (ppref);
+              } else if (cfg.recoverRemovesAllParts) {
+                recRemoveKeys += (OBJ(ppref, pnum));
               }
             }
             processed[pnum] = pset;
@@ -1343,6 +1377,13 @@ machine Rgw {
       }
       i = i + 1;
     }
+    // If recovered an already-completed upload under a conditional request,
+    // meta_obj + parts have been cleaned up above; do not bypass preconditions
+    // by answering 200 OK (same bug class as check_previously_completed).
+    if (recovered && cfg.completeReplayChecksCond && cond.kind != C_NONE) {
+      Finish(u, ERR_NO_SUCH_UPLOAD);
+      return;
+    }
     // the ETag set on the object's attrs by upload->complete()
     announce mCompleted, (rid = rid, etag = MPETAG(list), want = MPETAG(list));
     Finish(u, OK);
@@ -1416,7 +1457,7 @@ machine Rgw {
       }
       if (Records() && !cfg.mpRecover75026) {
         mk = GetMark(u);
-        if (mk.rc == OK && mk.mark != 0) {
+        if (mk.rc == OK && mk.mark > 0) {
           h = MarkedHead(mk.slot);
           if (MarkMatches(h, mk.mark)) {
             // the upload was completed: its parts are the head's
@@ -1564,7 +1605,9 @@ machine Rgw {
     IndexPrepare(key);
     r = HeadRemove(key, cfg.deleteGuard, st.tag);
     if (r.rc == OK) {
-      IndexComplete(key, IX_DEL, 1, r.epoch, 0, default(set[int]));
+      if (IndexComplete(key, IX_DEL, 1, r.epoch, 0, default(set[int])) == EINVAL && cfg.lateCompleteRelinks) {
+        Relink(key, r.epoch, true, default(set[int]));
+      }
       foreach (o in st.manifest) {
         if (cfg.bypassGcUsesRefcount) {
           rc = RefPut(o, st.tailTag);

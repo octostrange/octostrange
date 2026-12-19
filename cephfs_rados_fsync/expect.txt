@@ -17,5 +17,11 @@ tcRfConfCrashPr70356               violated mds_sessions.at(0)
 tcRfConfCrashFix                   holds
 tcRfMixedMdsPr70356                violated change_attr regressed after crash recovery
 tcRfMixedMdsFix                    holds
+tcRfNoRadosBgFlushPr70356          violated change_attr regressed after crash recovery
+tcRfNoRadosBgFlushFix              holds
+tcRfConfFlipPr70356                violated change_attr regressed after crash recovery
+tcRfConfFlipFix                    holds
 tcRfFullPr70356                    violated
 tcRfAllFixedStress                 holds
+tcRfChaosClientCrash               holds
+tcRfChaosMultiMds                  holds

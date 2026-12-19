@@ -9,7 +9,7 @@ Models CephFS `Client`, `ObjectCacher`, `Filer`, `MDS Locker`, `RecoveryQueue`, 
 - **`AuthMetadataDurable`**: `chmod`/`chown` (`CEPH_CAP_AUTH_EXCL`) metadata committed prior to `fsync()` must survive client crash.
 - **`NoClientCrash`**: Runtime configuration changes (`client_fsync_to_rados`) must never abort on multi-MDS session maps.
 
-## 9 Defects Surfaced in PR #70356 (Paired `Pr70356` vs `Fix` Scenarios)
+## 11 Defects Surfaced in PR #70356 (Paired `Pr70356` vs `Fix` Scenarios)
 
 | # | Test Pair | Code Site in PR #70356 | Defect |
 |---|---|---|---|
@@ -22,3 +22,10 @@ Models CephFS `Client`, `ObjectCacher`, `Filer`, `MDS Locker`, `RecoveryQueue`, 
 | 7 | `tcRfCleanFlushPr70356` / `Fix` | `Client.cc:13456` (`_fsync`) | If background `check_caps()` moved `dirty_setattr` into `flushing_cap_tids` leaving `dirty_caps == 0`, `_fsync()` skips `wait_sync_caps` completely and returns `0` before the setattr commits. |
 | 8 | `tcRfConfCrashPr70356` / `Fix` | `Client.cc:19184` (`handle_conf_change`) | `mds_sessions.at(0)` throws `std::out_of_range` when rank 0 is absent from `mds_sessions`. |
 | 9 | `tcRfMixedMdsPr70356` / `Fix` | `Client.cc:2696` (`reinit_mds_features`) | Single global `do_rados_fsync` overwritten by last MDS handshake enables RADOS fsync for inodes hosted on an older MDS rank lacking `CEPHFS_FEATURE_RADOS_FSYNC`. |
+| 10 | `tcRfNoRadosBgFlushPr70356` / `Fix` | `Client.cc:13456` (`_fsync`) | **Chaos-discovered:** When `do_rados_fsync == false` (disabled by config or mixed-version MDS) and background `check_caps()` moves dirty `CAP_FILE_WR` into `flushing_cap_tids` leaving `dirty_caps == 0`, `_fsync()` only waits on setattr/auth tids and skips waiting on the in-flight `CAP_FILE_WR` flush, losing `change_attr` on crash. |
+| 11 | `tcRfConfFlipPr70356` / `Fix` | `Client.cc:19184,2696,13456` | **Chaos-discovered:** Flipping `do_rados_fsync` dynamically from `false -> true` (via runtime `client_fsync_to_rados` config change or rolling MDS upgrade) leaves prior dirty writes (dispatched without RADOS `cattr`) untracked, causing `_fsync()` to skip MDS cap flush and lose `change_attr` on crash. |
+
+## Unscripted P Chaos Suites (AllFixed)
+
+- **`tcRfChaosClientCrash`**: Random multi-round sequences mixing `O_DIRECT` writes, concurrent out-of-order `FwFx` writebacks, `ObjectCacher` `merge_left`/`split`, `_do_setattr` (file + auth), background `check_caps`, async MDS commits, `fsync`, and sudden crashes (40,000 Ramp-3 schedules across 4 strategies, 0 bugs).
+- **`tcRfChaosMultiMds`**: Adds runtime `client_fsync_to_rados` config flips, mixed-version multi-MDS handshakes, rank-0 absence, and rolling MDS upgrades racing with in-flight I/O (40,000 Ramp-3 schedules across 4 strategies, 0 bugs).

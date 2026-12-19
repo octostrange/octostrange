@@ -19,6 +19,8 @@ fun Main(): tCfg {
           getPartPreservesObjEtag = true, partLookupUsesTailPool = true, mpTailPool = 0,
           reshardDeletesOldShards = false, guardReshardRetriesEnoent = true,
           suggestGuardsReshard = true, biListUsesTypeOrder = false,
+          completeReplayChecksCond = false, recoverRemovesAllParts = false,
+          partUpdateChecksMark = false,
           lateCompleteRelinks = false, completionMark = false,
           condLossFails = false, refusedKeepsParts = false, condDelNoKey = false, historyAfterHead = false,
           markVersioned = MV_SKIP(), srcShards = 1, srcOrdered = false, dstShards = 1,
@@ -2277,4 +2279,448 @@ machine TestT_74207_Post {
 }
 machine TestT_74207_Fix {
   start state Init { entry { var c: tCfg; c = Fixed(); c.biListUsesTypeOrder = false; new Scenario((cfg = c, sc = SC_BI_LIST)); } }
+}
+
+// ============================================================================
+// Unscripted Nondeterministic P Chaos Drivers (choose(...))
+// ============================================================================
+
+// All existing fixes enabled together
+fun AllFixed(): tCfg {
+  var c: tCfg;
+  c = AnsFixed();
+  c.copySelfRetries = true;
+  c.loserChecksLiveHead = true;
+  c.ixFailReturnsErr = true;
+  c.completionMark = true;
+  c.markVersioned = MV_INSTANCE();
+  c.markClearChecksHeadWritten = true;
+  c.checkTailTag = true;
+  c.recoverSendsFilteredHistory = true;
+  c.retryOlderHead = true;
+  c.cancelPreparedMapsTimeout = true;
+  c.dedupRotatesIdTag = true;
+  c.delRetryOlderHead = true;
+  c.condIfNoneMatchEtagFix = true;
+  c.relinkSetsCategory = true;
+  c.lateCompleteRelinks = true;
+  c.reshardDeletesOldShards = true;
+  c.guardReshardRetriesEnoent = true;
+  c.suggestGuardsReshard = true;
+  c.completeReplayChecksCond = true;
+  c.recoverRemovesAllParts = true;
+  c.partUpdateChecksMark = true;
+  return c;
+}
+
+machine RgwChaosDriver {
+  var cfg: tCfg;
+  var mode: int;          // 0 = Core (Put/Del/Copy/SelfCopy/Tags/Cond/List), 1 = MpuReshard
+  var store: machine;
+  var phasesLeft: int;
+  var outstanding: int;
+  var nextRid: int;
+  var didReshard: bool;
+  var phaseHasDedup: bool;
+  var hasU2: bool;
+  var postCheckDone: bool;
+  var recentEtags: seq[int];
+
+  fun PickKey(): int {
+    return 1 + choose(2);
+  }
+
+  fun PickEtag(): int {
+    var k: int;
+    if (sizeof(recentEtags) > 0 && $) {
+      return recentEtags[choose(sizeof(recentEtags))];
+    }
+    k = choose(3);
+    if (k == 0) { return OLDWRITER(1); }
+    else if (k == 1) { return OLDWRITER(2); }
+    else { return 77; } // guaranteed non-matching ETag
+  }
+
+  fun PickCond(forDel: bool): tCond {
+    var k: int;
+    if (forDel) {
+      k = choose(3);
+      if (k == 0) { return default(tCond); }
+      else if (k == 1) { return IfMatch(PickEtag()); }
+      else { return IfMatchAny(); }
+    }
+    k = choose(5);
+    if (k == 0) { return default(tCond); }
+    else if (k == 1) { return IfMatch(PickEtag()); }
+    else if (k == 2) { return IfMatchAny(); }
+    else if (k == 3) { return IfNoneMatchAny(); }
+    else { return IfNoneMatch(PickEtag()); }
+  }
+
+  fun PickUpload(): int {
+    if (hasU2 && $) {
+      return 2;
+    }
+    return 1;
+  }
+
+  fun RandCoreReq(): tReq {
+    var k: int;
+    var key: int;
+    var src: int;
+    key = PickKey();
+    k = choose(9);
+    if (k == 0) {
+      return Put(key);
+    } else if (k == 1) {
+      return With(Put(key), PickCond(false));
+    } else if (k == 2) {
+      return Del(key);
+    } else if (k == 3) {
+      return With(Del(key), PickCond(true));
+    } else if (k == 4) {
+      return Copy(key, key); // Self-Copy
+    } else if (k == 5) {
+      src = 3 - key;
+      return Copy(src, key); // Cross-key Copy
+    } else if (k == 6) {
+      return SetTags(key);
+    } else if (k == 7) {
+      if ($) {
+        return List();
+      }
+      return BiList();
+    } else {
+      return DelBypassGc(key);
+    }
+  }
+
+  fun RandMpuReshardReq(): tReq {
+    var k: int;
+    var u: int;
+    var key: int;
+    var et: int;
+    var num: int;
+    u = PickUpload();
+    key = PickKey();
+    k = choose(11);
+    if (k == 0) {
+      return Complete(u);
+    } else if (k == 1) {
+      return With(Complete(u), PickCond(false));
+    } else if (k == 2) {
+      num = 1 + choose(2);
+      et = PARTETAG(u, num);
+      if ($) {
+        et = 19;
+      }
+      return Reupload(u, num, et);
+    } else if (k == 3) {
+      return AbortMpu(u);
+    } else if (k == 4) {
+      return LcAbortMpu(u);
+    } else if (k == 5) {
+      if (!didReshard) {
+        didReshard = true;
+        return Reshard();
+      }
+      return List();
+    } else if (k == 6) {
+      // src/rgw/driver/rados/rgw_dedup_cluster.cc:626-686: exclusive cls_lock on
+      // dedup_shard_token serializes dedup workers on the same MD5 shard.
+      if (!phaseHasDedup) {
+        phaseHasDedup = true;
+        if ($) {
+          return Dedup(1, 2);
+        }
+        return Dedup(2, 1);
+      }
+      return Copy(1, 2);
+    } else if (k == 7) {
+      return Put(key);
+    } else if (k == 8) {
+      if ($) {
+        return Del(key);
+      }
+      return Copy(1, 2);
+    } else if (k == 9) {
+      if ($) {
+        return SetTags(key);
+      }
+      return Copy(key, key);
+    } else {
+      return List();
+    }
+  }
+
+  fun SpawnOne(r: tReq) {
+    if (r.kind == R_PUT) {
+      if (sizeof(recentEtags) < 6) {
+        recentEtags += (sizeof(recentEtags), nextRid);
+      }
+    } else if (r.kind == R_COMPLETE) {
+      if (sizeof(recentEtags) < 6) {
+        recentEtags += (sizeof(recentEtags), MPETAG(r.list));
+      }
+    }
+    announce eLaunch, (rid = nextRid, req = r, input = 0);
+    new Rgw((cfg = cfg, store = store, driver = this, rid = nextRid, req = r, input = 0));
+    nextRid = nextRid + 1;
+    outstanding = outstanding + 1;
+  }
+
+  fun LaunchNextPhase() {
+    var nOps: int;
+    var i: int;
+    var r: tReq;
+
+    if (phasesLeft > 0) {
+      phasesLeft = phasesLeft - 1;
+      phaseHasDedup = false;
+      nOps = 2 + choose(2); // 2..3 concurrent ops per chaos phase
+      i = 0;
+      while (i < nOps) {
+        if (mode == 0) {
+          r = RandCoreReq();
+        } else {
+          r = RandMpuReshardReq();
+        }
+        SpawnOne(r);
+        i = i + 1;
+      }
+      return;
+    }
+
+    if (mode == 1 && !postCheckDone) {
+      postCheckDone = true;
+      SpawnOne(GetPart(1, 1 + choose(2)));
+      return;
+    }
+
+    send store, eQuiesce, this;
+  }
+
+  start state Run {
+    entry (p: (cfg: tCfg, mode: int)) {
+      var objects: set[int];
+      var uploads: set[int];
+      var twins: bool;
+      var initTags: int;
+      var initK: int;
+
+      cfg = p.cfg;
+      mode = p.mode;
+      nextRid = FirstRid();
+      phasesLeft = 3 + choose(3); // 3..5 concurrent chaos phases
+      didReshard = false;
+      postCheckDone = false;
+      hasU2 = false;
+      twins = false;
+      initTags = 0;
+
+      if (mode == 0) {
+        initK = choose(4);
+        if (initK == 0) {
+          objects += (1);
+        } else if (initK == 1) {
+          objects += (1);
+          objects += (2);
+        } else if (initK == 2) {
+          objects += (2);
+        }
+        // initK == 3: empty bucket (tests If-None-Match:* creates)
+        twins = $;
+        initTags = choose(2);
+      } else {
+        objects += (1);
+        if ($) {
+          objects += (2);
+          twins = $; // enables real Dedup(1, 2) / Dedup(2, 1)
+        }
+        uploads += (1);
+        if ($) {
+          uploads += (2);
+          hasU2 = true;
+        }
+        initTags = choose(2);
+      }
+
+      store = new Store((cfg = cfg, init = (objects = objects, twins = twins, uploads = uploads, initTags = initTags)));
+      LaunchNextPhase();
+    }
+
+    on eDone do (d: (rid: int, crashed: bool, out: tOut)) {
+      outstanding = outstanding - 1;
+      if (outstanding == 0) {
+        LaunchNextPhase();
+      }
+    }
+
+    ignore eQuiesced;
+  }
+}
+
+machine TestChaosRgwCore {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = AllFixed();
+      if ($) {
+        c.ixCompleteMayFail = true;
+        c.writersPrompt = true;
+      } else {
+        c.ixCompleteMayFail = false;
+        c.writersPrompt = $;
+      }
+      c.preHeadReadTimeout = $;
+      new RgwChaosDriver((cfg = c, mode = 0));
+    }
+  }
+}
+
+machine TestChaosRgwMpuReshard {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = AllFixed();
+      c.completeMayCrash = $;
+      c.metaDeleteMayFail = $;
+      if ($) {
+        c.ixCompleteMayFail = true;
+        c.writersPrompt = true;
+      } else {
+        c.ixCompleteMayFail = false;
+        c.writersPrompt = $;
+      }
+      c.mpTailPool = choose(2);
+      c.srcShards = 1 + choose(2);
+      c.srcOrdered = $;
+      c.dstShards = 1 + choose(2);
+      c.dstOrdered = $;
+      new RgwChaosDriver((cfg = c, mode = 1));
+    }
+  }
+}
+
+// --- Chaos-discovered upstream bug: CompleteMultipartUpload check_previously_completed()
+//     bypasses conditional If-Match / If-None-Match preconditions (rgw_op.cc:7949, 8145) ---
+machine TestCondCompleteReplayMain {
+  start state Init {
+    entry {
+      var c: tCfg;
+      var objects: set[int];
+      var uploads: set[int];
+      var sc: seq[seq[tReq]];
+      c = AllFixed();
+      c.completeReplayChecksCond = false;
+      objects += (1);
+      uploads += (1);
+      sc += (0, One(Complete(1)));
+      sc += (1, One(With(Complete(1), IfNoneMatchAny())));
+      new Driver((cfg = c, init = (objects = objects, twins = false, uploads = uploads, initTags = 0), script = sc));
+    }
+  }
+}
+
+machine TestCondCompleteReplayFix {
+  start state Init {
+    entry {
+      var c: tCfg;
+      var objects: set[int];
+      var uploads: set[int];
+      var sc: seq[seq[tReq]];
+      c = AllFixed();
+      c.completeReplayChecksCond = true;
+      objects += (1);
+      uploads += (1);
+      sc += (0, One(Complete(1)));
+      sc += (1, One(With(Complete(1), IfNoneMatchAny())));
+      new Driver((cfg = c, init = (objects = objects, twins = false, uploads = uploads, initTags = 0), script = sc));
+    }
+  }
+}
+
+// --- Chaos-discovered cross-PR bug (#74065 x #72103/#75026 x #72116):
+//     completion recovery after #74065 skipped complete_remove_objs orphans committed
+//     parts in mpIndex once the key is subsequently overwritten ---
+machine TestRecoverMpIndexOrphanMain {
+  start state Init {
+    entry {
+      var c: tCfg;
+      var objects: set[int];
+      var uploads: set[int];
+      var sc: seq[seq[tReq]];
+      c = AllFixed();
+      c.ixCompleteMayFail = true;
+      c.recoverRemovesAllParts = false;
+      objects += (1);
+      uploads += (1);
+      sc += (0, One(Complete(1)));
+      sc += (1, One(Complete(1)));
+      sc += (2, One(Put(1)));
+      new Driver((cfg = c, init = (objects = objects, twins = false, uploads = uploads, initTags = 0), script = sc));
+    }
+  }
+}
+
+machine TestRecoverMpIndexOrphanFix {
+  start state Init {
+    entry {
+      var c: tCfg;
+      var objects: set[int];
+      var uploads: set[int];
+      var sc: seq[seq[tReq]];
+      c = AllFixed();
+      c.ixCompleteMayFail = true;
+      c.recoverRemovesAllParts = true;
+      objects += (1);
+      uploads += (1);
+      sc += (0, One(Complete(1)));
+      sc += (1, One(Complete(1)));
+      sc += (2, One(Put(1)));
+      new Driver((cfg = c, init = (objects = objects, twins = false, uploads = uploads, initTags = 0), script = sc));
+    }
+  }
+}
+
+// --- Chaos-discovered upstream bug (rgw_putobj_processor.cc:620-649, cls_rgw.cc:5121):
+//     UploadPart after crashed/failed Complete + Put + GC returns 409 BucketAlreadyExists ---
+machine TestPartUpdateAfterCompleteMain {
+  start state Init {
+    entry {
+      var c: tCfg;
+      var objects: set[int];
+      var uploads: set[int];
+      var sc: seq[seq[tReq]];
+      c = AllFixed();
+      c.completeMayCrash = true;
+      c.partUpdateChecksMark = false;
+      objects += (1);
+      uploads += (1);
+      sc += (0, One(Complete(1)));
+      sc += (1, One(Put(1)));
+      sc += (2, One(Reupload(1, 1, 19)));
+      new Driver((cfg = c, init = (objects = objects, twins = false, uploads = uploads, initTags = 0), script = sc));
+    }
+  }
+}
+
+machine TestPartUpdateAfterCompleteFix {
+  start state Init {
+    entry {
+      var c: tCfg;
+      var objects: set[int];
+      var uploads: set[int];
+      var sc: seq[seq[tReq]];
+      c = AllFixed();
+      c.completeMayCrash = true;
+      c.partUpdateChecksMark = true;
+      objects += (1);
+      uploads += (1);
+      sc += (0, One(Complete(1)));
+      sc += (1, One(Put(1)));
+      sc += (2, One(Reupload(1, 1, 19)));
+      new Driver((cfg = c, init = (objects = objects, twins = false, uploads = uploads, initTags = 0), script = sc));
+    }
+  }
 }

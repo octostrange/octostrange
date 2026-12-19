@@ -131,6 +131,7 @@ machine SeaStoreRbm {
   var jIoEpoch: map[int, int];
   var hdrIoToTx: map[int, int];
   var hdrIoEpoch: map[int, int];
+  var flushIoEpoch: map[int, int];
   // Pending roll waiters (when fixRollReplayOverlap waits for in-flight J IOs)
   var rollWaiters: seq[int];
   // Pending JournalTrimmerImpl space waiters (should_block_io_on_trim)
@@ -143,10 +144,11 @@ machine SeaStoreRbm {
   var cleanerIsRbm: bool;
   var bgCleanScheduled: bool;
   var cleanWaiters: seq[tCleanWaitOp];
-  // @ceph-anchor circular_bounded_journal.cc:127 (write_pipeline->finalize):
-  // OrderedExclusive stage ensuring journal completions finalize in strict submission order!
+  // @ceph-anchor circular_bounded_journal.cc:127-140 + ordering_handle.h:29-31 (WritePipeline::Finalize):
+  // OrderedExclusive stage ensuring journal completions AND write_header() finalize strictly serially!
   var finalizeOrder: seq[int];
   var journalDoneSet: map[int, bool];
+  var finalizeInProgress: bool;
   // Pending live read verify
   var pendingReadReply: machine;
   var pendingReadOpId: int;
@@ -207,6 +209,7 @@ machine SeaStoreRbm {
     jIoEpoch = default(map[int, int]);
     hdrIoToTx = default(map[int, int]);
     hdrIoEpoch = default(map[int, int]);
+    flushIoEpoch = default(map[int, int]);
     rollWaiters = default(seq[int]);
     spaceWaiters = default(seq[int]);
     flushWaiters = default(seq[int]);
@@ -220,6 +223,7 @@ machine SeaStoreRbm {
     cleanWaiters = default(seq[tCleanWaitOp]);
     finalizeOrder = default(seq[int]);
     journalDoneSet = default(map[int, bool]);
+    finalizeInProgress = false;
     hasPendingRead = false;
   }
 
@@ -387,13 +391,13 @@ machine SeaStoreRbm {
     }
   }
 
-  fun OldestDirtyFrom(): tSeq {
+  fun OldestDirtyFromExcept(skipExtId: int): tSeq {
     var res: tSeq;
     var i: int;
     res = SeqNull();
     i = 0;
     while (i < 2) {
-      if (cache[i].present && cache[i].dirty) {
+      if (i != skipExtId && cache[i].present && cache[i].dirty) {
         if (res.seg == -1 || SeqLt(cache[i].dirtyFrom, res)) {
           res = cache[i].dirtyFrom;
         }
@@ -401,6 +405,10 @@ machine SeaStoreRbm {
       i = i + 1;
     }
     return res;
+  }
+
+  fun OldestDirtyFrom(): tSeq {
+    return OldestDirtyFromExcept(-1);
   }
 
   // @ceph-anchor src/crimson/os/seastore/cache.cc:1165-1230 (mark_transaction_conflicted)
@@ -475,6 +483,16 @@ machine SeaStoreRbm {
       }
       // CircularJournalSpace::roll()
       writtenTo = (seg = writtenTo.seg + 1, off = 0);
+    }
+
+    // FIX-10: After rolling to (seg, 0), drain the first post-roll record at offset 0 so
+    // committedTo.seg == writtenTo.seg before submitting any record at (seg, off > 0).
+    // @ceph-anchor circular_bounded_journal.cc:121-132,280-327 + record_submitter.cc:319-349
+    if (cfg.fixPostRollCommittedTo && writtenTo.off > 0 && committedTo.seg != writtenTo.seg) {
+      tx.stage = STAGE_WAIT_ROLL_DRAIN;
+      txns[txId] = tx;
+      rollWaiters += (sizeof(rollWaiters), txId);
+      return;
     }
 
     // Check CircularJournalSpace::write() space invariant
@@ -674,7 +692,9 @@ machine SeaStoreRbm {
         ext.modBlk1 = false;
         cache[tx.extId] = ext;
       } else {
-        // Remap rewrite: retire oldPaddr, point to newPaddr
+        // Remap rewrite: retire oldPaddr, point to newPaddr on complete_commit
+        // (@ceph-anchor cache.cc:1940-1985: old cached extent stays valid/dirty for live
+        // readers until complete_commit atomically installs newPaddr!)
         r.paddr = tx.newPaddr;
         r.hasCreate = true;
         r.hasRetire = true;
@@ -684,15 +704,9 @@ machine SeaStoreRbm {
         r.deltaVal1 = ext.blk1;
         r.finalCrc = CalcExtentCrc(ext.blk0, ext.blk1, false, false);
         tx.oldPaddr = ext.paddr;
-        ext.dirty = false;
-        ext.dirtyFrom = SeqNull();
-        ext.version = 0;
-        ext.modBlk0 = false;
-        ext.modBlk1 = false;
-        cache[tx.extId] = ext;
       }
       // Compute JOURNAL_TAIL delta (cache.cc:2040-2080)
-      oldDirty = OldestDirtyFrom();
+      oldDirty = OldestDirtyFromExcept(tx.extId);
       if (oldDirty.seg == -1) {
         newDirty = trimmerHead;
       } else {
@@ -745,7 +759,9 @@ machine SeaStoreRbm {
       return;
     }
 
-    if (sizeof(rollWaiters) > 0) {
+    if (sizeof(rollWaiters) > 0 &&
+        (!cfg.fixPostRollCommittedTo || writtenTo.off == 0 || writtenTo.off >= 8 ||
+         committedTo.seg == writtenTo.seg)) {
       waiters = rollWaiters;
       rollWaiters = default(seq[int]);
       i = 0;
@@ -771,6 +787,7 @@ machine SeaStoreRbm {
             nextIoId = nextIoId + 1;
             tx.ioId = nextIoId;
             txns[txId] = tx;
+            flushIoEpoch[nextIoId] = bootEpoch;
             send dev, eDevFlush, (reply = this, ioId = nextIoId);
           } else {
             announce eSpecFlushDone, true;
@@ -779,6 +796,23 @@ machine SeaStoreRbm {
           }
         }
         i = i + 1;
+      }
+    }
+  }
+
+  // Drain WritePipeline::Finalize (OrderedExclusive across on_submission + update_journal_tail)
+  // @ceph-anchor ordering_handle.h:29-31 + circular_bounded_journal.cc:127-140
+  fun DrainFinalize() {
+    var headTxId: int;
+    while (!finalizeInProgress && sizeof(finalizeOrder) > 0) {
+      headTxId = finalizeOrder[0];
+      if (!(headTxId in journalDoneSet)) {
+        break;
+      }
+      finalizeOrder -= (0);
+      journalDoneSet -= (headTxId);
+      if (headTxId in txns) {
+        OnJournalWriteComplete(headTxId);
       }
     }
   }
@@ -893,6 +927,11 @@ machine SeaStoreRbm {
         paddrState[tx.newPaddr] = PADDR_ALLOC_COMMITTED;
         ext = cache[tx.extId];
         ext.paddr = tx.newPaddr;
+        ext.dirty = false;
+        ext.dirtyFrom = SeqNull();
+        ext.version = 0;
+        ext.modBlk0 = false;
+        ext.modBlk1 = false;
         cache[tx.extId] = ext;
         lbaPaddr[tx.extId] = tx.newPaddr;
         extLastSeq[tx.extId] = tx.jStartSeq;
@@ -974,6 +1013,7 @@ machine SeaStoreRbm {
 
     hdrIoToTx[ioId] = txId;
     hdrIoEpoch[ioId] = bootEpoch;
+    finalizeInProgress = true;
 
     fua = (!cfg.hasVwc) || cfg.fixNvmeFuaFlush;
     send dev, eDevWriteHeader, (
@@ -1024,9 +1064,18 @@ machine SeaStoreRbm {
     var recTorn0: seq[bool];
     var recTorn1: seq[bool];
     var recVer: seq[int];
+    var recDirty: seq[bool];
+    var recDirtyFrom: seq[tSeq];
+    var recModBlk0: seq[bool];
+    var recModBlk1: seq[bool];
+    var recLastSeq: seq[tSeq];
     var recCached: seq[bool]; // cached by paddr
     var recDataByPaddr: seq[tDataExtent];
     var recVerByPaddr: seq[int];
+    var recDirtyByPaddr: seq[bool];
+    var recDirtyFromByPaddr: seq[tSeq];
+    var recMod0ByPaddr: seq[bool];
+    var recMod1ByPaddr: seq[bool];
     var crcCheckHas: seq[bool];
     var crcCheckExp: seq[int];
     var crcCheckExtId: seq[int];
@@ -1167,6 +1216,11 @@ machine SeaStoreRbm {
     recTorn0 = default(seq[bool]);
     recTorn1 = default(seq[bool]);
     recVer = default(seq[int]);
+    recDirty = default(seq[bool]);
+    recDirtyFrom = default(seq[tSeq]);
+    recModBlk0 = default(seq[bool]);
+    recModBlk1 = default(seq[bool]);
+    recLastSeq = default(seq[tSeq]);
     i = 0;
     while (i < 2) {
       recPresent += (i, false);
@@ -1176,12 +1230,21 @@ machine SeaStoreRbm {
       recTorn0 += (i, false);
       recTorn1 += (i, false);
       recVer += (i, 0);
+      recDirty += (i, false);
+      recDirtyFrom += (i, SeqNull());
+      recModBlk0 += (i, false);
+      recModBlk1 += (i, false);
+      recLastSeq += (i, SeqNull());
       i = i + 1;
     }
 
     recCached = default(seq[bool]);
     recDataByPaddr = default(seq[tDataExtent]);
     recVerByPaddr = default(seq[int]);
+    recDirtyByPaddr = default(seq[bool]);
+    recDirtyFromByPaddr = default(seq[tSeq]);
+    recMod0ByPaddr = default(seq[bool]);
+    recMod1ByPaddr = default(seq[bool]);
     crcCheckHas = default(seq[bool]);
     crcCheckExp = default(seq[int]);
     crcCheckExtId = default(seq[int]);
@@ -1190,6 +1253,10 @@ machine SeaStoreRbm {
       recCached += (i, false);
       recDataByPaddr += (i, diskD[i]);
       recVerByPaddr += (i, 0);
+      recDirtyByPaddr += (i, false);
+      recDirtyFromByPaddr += (i, SeqNull());
+      recMod0ByPaddr += (i, false);
+      recMod1ByPaddr += (i, false);
       crcCheckHas += (i, false);
       crcCheckExp += (i, 0);
       crcCheckExtId += (i, -1);
@@ -1265,6 +1332,11 @@ machine SeaStoreRbm {
               if (!SeqLt(replayedSeq, curDirtyTail)) {
                 recPresent[r.retireExtId] = false;
                 recPaddr[r.retireExtId] = -1;
+                recDirty[r.retireExtId] = false;
+                recDirtyFrom[r.retireExtId] = SeqNull();
+                recModBlk0[r.retireExtId] = false;
+                recModBlk1[r.retireExtId] = false;
+                recLastSeq[r.retireExtId] = replayedSeq;
               }
             }
 
@@ -1277,11 +1349,20 @@ machine SeaStoreRbm {
                 recDataByPaddr[r.paddr] = extD;
                 recCached[r.paddr] = true;
                 recVerByPaddr[r.paddr] = 0;
+                recDirtyByPaddr[r.paddr] = false;
+                recDirtyFromByPaddr[r.paddr] = SeqNull();
+                recMod0ByPaddr[r.paddr] = false;
+                recMod1ByPaddr[r.paddr] = false;
                 recBlk0[r.extId] = extD.blk0;
                 recBlk1[r.extId] = extD.blk1;
                 recTorn0[r.extId] = extD.torn0;
                 recTorn1[r.extId] = extD.torn1;
                 recVer[r.extId] = 0;
+                recDirty[r.extId] = false;
+                recDirtyFrom[r.extId] = SeqNull();
+                recModBlk0[r.extId] = false;
+                recModBlk1[r.extId] = false;
+                recLastSeq[r.extId] = replayedSeq;
                 // Verify OOL extent CRC on cold read (catches VWC reordering where CBJ
                 // landed without OOL data!)
                 curCrc = CalcExtentCrc(extD.blk0, extD.blk1, extD.torn0, extD.torn1);
@@ -1322,6 +1403,16 @@ machine SeaStoreRbm {
                   }
                   recDataByPaddr[r.paddr] = extD;
                   recVerByPaddr[r.paddr] = recVerByPaddr[r.paddr] + 1;
+                  if (!recDirtyByPaddr[r.paddr]) {
+                    recDirtyByPaddr[r.paddr] = true;
+                    recDirtyFromByPaddr[r.paddr] = replayedSeq;
+                  }
+                  if (r.deltaBlk == 0 || r.deltaBlk == 2) {
+                    recMod0ByPaddr[r.paddr] = true;
+                  }
+                  if (r.deltaBlk == 1 || r.deltaBlk == 2) {
+                    recMod1ByPaddr[r.paddr] = true;
+                  }
 
                   if (!r.isInplaceType) {
                     curCrc = CalcExtentCrc(extD.blk0, extD.blk1, extD.torn0, extD.torn1);
@@ -1343,6 +1434,11 @@ machine SeaStoreRbm {
                   recTorn0[r.extId] = extD.torn0;
                   recTorn1[r.extId] = extD.torn1;
                   recVer[r.extId] = recVerByPaddr[r.paddr];
+                  recDirty[r.extId] = recDirtyByPaddr[r.paddr];
+                  recDirtyFrom[r.extId] = recDirtyFromByPaddr[r.paddr];
+                  recModBlk0[r.extId] = recMod0ByPaddr[r.paddr];
+                  recModBlk1[r.extId] = recMod1ByPaddr[r.paddr];
+                  recLastSeq[r.extId] = replayedSeq;
                 }
               }
             }
@@ -1385,7 +1481,78 @@ machine SeaStoreRbm {
           recBlk1[i] = extD.blk1;
           recTorn0[i] = extD.torn0;
           recTorn1[i] = extD.torn1;
+          recDirty[i] = false;
+          recDirtyFrom[i] = SeqNull();
+          recModBlk0[i] = false;
+          recModBlk1[i] = false;
+          recLastSeq[i] = durTrimmedAtSeq[i];
         }
+      }
+      i = i + 1;
+    }
+
+    // Repopulate post-mount volatile RAM state so post-mount reads, writes, and
+    // repeated powerloss operate on the exact replayed state!
+    // @ceph-anchor circular_bounded_journal.cc:397-405 + transaction_manager.cc:139-154
+    headerGen = hdr.hdrGen;
+    if (writtenTo.seg > 0 || writtenTo.off > 0) {
+      committedTo = writtenTo;
+    } else {
+      committedTo = SeqNull();
+    }
+    trimmerHead = writtenTo;
+    trimmerDirtyTail = curDirtyTail;
+    trimmerAllocTail = curAllocTail;
+
+    i = 0;
+    while (i < 2) {
+      if (recPresent[i]) {
+        cache[i] = (
+          present = true,
+          paddr = recPaddr[i],
+          blk0 = recBlk0[i],
+          blk1 = recBlk1[i],
+          dirty = recDirty[i],
+          dirtyFrom = recDirtyFrom[i],
+          version = recVer[i],
+          modBlk0 = recModBlk0[i],
+          modBlk1 = recModBlk1[i],
+          isInplaceType = cfg.deltaOverwriteEnabled,
+          ioWait = false
+        );
+        lbaPaddr[i] = recPaddr[i];
+        if (recPaddr[i] >= 0 && recPaddr[i] < 4) {
+          paddrState[recPaddr[i]] = PADDR_ALLOC_COMMITTED;
+        }
+        extLastSeq[i] = recLastSeq[i];
+        if (!recDirty[i] && SeqLe(recLastSeq[i], curDirtyTail)) {
+          durTrimmedPresent[i] = true;
+          durTrimmedPaddr[i] = recPaddr[i];
+          durTrimmedAtSeq[i] = curDirtyTail;
+        } else if (!recDirty[i] || (durTrimmedPresent[i] && durTrimmedPaddr[i] != recPaddr[i])) {
+          durTrimmedPresent[i] = false;
+          durTrimmedPaddr[i] = -1;
+          durTrimmedAtSeq[i] = SeqNull();
+        }
+      } else {
+        cache[i] = (
+          present = false,
+          paddr = -1,
+          blk0 = 0,
+          blk1 = 0,
+          dirty = false,
+          dirtyFrom = SeqNull(),
+          version = 0,
+          modBlk0 = false,
+          modBlk1 = false,
+          isInplaceType = false,
+          ioWait = false
+        );
+        lbaPaddr[i] = -1;
+        extLastSeq[i] = SeqNull();
+        durTrimmedPresent[i] = false;
+        durTrimmedPaddr[i] = -1;
+        durTrimmedAtSeq[i] = SeqNull();
       }
       i = i + 1;
     }
@@ -1538,6 +1705,8 @@ machine SeaStoreRbm {
       var touchesUnj: bool;
       var newB0: int;
       var newB1: int;
+      var noTargetOldDirty: tSeq;
+      var noTargetNewDirty: tSeq;
 
       if (inPowerLoss) {
         send op.reply, eOpDone, (opId = op.opId, ok = false);
@@ -1591,6 +1760,7 @@ machine SeaStoreRbm {
           nextIoId = nextIoId + 1;
           tx.ioId = nextIoId;
           txns[txId] = tx;
+          flushIoEpoch[nextIoId] = bootEpoch;
           send dev, eDevFlush, (reply = this, ioId = nextIoId);
         } else {
           announce eSpecFlushDone, true;
@@ -1602,6 +1772,10 @@ machine SeaStoreRbm {
 
       // Handle OP_CREATE_EXT
       if (op.req.kind == OP_CREATE_EXT) {
+        if (cache[op.req.extId].present) {
+          send op.reply, eOpDone, (opId = op.opId, ok = false);
+          return;
+        }
         if (cfg.hasSecondarySegmented && ShouldBlockIoOnClean()) {
           cleanWaiters += (sizeof(cleanWaiters), (reply = op.reply, opId = op.opId, req = op.req));
           MaybeWakeBgCleaner();
@@ -1609,7 +1783,12 @@ machine SeaStoreRbm {
         }
         paddr = AllocPaddr();
         if (paddr < 0) {
-          if (cfg.hasSecondarySegmented) {
+          if (cfg.hasSecondarySegmented && HasReclaimableSegment()) {
+            if (!cleanerIsRbm) {
+              cleanWaiters += (sizeof(cleanWaiters), (reply = op.reply, opId = op.opId, req = op.req));
+              MaybeWakeBgCleaner();
+              return;
+            }
             announce eSpecAbort, "Secondary segmented device out of space: make_transaction_manager dropped sms and instantiated RBMCleaner instead of SegmentCleaner";
           }
           send op.reply, eOpDone, (opId = op.opId, ok = false);
@@ -1690,7 +1869,12 @@ machine SeaStoreRbm {
         }
         paddr = AllocPaddr();
         if (paddr < 0) {
-          if (cfg.hasSecondarySegmented) {
+          if (cfg.hasSecondarySegmented && HasReclaimableSegment()) {
+            if (!cleanerIsRbm) {
+              cleanWaiters += (sizeof(cleanWaiters), (reply = op.reply, opId = op.opId, req = op.req));
+              MaybeWakeBgCleaner();
+              return;
+            }
             announce eSpecAbort, "Secondary segmented device out of space: make_transaction_manager dropped sms and instantiated RBMCleaner instead of SegmentCleaner";
           }
           send op.reply, eOpDone, (opId = op.opId, ok = false);
@@ -1763,11 +1947,32 @@ machine SeaStoreRbm {
       if (op.req.kind == OP_TRIM_DIRTY) {
         targetExt = op.req.extId;
         if (targetExt < 0) {
-          if (cache[0].present && cache[0].dirty) { targetExt = 0; }
-          else if (cache[1].present && cache[1].dirty) { targetExt = 1; }
+          // @ceph-anchor src/crimson/os/seastore/cache.cc:2706-2736:
+          // Cache::get_next_dirty_extents always selects the OLDEST dirty_from extent first!
+          if (cache[0].present && cache[0].dirty && cache[1].present && cache[1].dirty) {
+            if (SeqLe(cache[0].dirtyFrom, cache[1].dirtyFrom)) {
+              targetExt = 0;
+            } else {
+              targetExt = 1;
+            }
+          } else if (cache[0].present && cache[0].dirty) {
+            targetExt = 0;
+          } else if (cache[1].present && cache[1].dirty) {
+            targetExt = 1;
+          }
         }
         if (targetExt < 0 || !cache[targetExt].present || !cache[targetExt].dirty) {
-          // Even if no dirty extent remains, TRIM_DIRTY may still advance header tail
+          // Even if no dirty extent remains on targetExt, TRIM_DIRTY may still advance header tail,
+          // MUST respect OldestDirtyFrom() of any other dirty extent (@ceph-anchor cache.cc:2044-2055)!
+          noTargetOldDirty = OldestDirtyFrom();
+          if (noTargetOldDirty.seg == -1) {
+            noTargetNewDirty = trimmerHead;
+          } else {
+            noTargetNewDirty = noTargetOldDirty;
+          }
+          if (SeqLt(noTargetNewDirty, trimmerDirtyTail)) {
+            noTargetNewDirty = trimmerDirtyTail;
+          }
           nextTxId = nextTxId + 1;
           txId = nextTxId;
           tx = (
@@ -1777,18 +1982,18 @@ machine SeaStoreRbm {
             isInplaceWrite = false, touchesUnjournaled = false,
             newBlk0 = 0, newBlk1 = 0,
             rec = EmptyRecord(), jSlot = -1, jStartSeq = SeqNull(),
-            pendingNewDirtyTail = trimmerHead, pendingNewAllocTail = trimmerAllocTail,
+            pendingNewDirtyTail = noTargetNewDirty, pendingNewAllocTail = trimmerAllocTail,
             pendingHdr = cjsHdr, ioId = -1
           );
           tx.rec = EmptyRecord();
           tx.rec.txId = txId;
           tx.rec.txSrc = TX_TRIM_DIRTY;
           tx.rec.hasTailDelta = true;
-          tx.rec.tailDirty = trimmerHead;
+          tx.rec.tailDirty = noTargetNewDirty;
           if (cfg.tailIncludeAlloc) {
             tx.rec.tailAlloc = trimmerAllocTail;
           } else {
-            tx.rec.tailAlloc = trimmerHead;
+            tx.rec.tailAlloc = noTargetNewDirty;
           }
           txns[txId] = tx;
           SubmitJournalRecord(txId);
@@ -1849,11 +2054,21 @@ machine SeaStoreRbm {
             isInplace = true, touchesUnjournaled = touchesUnj, fua = fua
           );
           return;
+        // Remap rewrite path
         } else {
-          // Remap rewrite path
+          if (cfg.hasSecondarySegmented && ShouldBlockIoOnClean()) {
+            cleanWaiters += (sizeof(cleanWaiters), (reply = op.reply, opId = op.opId, req = op.req));
+            MaybeWakeBgCleaner();
+            return;
+          }
           paddr = AllocPaddr();
           if (paddr < 0) {
-            if (cfg.hasSecondarySegmented) {
+            if (cfg.hasSecondarySegmented && HasReclaimableSegment()) {
+              if (!cleanerIsRbm) {
+                cleanWaiters += (sizeof(cleanWaiters), (reply = op.reply, opId = op.opId, req = op.req));
+                MaybeWakeBgCleaner();
+                return;
+              }
               announce eSpecAbort, "Secondary segmented device out of space: make_transaction_manager dropped sms and instantiated RBMCleaner instead of SegmentCleaner";
             }
             send op.reply, eOpDone, (opId = op.opId, ok = false);
@@ -1966,19 +2181,9 @@ machine SeaStoreRbm {
       numOutstandingJIo = numOutstandingJIo - 1;
 
       // Mark journal IO done and drain write_pipeline->finalize in strict submission order
-      // @ceph-anchor circular_bounded_journal.cc:127
+      // @ceph-anchor circular_bounded_journal.cc:127-140 + ordering_handle.h:29-31
       journalDoneSet[txId] = true;
-      while (sizeof(finalizeOrder) > 0) {
-        headTxId = finalizeOrder[0];
-        if (!(headTxId in journalDoneSet)) {
-          break;
-        }
-        finalizeOrder -= (0);
-        journalDoneSet -= (headTxId);
-        if (headTxId in txns) {
-          OnJournalWriteComplete(headTxId);
-        }
-      }
+      DrainFinalize();
       MaybeWakeDrainWaiters();
     }
 
@@ -2010,6 +2215,8 @@ machine SeaStoreRbm {
       }
       send tx.reply, eOpDone, (opId = tx.opId, ok = true);
       txns -= (txId);
+      finalizeInProgress = false;
+      DrainFinalize();
       MaybeWakeSpaceWaiters();
       MaybeWakeDrainWaiters();
     }
@@ -2019,6 +2226,14 @@ machine SeaStoreRbm {
       var i: int;
       var k: int;
       var tx: tActiveTx;
+      if (!(ioId in flushIoEpoch)) {
+        return;
+      }
+      if (flushIoEpoch[ioId] != bootEpoch) {
+        flushIoEpoch -= (ioId);
+        return;
+      }
+      flushIoEpoch -= (ioId);
       ks = keys(txns);
       i = 0;
       while (i < sizeof(ks)) {
@@ -2130,6 +2345,9 @@ machine SeaStoreRbm {
       while (i < sizeof(cleanWaiters)) {
         send cleanWaiters[i].reply, eOpDone, (opId = cleanWaiters[i].opId, ok = false);
         i = i + 1;
+      }
+      if (hasPendingRead) {
+        send pendingReadReply, eOpDone, (opId = pendingReadOpId, ok = false);
       }
 
       InitVolatileState();

@@ -44,7 +44,9 @@ enum tOsdOpKind {
   OSD_OP_BACKFILL_START, // Trigger BackfillState FSM on backfill target
   OSD_OP_BACKFILL_DELETE,// Client DELETE racing with BackfillState::Enqueuing::update_on_peers
   OSD_OP_BACKFILL_RECREATE,// Client CREATE/WRITE queued behind DELETE before recover_object acquires RWREAD
-  OSD_OP_BACKFILL_VERIFY // Verify replica disk consistency & recovery state after backfill completes
+  OSD_OP_BACKFILL_VERIFY, // Verify replica disk consistency & recovery state after backfill completes
+  OSD_OP_SCRUB_CHUNK,     // ScrubReserveRange + PGScrubber::await_update + ScrubScan on primary/replica
+  OSD_OP_SCRUB_DIGEST     // ScrubDigestUpdate::run taking RWWRITE on head/clone (scrub_events.cc:482)
 }
 
 // Configuration toggles: false = upstream Ceph main @ 270313dc217, true = fixed

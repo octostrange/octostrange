@@ -1,4 +1,4 @@
-module System = { Scenario, Driver, Store, Rgw };
+module System = { Scenario, Driver, IamChaosDriver, Store, Rgw };
 
 // roles: DeleteRole racing a policy write
 machine TcDelRoleVsPutMain { start state S { entry { var c: tCfg; c = Main();  new Scenario((sc = SC_DEL_ROLE_VS_PUT, cfg = c)); } } }
@@ -364,3 +364,45 @@ test tcT_73441_Post [main=TcT_73441_Post]:
 machine TcT_73441_Fix { start state S { entry { var c: tCfg; c = Main(); c.expiredTokenReturns400 = true; new Scenario((sc = SC_EXPIRED_TOKEN, cfg = c)); } } }
 test tcT_73441_Fix [main=TcT_73441_Fix]:
   assert IamAnswers, SessionsDieWithRole, TrustHonored, NoCrash, IndexesMatch in (union System, { TcT_73441_Fix });
+
+// Chaos-discovered svc_user_rados.cc PutOperation::complete/remove_old_indexes access-key index race
+machine TcKeyIndexRaceMain { start state S { entry { var c: tCfg; c = Fixed(); c.keyIndexReconcilesFresh = false; new Scenario((sc = SC_KEY_INDEX_RACE, cfg = c)); } } }
+test tcKeyIndexRaceMain [main=TcKeyIndexRaceMain]:
+  assert IndexesMatch in (union System, { TcKeyIndexRaceMain });
+machine TcKeyIndexRaceFix { start state S { entry { var c: tCfg; c = Fixed(); c.keyIndexReconcilesFresh = true; new Scenario((sc = SC_KEY_INDEX_RACE, cfg = c)); } } }
+test tcKeyIndexRaceFix [main=TcKeyIndexRaceFix]:
+  assert DeleteNeedsEmpty, DeletesTakeEffect, IndexesMatch, LimitsHold, NamesUnique, NoLostUpdate, KeysHonored, IamAnswers, NoCrash in (union System, { TcKeyIndexRaceFix });
+
+// Chaos-discovered rgw_rest_user_policy.cc old_info=nullptr index-resurrection race with RenameUser
+machine TcUserPolicyOldInfoMain { start state S { entry { var c: tCfg; c = Fixed(); c.renameAddsBeforeRemoves = true; c.userPolicyPassesOldInfo = false; new Scenario((sc = SC_USER_POLICY_OLD_INFO, cfg = c)); } } }
+test tcUserPolicyOldInfoMain [main=TcUserPolicyOldInfoMain]:
+  assert IndexesMatch in (union System, { TcUserPolicyOldInfoMain });
+machine TcUserPolicyOldInfoFix { start state S { entry { var c: tCfg; c = Fixed(); c.renameAddsBeforeRemoves = true; c.userPolicyPassesOldInfo = true; new Scenario((sc = SC_USER_POLICY_OLD_INFO, cfg = c)); } } }
+test tcUserPolicyOldInfoFix [main=TcUserPolicyOldInfoFix]:
+  assert DeleteNeedsEmpty, DeletesTakeEffect, IndexesMatch, LimitsHold, NamesUnique, NoLostUpdate, KeysHonored, IamAnswers, NoCrash in (union System, { TcUserPolicyOldInfoFix });
+
+// Unscripted nondeterministic P chaos exploration (choose(...))
+machine TcIamChaosEntities {
+  start state S {
+    entry {
+      var c: tCfg;
+      c = AllFixed();
+      new IamChaosDriver((cfg = c, init = ChaosInitState(), includeSts = false, phases = 4));
+    }
+  }
+}
+test tcIamChaosEntities [main=TcIamChaosEntities]:
+  assert DeleteNeedsEmpty, DeleteUserNeedsNoGroups, DeletesTakeEffect, IndexesMatch, LimitsHold, NamesUnique, NoLostUpdate, KeysHonored, TrustHonored, SessionsDieWithRole, IamAnswers, NoCrash in (union System, { TcIamChaosEntities });
+
+machine TcIamChaosStsCrash {
+  start state S {
+    entry {
+      var c: tCfg;
+      c = AllFixed();
+      c.mayCrash = true;
+      new IamChaosDriver((cfg = c, init = ChaosInitState(), includeSts = true, phases = 4));
+    }
+  }
+}
+test tcIamChaosStsCrash [main=TcIamChaosStsCrash]:
+  assert DeleteNeedsEmpty, DeleteUserNeedsNoGroups, DeletesTakeEffect, LimitsHold, NamesUnique, NoLostUpdate, KeysHonored, TrustHonored, SessionsDieWithRole in (union System, { TcIamChaosStsCrash });

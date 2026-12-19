@@ -726,3 +726,302 @@ machine TestOsdT_70501_Fix {
     }
   }
 }
+
+// ============================================================================
+// Unscripted choose(...) Chaos Drivers (AllFixed)
+// ============================================================================
+machine OsdChaosDriver {
+  var cluster: CrimsonCluster;
+  var phasesLeft: int;
+  var peeringBackfillMode: bool;
+  var pendingOps: int;
+  var nextOpId: int;
+  var nextReqId: int;
+  var nextVal: int;
+  var recentReqIds: seq[int];
+  var bfInited: bool;
+  var bfStarted: bool;
+  var bfStartOpId: int;
+  var bfCompleted: bool;
+  var bfVerified: bool;
+  var bfInterrupted: bool;
+  var settled: bool;
+
+  fun NextReqId(): int {
+    nextReqId = nextReqId + 1;
+    if (sizeof(recentReqIds) < 8) {
+      recentReqIds += (sizeof(recentReqIds), nextReqId);
+    } else {
+      recentReqIds[nextReqId % 8] = nextReqId;
+    }
+    return nextReqId;
+  }
+
+  fun PickRecentReqId(): int {
+    if (sizeof(recentReqIds) == 0) {
+      return NextReqId();
+    }
+    return recentReqIds[choose(sizeof(recentReqIds))];
+  }
+
+  fun PickHeadOid(): int {
+    if ($) { return 0; }
+    return 2;
+  }
+
+  fun PickAnyOid(): int {
+    return choose(3);
+  }
+
+  fun RandClientRecoveryOp(): tOsdReq {
+    var k: int;
+    var oid: int;
+    var rid: int;
+    var sh: int;
+    nextVal = nextVal + 7;
+    k = choose(17);
+    if (k == 0) {
+      oid = PickHeadOid();
+      rid = NextReqId();
+      return R(OSD_OP_WRITE, oid, nextVal, rid, 0);
+    } else if (k == 1) {
+      rid = NextReqId();
+      return R(OSD_OP_CLONE_WRITE, 0, nextVal, rid, 0);
+    } else if (k == 2) {
+      oid = PickHeadOid();
+      rid = NextReqId();
+      return R(OSD_OP_ERROR_LOG_WRITE, oid, 0, rid, 0);
+    } else if (k == 3) {
+      oid = PickHeadOid();
+      rid = NextReqId();
+      return R(OSD_OP_ERROR_LOG_PRIMARY, oid, 0, rid, 0);
+    } else if (k == 4) {
+      oid = PickHeadOid();
+      rid = PickRecentReqId();
+      return R(OSD_OP_DUP_REQ, oid, 0, rid, 0);
+    } else if (k == 5) {
+      oid = PickHeadOid();
+      return R(OSD_OP_BALANCE_READ, oid, 0, NextReqId(), 1);
+    } else if (k == 6) {
+      oid = PickHeadOid();
+      return R(OSD_OP_STAT_READ, oid, 0, NextReqId(), 0);
+    } else if (k == 7) {
+      oid = PickHeadOid();
+      return R(OSD_OP_APPEND, oid, nextVal, NextReqId(), 0);
+    } else if (k == 8) {
+      return R(OSD_OP_SNAPTRIM_CLONE, 1, 0, NextReqId(), 0);
+    } else if (k == 9) {
+      return R(OSD_OP_CLONE_READ, 1, 0, NextReqId(), 0);
+    } else if (k == 10) {
+      oid = PickAnyOid();
+      sh = choose(2);
+      return R(OSD_OP_SCRUB_CHUNK, oid, 0, NextReqId(), sh);
+    } else if (k == 11) {
+      oid = choose(2); // head 0 or clone 1
+      return R(OSD_OP_SCRUB_DIGEST, oid, 0, NextReqId(), 0);
+    } else if (k == 12) {
+      // Multi-chunk OMAP recovery (val=0: 2 normal keys + ""; val=1: "" only)
+      return R(OSD_OP_RECOVERY_OMAP, 0, choose(2), NextReqId(), 0);
+    } else if (k == 13) {
+      return R(OSD_OP_RECOVERY_PUSH, 2, 0, NextReqId(), 1);
+    } else if (k == 14) {
+      return R(OSD_OP_RECOVERY_DEL, 2, 0, NextReqId(), 1);
+    } else if (k == 15) {
+      oid = PickHeadOid();
+      return R(OSD_OP_RECOVERY_LEAK, oid, 0, NextReqId(), 0);
+    } else {
+      // Same-primary interval change (val=0 sends stale MOSDPGPCT, val=1 no PCT)
+      return R(OSD_OP_INTERVAL_CHANGE, 0, choose(2), 0, 0);
+    }
+  }
+
+  fun RandPeeringBackfillOp(): tOsdReq {
+    var k: int;
+    var oid: int;
+    var rid: int;
+    var sh: int;
+    nextVal = nextVal + 11;
+    // If backfill is initialized and not yet started, bias towards starting it
+    if (bfInited && !bfStarted && choose(3) == 0) {
+      bfStarted = true;
+      return R(OSD_OP_BACKFILL_START, 0, 0, NextReqId(), 0);
+    }
+    k = choose(16);
+    if (k == 0) {
+      return R(OSD_OP_CLONE_WRITE, 0, nextVal, NextReqId(), 0);
+    } else if (k == 1) {
+      oid = PickHeadOid();
+      return R(OSD_OP_WRITE, oid, nextVal, NextReqId(), 0);
+    } else if (k == 2) {
+      if (bfInited) {
+        return R(OSD_OP_BACKFILL_DELETE, 0, 0, NextReqId(), 0);
+      }
+      return R(OSD_OP_RECOVERY_DEL, 2, 0, NextReqId(), 1);
+    } else if (k == 3) {
+      if (bfInited) {
+        return R(OSD_OP_BACKFILL_RECREATE, 0, nextVal, NextReqId(), 0);
+      }
+      return R(OSD_OP_WRITE, 0, nextVal, NextReqId(), 0);
+    } else if (k == 4 || k == 5) {
+      // Heavy peering interval changes & stale MOSDPGPCT
+      if (bfStarted && !bfVerified) {
+        bfInterrupted = true;
+      }
+      return R(OSD_OP_INTERVAL_CHANGE, 0, choose(2), 0, 0);
+    } else if (k == 6) {
+      oid = PickHeadOid();
+      rid = NextReqId();
+      return R(OSD_OP_ERROR_LOG_PRIMARY, oid, 0, rid, 0);
+    } else if (k == 7) {
+      oid = PickHeadOid();
+      rid = NextReqId();
+      return R(OSD_OP_ERROR_LOG_WRITE, oid, 0, rid, 0);
+    } else if (k == 8) {
+      oid = PickHeadOid();
+      rid = PickRecentReqId();
+      return R(OSD_OP_DUP_REQ, oid, 0, rid, 0);
+    } else if (k == 9) {
+      return R(OSD_OP_APPEND, PickHeadOid(), nextVal, NextReqId(), 0);
+    } else if (k == 10) {
+      return R(OSD_OP_STAT_READ, PickHeadOid(), 0, NextReqId(), 0);
+    } else if (k == 11) {
+      return R(OSD_OP_BALANCE_READ, PickHeadOid(), 0, NextReqId(), 1);
+    } else if (k == 12) {
+      oid = PickAnyOid();
+      sh = choose(2);
+      return R(OSD_OP_SCRUB_CHUNK, oid, 0, NextReqId(), sh);
+    } else if (k == 13) {
+      return R(OSD_OP_SCRUB_DIGEST, choose(2), 0, NextReqId(), 0);
+    } else if (k == 14) {
+      return R(OSD_OP_RECOVERY_OMAP, 0, choose(2), NextReqId(), 0);
+    } else {
+      if ($) {
+        return R(OSD_OP_SNAPTRIM_CLONE, 1, 0, NextReqId(), 0);
+      }
+      return R(OSD_OP_CLONE_READ, 1, 0, NextReqId(), 0);
+    }
+  }
+
+  fun LaunchNextPhase() {
+    var batch: seq[tOsdReq];
+    var nOps: int;
+    var i: int;
+    var req: tOsdReq;
+
+    if (bfCompleted && !bfVerified && !bfInterrupted) {
+      bfVerified = true;
+      pendingOps = 1;
+      nextOpId = nextOpId + 1;
+      send cluster, eOsdRunOp, (
+        reply = this,
+        opId = nextOpId,
+        req = R(OSD_OP_BACKFILL_VERIFY, 0, 0, NextReqId(), 0)
+      );
+      return;
+    }
+
+    if (phasesLeft > 0) {
+      phasesLeft = phasesLeft - 1;
+      nOps = 2 + choose(2); // 2..3 concurrent operations per phase
+      i = 0;
+      while (i < nOps) {
+        if (peeringBackfillMode) {
+          req = RandPeeringBackfillOp();
+        } else {
+          req = RandClientRecoveryOp();
+        }
+        batch += (sizeof(batch), req);
+        i = i + 1;
+      }
+      pendingOps = sizeof(batch);
+      i = 0;
+      while (i < sizeof(batch)) {
+        nextOpId = nextOpId + 1;
+        if (batch[i].kind == OSD_OP_BACKFILL_START) {
+          bfStartOpId = nextOpId;
+        }
+        send cluster, eOsdRunOp, (reply = this, opId = nextOpId, req = batch[i]);
+        i = i + 1;
+      }
+      return;
+    }
+
+    if (!settled) {
+      settled = true;
+      batch = default(seq[tOsdReq]);
+      batch += (sizeof(batch), R(OSD_OP_PRIMARY_FAILOVER, 0, 0, 0, 0));
+      pendingOps = sizeof(batch);
+      i = 0;
+      while (i < sizeof(batch)) {
+        nextOpId = nextOpId + 1;
+        send cluster, eOsdRunOp, (reply = this, opId = nextOpId, req = batch[i]);
+        i = i + 1;
+      }
+    }
+  }
+
+  start state Run {
+    entry (p: (cfg: tOsdCfg, phases: int, peeringBackfillMode: bool)) {
+      cluster = new CrimsonCluster(p.cfg);
+      phasesLeft = p.phases;
+      peeringBackfillMode = p.peeringBackfillMode;
+      pendingOps = 0;
+      nextOpId = 0;
+      nextReqId = 500;
+      nextVal = 1000;
+      recentReqIds = default(seq[int]);
+      bfInited = false;
+      bfStarted = false;
+      bfStartOpId = -1;
+      bfCompleted = false;
+      bfVerified = false;
+      bfInterrupted = false;
+      settled = false;
+
+      if (peeringBackfillMode && $) {
+        bfInited = true;
+        pendingOps = 1;
+        nextOpId = nextOpId + 1;
+        send cluster, eOsdRunOp, (
+          reply = this,
+          opId = nextOpId,
+          req = R(OSD_OP_BACKFILL_INIT, 0, choose(2), NextReqId(), 0)
+        );
+      } else {
+        LaunchNextPhase();
+      }
+    }
+
+    on eOsdOpDone do (res: (opId: int, ok: bool, rval: int, version: int, val: int, outCount: int)) {
+      if (res.opId == bfStartOpId && res.ok) {
+        bfCompleted = true;
+      }
+      pendingOps = pendingOps - 1;
+      if (pendingOps == 0) {
+        LaunchNextPhase();
+      }
+    }
+  }
+}
+
+machine TestOsdChaosClientRecovery {
+  start state Init {
+    entry {
+      var c: tOsdCfg;
+      c = OsdCfgAllFixed();
+      c.replicaIsBackfillTarget = $;
+      new OsdChaosDriver((cfg = c, phases = 6 + choose(3), peeringBackfillMode = false));
+    }
+  }
+}
+
+machine TestOsdChaosPeeringBackfill {
+  start state Init {
+    entry {
+      var c: tOsdCfg;
+      c = OsdCfgAllFixed();
+      c.replicaIsBackfillTarget = true;
+      new OsdChaosDriver((cfg = c, phases = 6 + choose(3), peeringBackfillMode = true));
+    }
+  }
+}

@@ -21,7 +21,8 @@ machine DirectWriteWorker {
       oid: int,
       endSize: int,
       opMtime: int,
-      sentCattr: int
+      sentCattr: int,
+      usedRadosFsync: bool
     )) {
       send p.osds, eOsdWrite, (
         reply = this,
@@ -37,7 +38,8 @@ machine DirectWriteWorker {
             reply = p.reply,
             rid = p.rid,
             endSize = p.endSize,
-            opMtime = p.opMtime
+            opMtime = p.opMtime,
+            usedRadosFsync = p.usedRadosFsync
           );
         }
       }
@@ -45,7 +47,7 @@ machine DirectWriteWorker {
   }
 }
 
-event eDirectWriteComplete: (reply: machine, rid: int, endSize: int, opMtime: int);
+event eDirectWriteComplete: (reply: machine, rid: int, endSize: int, opMtime: int, usedRadosFsync: bool);
 
 machine Client {
   var cfg: tCfg;
@@ -63,10 +65,15 @@ machine Client {
   var dirtyFx: bool;
   var dirtyAx: bool;
   var dirtySetattr: bool;
+  var dirtyNonRadosWrite: bool;
   var unflushedSetattrTid: int;
+  var unflushedNonRadosTid: int;
   var lastFlushTid: int;
   var flushingTids: seq[int];
   var flushingHadAuth: seq[bool];
+  var confRadosFsync: bool;
+  var authMdsSupportsRadosFsync: bool;
+  var lastHandshakeHasRadosFsync: bool;
   var doRadosFsync: bool;
 
   // ObjectCacher 2-segment BufferHeads on oid=0 (models merge_left & split)
@@ -114,6 +121,10 @@ machine Client {
     if (dirtySetattr) {
       dirtySetattr = false;
       unflushedSetattrTid = tid;
+    }
+    if (dirtyNonRadosWrite) {
+      dirtyNonRadosWrite = false;
+      unflushedNonRadosTid = tid;
     }
     dirtyFw = false;
     dirtyFx = false;
@@ -181,13 +192,18 @@ machine Client {
       dirtyFx = false;
       dirtyAx = false;
       dirtySetattr = false;
+      dirtyNonRadosWrite = false;
       unflushedSetattrTid = 0;
+      unflushedNonRadosTid = 0;
       lastFlushTid = 0;
 
       // Models Client::reinit_mds_features():
       // In mixedMdsCluster (rank 0 has feature, rank 1 lacks it):
       // - PR #70356 sets single global do_rados_fsync from rank 0 handshake -> true!
       // - Fix intersects across all active MDS sessions / checks auth MDS -> false!
+      confRadosFsync = true;
+      authMdsSupportsRadosFsync = !cfg.mixedMdsCluster;
+      lastHandshakeHasRadosFsync = true;
       if (cfg.mixedMdsCluster && cfg.perMdsFeatureCheck) {
         doRadosFsync = false;
       } else {
@@ -229,7 +245,8 @@ machine Client {
           oid = req.oid,
           endSize = req.endSize,
           opMtime = req.opMtime,
-          sentCattr = sentCattr
+          sentCattr = sentCattr,
+          usedRadosFsync = doRadosFsync
         ));
         return;
       }
@@ -242,9 +259,22 @@ machine Client {
         if (doRadosFsync) { sentCattr = inCattr; } else { sentCattr = 0; }
 
         if (req.oid == 0) {
-          bh0 = (present = true, dirty = true, endSize = req.endSize, lastWrite = req.opMtime, cattr = sentCattr);
+          if (bh0.present && bh0.dirty) {
+            // Preserve existing dirty BH extent/metadata on in-place rewrite
+            if (req.endSize > bh0.endSize) { bh0.endSize = req.endSize; }
+            if (req.opMtime > bh0.lastWrite) { bh0.lastWrite = req.opMtime; }
+            if (sentCattr > bh0.cattr) { bh0.cattr = sentCattr; }
+          } else {
+            bh0 = (present = true, dirty = true, endSize = req.endSize, lastWrite = req.opMtime, cattr = sentCattr);
+          }
         } else {
-          bh1 = (present = true, dirty = true, endSize = req.endSize, lastWrite = req.opMtime, cattr = sentCattr);
+          if (bh1.present && bh1.dirty) {
+            if (req.endSize > bh1.endSize) { bh1.endSize = req.endSize; }
+            if (req.opMtime > bh1.lastWrite) { bh1.lastWrite = req.opMtime; }
+            if (sentCattr > bh1.cattr) { bh1.cattr = sentCattr; }
+          } else {
+            bh1 = (present = true, dirty = true, endSize = req.endSize, lastWrite = req.opMtime, cattr = sentCattr);
+          }
         }
 
         // Object::try_merge_bh() -> Object::merge_left(bh0, bh1) when adjacent dirty BHs exist!
@@ -267,6 +297,9 @@ machine Client {
           inCattr = inCattr + 1;
         }
         dirtyFw = true;
+        if (!doRadosFsync) {
+          dirtyNonRadosWrite = true;
+        }
         send p.reply, eOpDone, (rid = p.rid, ok = true);
         return;
       }
@@ -280,10 +313,20 @@ machine Client {
         if (doRadosFsync) { sentCattr = inCattr; } else { sentCattr = 0; }
         if (bh0.present && bh0.dirty) {
           if (cfg.ocSplitPreservesMeta) {
-            bh1 = (present = true, dirty = true, endSize = bh0.endSize, lastWrite = bh0.lastWrite, cattr = bh0.cattr);
+            if (bh1.present && bh1.dirty) {
+              if (bh0.endSize > bh1.endSize) { bh1.endSize = bh0.endSize; }
+              if (bh0.lastWrite > bh1.lastWrite) { bh1.lastWrite = bh0.lastWrite; }
+              if (bh0.cattr > bh1.cattr) { bh1.cattr = bh0.cattr; }
+            } else {
+              bh1 = (present = true, dirty = true, endSize = bh0.endSize, lastWrite = bh0.lastWrite, cattr = bh0.cattr);
+            }
           } else {
             // PR #70356 ObjectCacher.cc:115 split() omits copying last_write and change_attr!
-            bh1 = (present = true, dirty = true, endSize = bh0.endSize, lastWrite = 0, cattr = 0);
+            if (bh1.present && bh1.dirty) {
+              if (bh0.endSize > bh1.endSize) { bh1.endSize = bh0.endSize; }
+            } else {
+              bh1 = (present = true, dirty = true, endSize = bh0.endSize, lastWrite = 0, cattr = 0);
+            }
           }
           bhMerged = false;
         }
@@ -295,6 +338,9 @@ machine Client {
           inCattr = inCattr + 1;
         }
         dirtyFw = true;
+        if (!doRadosFsync) {
+          dirtyNonRadosWrite = true;
+        }
         send p.reply, eOpDone, (rid = p.rid, ok = true);
         return;
       }
@@ -340,6 +386,46 @@ machine Client {
         return;
       }
 
+      if (req.kind == OP_CONF_SET_RADOS_FSYNC) {
+        // Models runtime Client::handle_conf_change("client_fsync_to_rados") flipping on/off
+        if (cfg.onlyRank1Session && !cfg.confChangeSafeRankLookup) {
+          announce eSpecClientCrashBug, "Client::handle_conf_change() called mds_sessions.at(0) when rank 0 absent -> std::out_of_range abort";
+          send p.reply, eOpDone, (rid = p.rid, ok = false);
+          return;
+        }
+        confRadosFsync = (req.oid != 0);
+        if (cfg.perMdsFeatureCheck) {
+          doRadosFsync = confRadosFsync && authMdsSupportsRadosFsync;
+        } else {
+          doRadosFsync = confRadosFsync && lastHandshakeHasRadosFsync;
+        }
+        send p.reply, eOpDone, (rid = p.rid, ok = true);
+        return;
+      }
+
+      if (req.kind == OP_MDS_HANDSHAKE) {
+        // Models Client::reinit_mds_features() on multi-MDS session connect / rolling upgrade:
+        // oid=0: rank 0 handshake (supports RADOS_FSYNC)
+        // oid=1: rank 1 auth handshake (supports iff authMdsSupportsRadosFsync)
+        // oid=2: rank 1 rolling upgrade reconnect (now supports RADOS_FSYNC!)
+        if (req.oid == 0) {
+          lastHandshakeHasRadosFsync = true;
+        } else if (req.oid == 1) {
+          lastHandshakeHasRadosFsync = authMdsSupportsRadosFsync;
+        } else {
+          authMdsSupportsRadosFsync = true;
+          lastHandshakeHasRadosFsync = true;
+          send mds, eMdsUpgradeRadosFsync;
+        }
+        if (cfg.perMdsFeatureCheck) {
+          doRadosFsync = confRadosFsync && authMdsSupportsRadosFsync;
+        } else {
+          doRadosFsync = confRadosFsync && lastHandshakeHasRadosFsync;
+        }
+        send p.reply, eOpDone, (rid = p.rid, ok = true);
+        return;
+      }
+
       if (req.kind == OP_FSYNC) {
         // Models Client::_fsync(in, false)
         fsyncWaiting = true;
@@ -361,14 +447,17 @@ machine Client {
           fsyncWaitOsdWrites = 2;
           bh0.dirty = false;
           bh1.dirty = false;
+          bhMerged = false;
         } else if (bh0.present && bh0.dirty) {
           send osds, eOsdWrite, (reply = this, rid = 900, oid = 0, endSize = bh0.endSize, mtime = bh0.lastWrite, cattr = bh0.cattr);
           fsyncWaitOsdWrites = 1;
           bh0.dirty = false;
+          bhMerged = false;
         } else if (bh1.present && bh1.dirty) {
           send osds, eOsdWrite, (reply = this, rid = 901, oid = 0, endSize = bh1.endSize, mtime = bh1.lastWrite, cattr = bh1.cattr);
           fsyncWaitOsdWrites = 1;
           bh1.dirty = false;
+          bhMerged = false;
         }
 
         // 2. Decide whether to flush/wait on MDS caps (PR #70356 Client.cc:13456)
@@ -377,7 +466,10 @@ machine Client {
           if (doRadosFsync &&
               !dirtyAx &&
               !dirtySetattr &&
-              (sizeof(flushingTids) == 0 || unflushedSetattrTid < flushingTids[0])) {
+              (!cfg.trackNonRadosDirtyWrites || !dirtyNonRadosWrite) &&
+              (sizeof(flushingTids) == 0 ||
+               (unflushedSetattrTid < flushingTids[0] &&
+                (!cfg.trackNonRadosDirtyWrites || unflushedNonRadosTid < flushingTids[0])))) {
             mdsFlush = false;
           } else {
             mdsFlush = true;
@@ -387,12 +479,14 @@ machine Client {
         if (mdsFlush) {
           fsyncWaitFlushTid = StartCapFlush();
         } else if (cfg.fsyncWaitsFlushingWhenClean && sizeof(flushingTids) > 0) {
-          // Fix: if any non-write cap / setattr tid is still flushing, wait for it!
+          // Fix: if any non-write cap / setattr tid is still flushing, OR !doRadosFsync / non-RADOS write tid is flushing, wait for it!
           maxFlushingTid = 0;
           i = 0;
           while (i < sizeof(flushingTids)) {
             if (flushingTids[i] <= unflushedSetattrTid ||
-                (cfg.dirtySetattrTracksAuthXattr && flushingHadAuth[i])) {
+                (cfg.dirtySetattrTracksAuthXattr && flushingHadAuth[i]) ||
+                (cfg.fsyncWaitsFlushingWhenNoRados &&
+                 (!doRadosFsync || (cfg.trackNonRadosDirtyWrites && flushingTids[i] <= unflushedNonRadosTid)))) {
               if (flushingTids[i] > maxFlushingTid) {
                 maxFlushingTid = flushingTids[i];
               }
@@ -414,7 +508,7 @@ machine Client {
       }
     }
 
-    on eDirectWriteComplete do (w: (reply: machine, rid: int, endSize: int, opMtime: int)) {
+    on eDirectWriteComplete do (w: (reply: machine, rid: int, endSize: int, opMtime: int, usedRadosFsync: bool)) {
       inflightDirectWrites = inflightDirectWrites - 1;
       // Models Client::_write_success() (PR #70356 Client.cc:12397)
       if (w.endSize > inSize) { inSize = w.endSize; }
@@ -423,6 +517,9 @@ machine Client {
         inCattr = inCattr + 1;
       }
       dirtyFw = true;
+      if (!w.usedRadosFsync) {
+        dirtyNonRadosWrite = true;
+      }
       send w.reply, eOpDone, (rid = w.rid, ok = true);
       TryFinishFsync();
     }
@@ -445,7 +542,7 @@ machine Client {
   }
 
   state Crashed {
-    on eDirectWriteComplete do (w: (reply: machine, rid: int, endSize: int, opMtime: int)) {}
+    on eDirectWriteComplete do (w: (reply: machine, rid: int, endSize: int, opMtime: int, usedRadosFsync: bool)) {}
     on eOsdWriteAck do (ack: (rid: int, ok: bool)) {}
     on eMdsCapFlushAck do (tid: int) {}
     on eMdsRecovered do (snap: tDurableSnap) {

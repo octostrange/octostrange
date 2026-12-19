@@ -20,8 +20,12 @@
 // @ceph-anchor src/cls/rgw/cls_rgw.cc:rgw_bucket_link_olh
 // @ceph-anchor src/cls/rgw/cls_rgw.cc:rgw_bucket_unlink_instance
 // @ceph-anchor src/cls/rgw/cls_rgw.cc:rgw_bucket_read_olh_log
+// @ceph-anchor src/cls/rgw/cls_rgw.cc:rgw_bucket_clear_olh
 // @ceph-anchor src/rgw/driver/rados/rgw_rados.cc:RGWRados::apply_olh_log
+// @ceph-anchor src/rgw/driver/rados/rgw_rados.cc:RGWRados::clear_olh
 // @ceph-anchor src/rgw/driver/rados/rgw_cr_rados.cc:RGWAsyncRemoveObj::_send_request
+// @ceph-anchor src/rgw/driver/rados/rgw_data_sync.cc:RGWBucketShardIncrementalSyncCR::operate
+// @ceph-anchor src/rgw/driver/rados/rgw_data_sync.cc:RGWBucketIncSyncShardMarkerTrack::can_do_op
 // @ceph-anchor src/rgw/driver/rados/oidc.cc:rgwrados::oidc::write
 // @ceph-anchor src/rgw/rgw_rest_s3.cc:STSEngine::authenticate
 // @ceph-anchor src/rgw/rgw_auth.cc:rgw::auth::RoleApplier::modify_request_state
@@ -64,8 +68,15 @@ machine Store {
   var nextMetaVer: int;
 
   // Async data-sync & metadata-sync queues and in-flight worker tracking
+  // Per-source-zone bilog queues + RGWBucketIncSyncShardMarkerTrack::can_do_op
+  // serialization (src/rgw/driver/rados/rgw_data_sync.cc:4327-4348, 5127-5155)
   var syncPaused: bool;
-  var pausedDataQueue: seq[tDataSyncItem];
+  var queueFromA: seq[tDataSyncItem];
+  var queueFromB: seq[tDataSyncItem];
+  var inflightInstA: set[int];
+  var inflightInstB: set[int];
+  var inflightOlhA: bool;
+  var inflightOlhB: bool;
   var activeDataWorkers: int;
   var activeMetaWorkers: int;
 
@@ -82,6 +93,8 @@ machine Store {
       nextInst = 10;
       nextMetaVer = 1;
       syncPaused = false;
+      inflightOlhA = false;
+      inflightOlhB = false;
       activeDataWorkers = 0;
       activeMetaWorkers = 0;
       hasQuiesceWaiter = false;
@@ -181,13 +194,14 @@ machine Store {
 
     on eResumeSync do (reply: machine) {
       syncPaused = false;
-      FlushPausedDataSync();
+      DispatchDataSync();
       send reply, eSyncControlAck;
       MaybeNotifyWaiters();
     }
 
     on eWaitSync do (reply: machine) {
-      if (activeDataWorkers == 0 && activeMetaWorkers == 0 && sizeof(pausedDataQueue) == 0) {
+      if (activeDataWorkers == 0 && activeMetaWorkers == 0 &&
+          sizeof(queueFromA) == 0 && sizeof(queueFromB) == 0) {
         send reply, eSyncDrained;
       } else {
         syncWaiters += (sizeof(syncWaiters), reply);
@@ -233,8 +247,20 @@ machine Store {
         unlinkRes = UnlinkInstance(p.item.dstZone, p.item.inst, p.item.epoch);
       }
 
+      if (p.item.srcZone == Z_A()) {
+        inflightInstA -= (p.item.inst);
+        if (HasOlhEpoch(p.item.kind)) {
+          inflightOlhA = false;
+        }
+      } else {
+        inflightInstB -= (p.item.inst);
+        if (HasOlhEpoch(p.item.kind)) {
+          inflightOlhB = false;
+        }
+      }
       activeDataWorkers = activeDataWorkers - 1;
       send p.worker, eApplyDataSyncAck;
+      DispatchDataSync();
       MaybeNotifyWaiters();
     }
 
@@ -528,7 +554,7 @@ machine Store {
       quiesceWaiter = driver;
       if (syncPaused) {
         syncPaused = false;
-        FlushPausedDataSync();
+        DispatchDataSync();
       }
       MaybeNotifyWaiters();
     }
@@ -619,23 +645,60 @@ machine Store {
     }
   }
 
-  fun EnqueueDataSync(item: tDataSyncItem) {
+  // Matches src/rgw/driver/rados/rgw_data_sync.cc:4824 has_olh_epoch()
+  fun HasOlhEpoch(k: tDataSyncKind): bool {
+    return k == SK_LINK_PUT || k == SK_UNLINK_INST;
+  }
+
+  // Matches RGWBucketIncSyncShardMarkerTrack::can_do_op()
+  // (src/rgw/driver/rados/rgw_data_sync.cc:4341-4348)
+  fun CanDoDataSync(srcZone: int, item: tDataSyncItem): bool {
+    if (srcZone == Z_A()) {
+      if (HasOlhEpoch(item.kind) && inflightOlhA) {
+        return false;
+      }
+      return !(item.inst in inflightInstA);
+    }
+    if (HasOlhEpoch(item.kind) && inflightOlhB) {
+      return false;
+    }
+    return !(item.inst in inflightInstB);
+  }
+
+  fun DispatchDataSync() {
+    var item: tDataSyncItem;
     if (syncPaused) {
-      pausedDataQueue += (sizeof(pausedDataQueue), item);
-    } else {
+      return;
+    }
+    while (sizeof(queueFromA) > 0 && CanDoDataSync(Z_A(), queueFromA[0])) {
+      item = queueFromA[0];
+      queueFromA -= (0);
+      inflightInstA += (item.inst);
+      if (HasOlhEpoch(item.kind)) {
+        inflightOlhA = true;
+      }
+      activeDataWorkers = activeDataWorkers + 1;
+      new DataSyncWorker((store = this, item = item));
+    }
+    while (sizeof(queueFromB) > 0 && CanDoDataSync(Z_B(), queueFromB[0])) {
+      item = queueFromB[0];
+      queueFromB -= (0);
+      inflightInstB += (item.inst);
+      if (HasOlhEpoch(item.kind)) {
+        inflightOlhB = true;
+      }
       activeDataWorkers = activeDataWorkers + 1;
       new DataSyncWorker((store = this, item = item));
     }
   }
 
-  fun FlushPausedDataSync() {
-    var item: tDataSyncItem;
-    while (sizeof(pausedDataQueue) > 0) {
-      item = pausedDataQueue[0];
-      pausedDataQueue -= (0);
-      activeDataWorkers = activeDataWorkers + 1;
-      new DataSyncWorker((store = this, item = item));
+  fun EnqueueDataSync(item: tDataSyncItem) {
+    if (item.srcZone == Z_A()) {
+      queueFromA += (sizeof(queueFromA), item);
+    } else {
+      queueFromB += (sizeof(queueFromB), item);
     }
+    DispatchDataSync();
   }
 
   fun EnqueueMetaSync(item: tMetaSyncItem) {
@@ -645,7 +708,8 @@ machine Store {
 
   fun MaybeNotifyWaiters() {
     var w: machine;
-    if (activeDataWorkers == 0 && activeMetaWorkers == 0 && sizeof(pausedDataQueue) == 0) {
+    if (activeDataWorkers == 0 && activeMetaWorkers == 0 &&
+        sizeof(queueFromA) == 0 && sizeof(queueFromB) == 0) {
       while (sizeof(syncWaiters) > 0) {
         w = syncWaiters[0];
         syncWaiters -= (0);
@@ -737,15 +801,24 @@ machine Store {
       SetZone(zoneId, z);
       ApplyOlhLog(zoneId);
     } else {
-      // Stale epoch: store version as non-current without updating OLH
-      z.versions[inst] = (
-        inst = inst,
-        epoch = candidateEpoch,
-        mtime = mtime,
-        isDm = isDm,
-        isCurrent = false
-      );
-      SetZone(zoneId, z);
+      // Stale epoch (candidateEpoch < z.olhEpoch):
+      // Upstream bug (src/cls/rgw/cls_rgw.cc:1905-1925, 2011-2026): for null instance
+      // (inst == 0 in a suspended bucket), rgw_bucket_link_olh unlinks other_obj
+      // (e.g. a newer null delete marker) BEFORE checking olh.start_modify(candidate_epoch)
+      // and then writes the stale null entry in the else branch, clobbering the single
+      // null version slot and diverging zones.
+      // Fix (staleNullLinkPreservesNewer): when inst == 0 and !canModify, keep the
+      // newer null entry intact instead of overwriting it with the stale op.
+      if (inst != 0 || !cfg.staleNullLinkPreservesNewer) {
+        z.versions[inst] = (
+          inst = inst,
+          epoch = candidateEpoch,
+          mtime = mtime,
+          isDm = isDm,
+          isCurrent = false
+        );
+        SetZone(zoneId, z);
+      }
     }
 
     return candidateEpoch;
@@ -764,11 +837,13 @@ machine Store {
     var bestIsDm: bool;
     var k: int;
     var ent: tVerEntry;
+    var unlinkedEpoch: int;
 
     z = GetZone(zoneId);
     if (!(targetInst in z.versions)) {
       return (rc = ENOENT, epoch = 0);
     }
+    unlinkedEpoch = z.versions[targetInst].epoch;
 
     clock = clock + 1;
     nowEpoch = clock;
@@ -787,6 +862,26 @@ machine Store {
     }
 
     canModify = (candidateEpoch >= z.olhEpoch);
+
+    // Upstream bug (src/cls/rgw/cls_rgw.cc:2206-2295): for null instance (targetInst == 0
+    // in a suspended bucket), the else branch of olh.start_modify(candidate_epoch, false)
+    // still calls obj.unlink_list_entry(header) on the newer null entry sharing the single
+    // null instance slot, permanently erasing it on the destination zone.
+    // Fix (staleNullUnlinkPreservesNewer): do not unlink a newer null entry when !canModify.
+    if (!canModify && targetInst == 0 && cfg.staleNullUnlinkPreservesNewer) {
+      // Upstream bug (src/cls/rgw/cls_rgw.cc:2249,2310, regression in PR #67661 75c7b8ece796):
+    // when unlinking the last surviving null version (targetInst == 0) locally, olh.epoch stays
+    // at unlinkedEpoch (if != 0), yet line 2310 logs ver.epoch = candidate_epoch (now_epoch) to
+    // the bilog! A peer zone that created a newer null delete marker at unlinkedEpoch < t2 < now_epoch
+    // accepts the remote unlink (now_epoch >= t2) and deletes t2, while the local zone accepts t2
+    // (t2 >= unlinkedEpoch) and resurrects it -> permanent divergence.
+    // Fix (nullUnlinkLogsEntryEpoch): for null instance (targetInst == 0), log unlinkedEpoch so
+    // the remote unlink only removes the <= unlinkedEpoch generation it actually deleted.
+    if (remoteEpoch == 0 && targetInst == 0 && cfg.olhUsesTimestampEpochs && cfg.nullUnlinkLogsEntryEpoch) {
+      return (rc = OK, epoch = unlinkedEpoch);
+    }
+    return (rc = OK, epoch = candidateEpoch);
+    }
 
     // Remove the unlinked version entry from the bucket index
     z.versions -= (targetInst);
@@ -890,6 +985,17 @@ machine Store {
       ApplyOlhLog(zoneId);
     }
 
+    // Upstream bug (src/cls/rgw/cls_rgw.cc:2249,2310, regression in PR #67661 75c7b8ece796):
+    // when unlinking the last surviving null version (targetInst == 0) locally, olh.epoch stays
+    // at unlinkedEpoch (if != 0), yet line 2310 logs ver.epoch = candidate_epoch (now_epoch) to
+    // the bilog! A peer zone that created a newer null delete marker at unlinkedEpoch < t2 < now_epoch
+    // accepts the remote unlink (now_epoch >= t2) and deletes t2, while the local zone accepts t2
+    // (t2 >= unlinkedEpoch) and resurrects it -> permanent divergence.
+    // Fix (nullUnlinkLogsEntryEpoch): for null instance (targetInst == 0), log unlinkedEpoch so
+    // the remote unlink only removes the <= unlinkedEpoch generation it actually deleted.
+    if (remoteEpoch == 0 && targetInst == 0 && cfg.olhUsesTimestampEpochs && cfg.nullUnlinkLogsEntryEpoch) {
+      return (rc = OK, epoch = unlinkedEpoch);
+    }
     return (rc = OK, epoch = candidateEpoch);
   }
 
@@ -948,9 +1054,24 @@ machine Store {
         z.headTargetInst = curTarget;
         z.headDeleteMarker = curDm;
       } else if (needUnlink) {
+        // RGWRados::apply_olh_log -> clear_olh -> cls_rgw.cc:2500 rgw_bucket_clear_olh
+        // removes the RADOS OLH head object and deletes BIOLHEntry from the bucket index.
+        // For VS_VERSIONED, resetting olhEpoch=0 lets an older surviving remote version
+        // become head when it syncs.
+        // Upstream bug (cls_rgw.cc:2500): for VS_SUSPENDED (single null slot inst==0),
+        // wiping olhEpoch=0 lets a superseded older remote null delete marker/object
+        // resurrect on the zone that unlinked the newer null entry.
         z.headPresent = false;
         z.headTargetInst = -1;
         z.headDeleteMarker = false;
+        z.olhPresent = false;
+        z.olhTargetInst = -1;
+        z.olhDeleteMarker = false;
+        if (z.verStatus == VS_VERSIONED || !cfg.clearOlhPreservesSuspendedEpoch) {
+          z.olhFound = false;
+          z.olhEpoch = 0;
+          z.headVer = 0;
+        }
       }
     }
 

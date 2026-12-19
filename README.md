@@ -24,7 +24,7 @@ Refinement)** agent (`./octostrange`), post-merge model co-evolution, and a
 risk-gated merge queue to surface data-loss, metadata-corruption, and crash
 futures before code lands.
 
-**14 formal P models** · **66,733 P LOC** · **1,115 verified scenarios** (`729` holds / `386` violated) · **543 `@ceph-anchor`s** · **65 historical replay cases**
+**14 formal P models** · **72,085 P LOC** · **1,169 verified scenarios** (`765` holds / `404` violated) · **588 `@ceph-anchor`s** · **65 historical replay cases** · **1,020,000+ P chaos schedules**
 
 ## Documentation
 
@@ -61,18 +61,18 @@ See [Quickstart & Usage](docs/quickstart.md) for all CLI subcommands, supported 
 
 | Model | Subsystem | Scenarios | Primary Scope |
 |---|---|---:|---|
-| [`rgw_overwrite`](rgw_overwrite/README.md) | RGW | 604 | Put/Delete/Copy/MPU/dedup/reshard/listing/GC, conditional writes, S3 Smithy API contract |
-| [`rgw_olh`](rgw_olh/README.md) | RGW | 55 | Versioned & suspended OLH / null-version head duality, LC/cloud/restore/rewrite siblings |
-| [`rgw_iam_sts`](rgw_iam_sts/README.md) | RGW | 111 | IAM roles/users/keys/groups/policies, STS `AssumeRole`/`GetSessionToken`, IAM/STS Smithy contract |
-| [`rgw_multisite_sync`](rgw_multisite_sync/README.md) | RGW | 18 | Active-active 2-zone OLH convergence, suspended delete-marker sync, OIDC `mdlog`, forwarded IAM/STS |
-| [`cephfs_rados_fsync`](cephfs_rados_fsync/README.md) | CephFS | 20 | "RADOS fsync" ([PR `#70356`](https://github.com/ceph/ceph/pull/70356)): `ObjectCacher`, `Filer::probe`, MDS `Locker`, cap flush ordering |
-| [`pg_peering`](pg_peering/README.md) | Classic OSD | 15 | Replicated PG peering (`GetInfo`/`GetLog`/`GetMissing`, `up_thru`, `maybe_went_rw`, `osd_lost`) |
-| [`pg_statechart`](pg_statechart/README.md) | Classic OSD | 61 | Full `boost::statechart` `PeeringState` (35 states, 184 reactions), recovery/backfill/delete, PG read leases, PG limits, netsplits |
-| [`rados_percolator`](rados_percolator/README.md) | RADOS Txn | 26 | Multi-RADOS Percolator + Async Commit / 1PC / `max_ts` failover safety (`cls_percolator`) |
-| [`crimson_seastore_rbm`](crimson_seastore_rbm/README.md) | Crimson | 21 | SeaStore RBM & CBJ power-loss durability, journal headers, NVMe/SPDK VWC, multi-device cleaners, inplace rewrites |
-| [`crimson_osd_pipeline`](crimson_osd_pipeline/README.md) | Crimson | 37 | Crimson OSD Seastar pipeline, OBC locking, replica reads, `pg_committed_to`, OMAP/backfill recovery, requeue |
+| [`rgw_overwrite`](rgw_overwrite/README.md) | RGW | 612 | Put/Delete/Copy/MPU/dedup/reshard/listing/GC, conditional writes, S3 Smithy API contract, P chaos |
+| [`rgw_olh`](rgw_olh/README.md) | RGW | 61 | Versioned & suspended OLH / null-version head duality, LC/cloud/restore/rewrite siblings, P chaos |
+| [`rgw_iam_sts`](rgw_iam_sts/README.md) | RGW | 117 | IAM roles/users/keys/groups/policies, STS `AssumeRole`/`GetSessionToken`, IAM/STS Smithy contract, P chaos |
+| [`rgw_multisite_sync`](rgw_multisite_sync/README.md) | RGW | 28 | Active-active 2-zone OLH convergence, suspended delete-marker sync, OIDC `mdlog`, forwarded IAM/STS, P chaos |
+| [`cephfs_rados_fsync`](cephfs_rados_fsync/README.md) | CephFS | 26 | "RADOS fsync" ([PR `#70356`](https://github.com/ceph/ceph/pull/70356)): `ObjectCacher`, `Filer::probe`, MDS `Locker`, cap flush ordering, P chaos |
+| [`pg_peering`](pg_peering/README.md) | Classic OSD | 15 | Replicated PG peering (`GetInfo`/`GetLog`/`GetMissing`, `up_thru`, `maybe_went_rw`, `osd_lost`), P chaos |
+| [`pg_statechart`](pg_statechart/README.md) | Classic OSD | 71 | Full `boost::statechart` `PeeringState` (35 states, 184 reactions), recovery/backfill/delete, PG read leases, PG limits, netsplits, P chaos |
+| [`rados_percolator`](rados_percolator/README.md) | RADOS Txn | 28 | Multi-RADOS Percolator + Async Commit / 1PC / `max_ts` failover safety (`cls_percolator`), P chaos |
+| [`crimson_seastore_rbm`](crimson_seastore_rbm/README.md) | Crimson | 25 | SeaStore RBM & CBJ power-loss durability, journal headers, NVMe/SPDK VWC, multi-device cleaners, inplace rewrites, P chaos |
+| [`crimson_osd_pipeline`](crimson_osd_pipeline/README.md) | Crimson | 39 | Crimson OSD Seastar pipeline, OBC locking, replica reads, `pg_committed_to`, OMAP/backfill recovery, requeue, P chaos |
 | [`objecter_client`](objecter_client/README.md) | RADOS Client | 35 | Objecter op/linger/command lifecycles, `SplitOp`, multi-epoch OSDMap, pool EIO/migration, backoffs, cancellation, P chaos |
-| [`msgr_v2`](msgr_v2/README.md) | Messenger v2 | 46 | Classic `AsyncMessenger` + Crimson `crimson::net` msgr2 protocol, cross-worker/cross-core handoffs, Classic↔Crimson interop |
+| [`msgr_v2`](msgr_v2/README.md) | Messenger v2 | 46 | Classic `AsyncMessenger` + Crimson `crimson::net` msgr2 protocol, cross-worker/cross-core handoffs, Classic↔Crimson interop, P chaos |
 | [`rbd_layering_snap`](rbd_layering_snap/README.md) | RBD | 39 | `librbd` + `cls_rbd` layering, v1/v2 clones, snapshots, flatten, copy-up, ObjectMap/`FAST_DIFF`, trim, trash, deep-copy, P chaos |
 | [`rbd_exclusive_lock`](rbd_exclusive_lock/README.md) | RBD | 27 | `librbd` `ManagedLock`/`ExclusiveLock`, `Watcher`/`ImageWatcher`, `ImageState`, forwarded RPCs, `cls_lock` cookie reuse, P chaos |
 

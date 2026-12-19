@@ -118,7 +118,11 @@ type tCfg = (
   syncRemovePreservesSuspended: bool,// #73540 (PR #65948): RGWAsyncRemoveObj ORs bucket versioning_status (default true)
   oidcReplicatesMetadata: bool,      // #64431 (PR #67536): OIDC mdlog handler + sec->master forward (default true)
   stsAcceptsForwardedSystemSig: bool,// #71112 (PR #56576): STSEngine accepts forwarded system-user sig (default true)
-  forwardPreservesErrorCode: bool    // #71098 (PR #62993): forward_iam/forward parses XML <Error> code (default true)
+  forwardPreservesErrorCode: bool,   // #71098 (PR #62993): forward_iam/forward parses XML <Error> code (default true)
+  staleNullLinkPreservesNewer: bool, // cls_rgw.cc:1905-1925,2012: stale remote link_olh on null instance must not clobber newer null entry
+  staleNullUnlinkPreservesNewer: bool,// cls_rgw.cc:2206-2295: stale remote unlink_instance on null instance must not unlink newer null entry
+  nullUnlinkLogsEntryEpoch: bool,    // cls_rgw.cc:2249,2310 (PR #67661 regression): null unlink must log unlinked entry's epoch, not now_epoch
+  clearOlhPreservesSuspendedEpoch: bool // cls_rgw.cc:2500: clear_olh wiping olh.epoch=0 lets stale null entry resurrect on suspended bucket
 );
 
 fun DefaultCfg(): tCfg {
@@ -128,7 +132,11 @@ fun DefaultCfg(): tCfg {
     syncRemovePreservesSuspended = true,
     oidcReplicatesMetadata = true,
     stsAcceptsForwardedSystemSig = true,
-    forwardPreservesErrorCode = true
+    forwardPreservesErrorCode = true,
+    staleNullLinkPreservesNewer = true,
+    staleNullUnlinkPreservesNewer = true,
+    nullUnlinkLogsEntryEpoch = true,
+    clearOlhPreservesSuspendedEpoch = true
   );
 }
 

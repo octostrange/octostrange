@@ -40,16 +40,19 @@ machine Mon {
   var env: machine;
   var held: set[machine];         // subscribers whose maps are held back (scripted runs)
   var failures: map[int, set[int]];   // failure_info: target -> reporters
+  var monClock: int;
 
   start state Init {
     entry (c: tCfg) {
       var m: tMap;
       var o: int;
       cfg = c;
+      monClock = 1000;
       m = (epoch = 1, crush = c.crush, up = default(map[int, bool]), inn = default(map[int, bool]),
            upFrom = default(map[int, int]), addr = default(map[int, int]), upThru = default(map[int, int]),
            downAt = default(map[int, int]), lostAt = default(map[int, int]), fullOsds = default(set[int]),
-           pgTemp = default(seq[int]), size = c.size, minSize = c.minSize);
+           pgTemp = default(seq[int]), size = c.size, minSize = c.minSize,
+           realTime = 1000, upStart = default(map[int, int]), deadAt = default(map[int, int]));
       while (o < c.nOsds) {
         m.up[o] = true;
         m.inn[o] = true;
@@ -58,6 +61,8 @@ machine Mon {
         m.upThru[o] = 1;
         m.downAt[o] = 0;
         m.lostAt[o] = 0;
+        m.upStart[o] = 0;
+        m.deadAt[o] = 0;
         o = o + 1;
       }
       maps += (0, m);
@@ -82,7 +87,7 @@ machine Mon {
   }
 
   state Serve {
-    on eBoot do (b: (osd: int, have: int, addr: int)) {
+    on eBoot do (b: (osd: int, have: int, addr: int, restarted: bool)) {
       var m: tMap;
       if (sentTo[osds[b.osd]] > b.have) {
         sentTo[osds[b.osd]] = b.have;
@@ -97,13 +102,16 @@ machine Mon {
       }
       m.up[b.osd] = true;
       m.upFrom[b.osd] = Next();
+      if (b.restarted) {
+        m.upStart[b.osd] = monClock + 1;
+      }
       m.addr[b.osd] = b.addr;
       Publish(m);
       send env, eNoteUp, b.osd;
       // C_Booted: the reply carries the maps up to the one that marks it up
       Flush(osds[b.osd]);
       if (b.osd in deadAddr && b.addr <= deadAddr[b.osd]) {
-        MarkDown(b.osd);
+        MarkDownDead(b.osd);
       }
     }
     on eDied do (d: (osd: int, addr: int)) {
@@ -111,7 +119,7 @@ machine Mon {
       deadAddr[d.osd] = d.addr;
       m = Latest();
       if (m.up[d.osd] && m.addr[d.osd] <= d.addr) {
-        MarkDown(d.osd);
+        MarkDownDead(d.osd);
       }
     }
     on eAlive do (a: (osd: int, addr: int, want: int, version: int)) {
@@ -266,6 +274,15 @@ machine Mon {
     Publish(m);
   }
 
+  fun MarkDownDead(o: int) {
+    var m: tMap;
+    m = Latest();
+    m.up[o] = false;
+    m.downAt[o] = Next();
+    m.deadAt[o] = Next();
+    Publish(m);
+  }
+
   // mon_osd_min_up_ratio 0.3
   fun CanMarkDown(): bool {
     var m: tMap;
@@ -296,6 +313,8 @@ machine Mon {
     var o: int;
     last = Latest();
     m.epoch = Next();
+    monClock = monClock + 1;
+    m.realTime = monClock;
     // OSDMap::clean_temps
     if (sizeof(m.pgTemp) > 0) {
       up = UpSet(m);

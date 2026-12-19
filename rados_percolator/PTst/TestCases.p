@@ -1,4 +1,4 @@
-module PercSystem = { Tso, OsdShard, TxnClient, PercDriver, OverlappedRollbackDriver, AsyncMaxTsDriver, DirectedMaxTsDriver, PartialFallbackDriver };
+module PercSystem = { Tso, OsdShard, TxnClient, PercDriver, OverlappedRollbackDriver, AsyncMaxTsDriver, DirectedMaxTsDriver, PartialFallbackDriver, PercFailoverInjector, PercChaosDriver };
 
 // Sound protocol baselines (all 6 TLA+ & Ceph RGW invariants hold!)
 test tcPerc2pcClean [main=T_Perc2pcClean]:
@@ -106,3 +106,12 @@ test tcPercFixedEnoentReadBypass [main=T_PercFixedEnoentReadBypass]:
 test tcPercFixedPartialAsyncFallback [main=T_PercFixedPartialAsyncFallback]:
   assert SnapshotIsolation, Atomicity, WriteWriteConflictFreedom, ExternalConsistency, NoLostCommittedWrite
   in (union PercSystem, { T_PercFixedPartialAsyncFallback });
+
+// Unscripted nondeterministic chaos suites (AllFixed sound configuration)
+test tcPercChaosMultiTxn [main=T_PercChaosMultiTxn]:
+  assert SnapshotIsolation, Atomicity, WriteWriteConflictFreedom, ExternalConsistency, NoLostCommittedWrite
+  in (union PercSystem, { T_PercChaosMultiTxn });
+
+test tcPercChaosFailover [main=T_PercChaosFailover]:
+  assert SnapshotIsolation, Atomicity, WriteWriteConflictFreedom, ExternalConsistency, NoLostCommittedWrite
+  in (union PercSystem, { T_PercChaosFailover });

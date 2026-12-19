@@ -186,3 +186,37 @@ test tcPgLeaseStaleDeltaMain [main=TestPgLeaseStaleDeltaMain]:
 test tcPgLeaseStaleDeltaFix [main=TestPgLeaseStaleDeltaFix]:
   assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased, LeaseSafety, PgLeaseAdvances
   in (union System, { TestPgLeaseStaleDeltaFix });
+
+// Newly-discovered live main read-lease bugs (found by unscripted chaos)
+test tcPgLeaseSentPingMain [main=TestPgLeaseSentPingMain]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased, LeaseSafety, ReplicaLeaseSafety, PriorLeaseSafety, PgLeaseAdvances
+  in (union System, { TestPgLeaseSentPingMain });
+test tcPgLeaseSentPingFix [main=TestPgLeaseSentPingFix]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased, LeaseSafety, ReplicaLeaseSafety, PriorLeaseSafety, PgLeaseAdvances
+  in (union System, { TestPgLeaseSentPingFix });
+test tcPgLeasePruubClobberMain [main=TestPgLeasePruubClobberMain]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased, LeaseSafety, ReplicaLeaseSafety, PriorLeaseSafety, PgLeaseAdvances
+  in (union System, { TestPgLeasePruubClobberMain });
+test tcPgLeasePruubClobberFix [main=TestPgLeasePruubClobberFix]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased, LeaseSafety, ReplicaLeaseSafety, PriorLeaseSafety, PgLeaseAdvances
+  in (union System, { TestPgLeasePruubClobberFix });
+test tcPgLeaseBootWaitMain [main=TestPgLeaseBootWaitMain]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased, LeaseSafety, ReplicaLeaseSafety, PriorLeaseSafety, PgLeaseAdvances
+  in (union System, { TestPgLeaseBootWaitMain });
+test tcPgLeaseBootWaitFix [main=TestPgLeaseBootWaitFix]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased, LeaseSafety, ReplicaLeaseSafety, PriorLeaseSafety, PgLeaseAdvances
+  in (union System, { TestPgLeaseBootWaitFix });
+test tcPgLeaseEarlyClearMain [main=TestPgLeaseEarlyClearMain]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased, LeaseSafety, ReplicaLeaseSafety, PriorLeaseSafety, PgLeaseAdvances
+  in (union System, { TestPgLeaseEarlyClearMain });
+test tcPgLeaseEarlyClearFix [main=TestPgLeaseEarlyClearFix]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased, LeaseSafety, ReplicaLeaseSafety, PriorLeaseSafety, PgLeaseAdvances
+  in (union System, { TestPgLeaseEarlyClearFix });
+
+// Unscripted choose(...) PG read-lease chaos
+test tcPgLeaseChaosAllFixed [main=TestPgLeaseChaosAllFixed]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased, LeaseSafety, ReplicaLeaseSafety, PriorLeaseSafety, PgLeaseAdvances
+  in (union System, { TestPgLeaseChaosAllFixed });
+test tcPgLeaseChaosMultiInterval [main=TestPgLeaseChaosMultiInterval]:
+  assert AckedWritesDurable, PgGoesActive, PgGoesClean, WritesComplete, MapsSettle, ReservationsReleased, LeaseSafety, ReplicaLeaseSafety, PriorLeaseSafety, PgLeaseAdvances
+  in (union System, { TestPgLeaseChaosMultiInterval });

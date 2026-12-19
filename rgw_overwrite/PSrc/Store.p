@@ -828,6 +828,12 @@ machine Store {
         send p.from, eMetaRc, (rc = ENOENT, ver = 0);
         return;
       }
+      if (cfg.partUpdateChecksMark && p.upload in metaMark && metaMark[p.upload] != 0) {
+        // Guard on empty RGW_ATTR_MP_COMPLETION_TAG: reject UploadPart on an
+        // already-completed or already-aborted upload with 404 NoSuchUpload
+        send p.from, eMetaRc, (rc = ENOENT, ver = 0);
+        return;
+      }
       info = p.part;
       ps = parts[p.upload];
       if (p.num in ps) {
@@ -1219,6 +1225,12 @@ machine Store {
       return OK;
     }
     refs[o] = r;
+    // src/cls/refcount/cls_refcount.cc:48-51 (set_refcount): retired_refs only
+    // guards against a replayed put dropping an unowned wildcard; once wildcard_tag
+    // is no longer in refs, retired_refs is cleared.
+    if (!(WILD() in r)) {
+      ret = default(set[int]);
+    }
     retired[o] = ret;
     return OK;
   }

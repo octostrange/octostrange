@@ -41,3 +41,5 @@ tcOsdT_72342_Post                  violated pg_committed_to
 tcOsdT_72342_Fix                   holds
 tcOsdT_70501_Post                  violated Backfill finished active+clean with
 tcOsdT_70501_Fix                   holds
+tcOsdChaosClientRecovery           holds
+tcOsdChaosPeeringBackfill          holds

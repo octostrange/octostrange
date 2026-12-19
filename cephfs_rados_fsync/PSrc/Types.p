@@ -9,6 +9,8 @@ enum tOpKind {
   OP_BG_CAP_FLUSH,        // Background check_caps -> mark_caps_flushing
   OP_FSYNC,               // Client::_fsync / C_nonblocking_fsync_state
   OP_CONF_CHANGE_RANK1,   // handle_conf_change when only MDS rank 1 session exists
+  OP_CONF_SET_RADOS_FSYNC,// runtime handle_conf_change("client_fsync_to_rados", oid != 0)
+  OP_MDS_HANDSHAKE,       // multi-MDS session handshake / rolling feature update (oid: 0=rank0, 1=rank1, 2=rank1-upgrade)
   OP_CRASH_AND_RECOVER    // Client crash -> MDS RecoveryQueue -> Filer::probe -> Locker
 }
 
@@ -32,6 +34,10 @@ type tCfg = (
   confChangeSafeRankLookup: bool,
   // 9. Per-MDS / all-MDS feature intersection instead of single global do_rados_fsync from last handshake
   perMdsFeatureCheck: bool,
+  // 10. _fsync() waits on flushing_cap_tids even for pure write caps when !doRadosFsync (or non-RADOS write tid)
+  fsyncWaitsFlushingWhenNoRados: bool,
+  // 11. Track dirty writes issued with sentCattr==0 across runtime doRadosFsync false->true transitions
+  trackNonRadosDirtyWrites: bool,
   // Topology flags:
   mixedMdsCluster: bool,   // rank 0 has CEPHFS_FEATURE_RADOS_FSYNC, rank 1 (inode auth) does NOT
   onlyRank1Session: bool,  // client only holds session to rank 1 (rank 0 absent from mds_sessions)
@@ -79,6 +85,8 @@ event eOsdProbeDone: (size: int, mtime: int, cattr: int);
 // Client <-> Mds events
 event eMdsCapFlush: (reply: machine, tid: int, capsMask: int, size: int, mtime: int, cattr: int, mode: int);
 event eMdsCapFlushAck: int;
+event eMdsFlushPending;
+event eMdsUpgradeRadosFsync;
 event eMdsClientCrash: machine;
 event eMdsRecovered: tDurableSnap;
 

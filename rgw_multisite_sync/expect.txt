@@ -29,3 +29,17 @@ tcMs71112Fix                       holds
 # #71098 (PR #415 -> PR #62993): forward_iam_request_to_master discards XML <Error> code
 tcMs71098Post                      violated forwarded IAM/S3 error corrupted
 tcMs71098Fix                       holds
+
+# Chaos-discovered cls_rgw.cc suspended-bucket stale null link_olh / unlink_instance bugs
+tcMsStaleNullLinkMain              violated version 0 delete-marker flag diverged across zones
+tcMsStaleNullLinkFix               holds
+tcMsStaleNullUnlinkMain            violated surviving version count diverged
+tcMsStaleNullUnlinkFix             holds
+tcMsNullUnlinkEpochMain            violated suspended bucket null delete marker diverged
+tcMsNullUnlinkEpochFix             holds
+tcMsClearOlhResurrectMain          violated suspended bucket null delete marker diverged
+tcMsClearOlhResurrectFix           holds
+
+# Unscripted nondeterministic P chaos exploration (choose(...))
+tcMsChaosDataSync                  holds
+tcMsChaosMetaIam                   holds

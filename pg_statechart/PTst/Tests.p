@@ -14,7 +14,10 @@ fun Base(): tCfg {
        bug76751NoRepBfTooFull = false, bug71493RevokeRace = false, bug71010DeferRace = false,
        bug44248NoWaitLocalRbr = false, bug41255RevokeSetsTooFull = false,
        leases = false, fixLeaseResetFromPrimary = true, fixLeaseResetWedge = true,
-       fixLeaseUpFromCheck = false, leaseStaleHb = false);
+       fixLeaseUpFromCheck = false, leaseStaleHb = false,
+       leaseRealClock = false, leaseHbPing = false, leasePruub = false, leaseChaos = false,
+       fixLeaseSentPingUpFrom = false, fixLeasePruubMerge = false, fixLeaseBootPruub = false,
+       fixLeaseDeferClearPruub = false);
   return c;
 }
 
@@ -75,7 +78,8 @@ fun InitialMap(c: tCfg): tMap {
   m = (epoch = 1, crush = c.crush, up = default(map[int, bool]), inn = default(map[int, bool]),
        upFrom = default(map[int, int]), addr = default(map[int, int]), upThru = default(map[int, int]),
        downAt = default(map[int, int]), lostAt = default(map[int, int]), fullOsds = default(set[int]),
-       pgTemp = default(seq[int]), size = c.size, minSize = c.minSize);
+       pgTemp = default(seq[int]), size = c.size, minSize = c.minSize,
+       realTime = 1000, upStart = default(map[int, int]), deadAt = default(map[int, int]));
   while (o < c.nOsds) {
     m.up[o] = true;
     m.inn[o] = true;
@@ -84,6 +88,8 @@ fun InitialMap(c: tCfg): tMap {
     m.upThru[o] = 1;
     m.downAt[o] = 0;
     m.lostAt[o] = 0;
+    m.upStart[o] = 0;
+    m.deadAt[o] = 0;
     o = o + 1;
   }
   return m;
@@ -803,6 +809,329 @@ machine TestPgLeaseStaleDeltaFix {
       c.fixLeaseResetFromPrimary = true;
       c.fixLeaseResetWedge = true;
       c.fixLeaseUpFromCheck = true;
+      new Main(c);
+    }
+  }
+}
+
+// ------------------------------------------------ newly-discovered live main read-lease bugs
+
+// Live main @ 270313dc217 bug (discovered by unscripted chaos):
+// HeartbeatStamps::sent_ping (PeeringState.h:176-185, OSD.cc:6366) emits stale
+// delta_ub = -*peer_clock_delta_lb from a restarted replica's previous incarnation.
+// Restarted replica's got_ping stores peer_clock_delta_ub < peer_clock_delta_lb with
+// primary's current up_from (bypassing #84704 up_from check), inflating replica's
+// readable_until by its entire prior uptime past readable_until_ub.
+fun LeaseSentPingScript(): seq[tStep] {
+  var s: seq[tStep];
+  s += (sizeof(s), Step(OP_WAIT_CLEAN, 0));
+  s += (sizeof(s), Step(OP_WAIT_LEASE, 0));
+  s += (sizeof(s), Step(OP_CRASH, 1));
+  s += (sizeof(s), Step(OP_DETECT, 1));
+  s += (sizeof(s), Step(OP_RESTART, 1));
+  s += (sizeof(s), Step(OP_WAIT_UP, 1));
+  s += (sizeof(s), CutStep(OP_HB_PING, 0, 1));
+  s += (sizeof(s), Step(OP_WAIT_CLEAN, 0));
+  s += (sizeof(s), Step(OP_RENEW_LEASE, 0));
+  return s;
+}
+machine TestPgLeaseSentPingMain {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Fixed(Scripted(LeaseSentPingScript()));
+      c.leases = true;
+      c.leaseRealClock = true;
+      c.leaseHbPing = true;
+      c.leasePruub = true;
+      c.fixLeaseResetFromPrimary = true;
+      c.fixLeaseResetWedge = true;
+      c.fixLeaseUpFromCheck = true;
+      c.fixLeaseSentPingUpFrom = false;
+      c.fixLeasePruubMerge = true;
+      c.fixLeaseBootPruub = true;
+      c.fixLeaseDeferClearPruub = true;
+      new Main(c);
+    }
+  }
+}
+machine TestPgLeaseSentPingFix {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Fixed(Scripted(LeaseSentPingScript()));
+      c.leases = true;
+      c.leaseRealClock = true;
+      c.leaseHbPing = true;
+      c.leasePruub = true;
+      c.fixLeaseResetFromPrimary = true;
+      c.fixLeaseResetWedge = true;
+      c.fixLeaseUpFromCheck = true;
+      c.fixLeaseSentPingUpFrom = true;
+      c.fixLeasePruubMerge = true;
+      c.fixLeaseBootPruub = true;
+      c.fixLeaseDeferClearPruub = true;
+      new Main(c);
+    }
+  }
+}
+
+// Live main @ 270313dc217 bug (discovered by unscripted chaos, ZERO crashes):
+// PeeringState::init() copies info.history (with lis=1, pruub>0) and calls
+// on_new_interval() which zeroes info.history.prior_readable_until_ub while keeping lis=1;
+// pg_history_t::merge() (osd_types.h:3111-3117) then takes min on equal lis, refusing
+// osd.1's non-zero pruub and wiping osd.1's pruub to 0 on MQuery/fulfill_query.
+// New primary osd.2 skips PG_STATE_WAIT while partitioned osd.0 holds a live read lease.
+fun LeasePruubClobberScript(): seq[tStep] {
+  var s: seq[tStep];
+  s += (sizeof(s), Step(OP_WAIT_CLEAN, 0));
+  s += (sizeof(s), Step(OP_WAIT_LEASE, 0));
+  s += (sizeof(s), Step(OP_WAIT_REP_LEASE, 0));
+  s += (sizeof(s), Step(OP_HOLD_MAPS, 0));
+  s += (sizeof(s), Step(OP_OUT, 1));
+  s += (sizeof(s), Step(OP_FALSE_DOWN, 0));
+  s += (sizeof(s), Step(OP_WAIT_ACTIVE, 0));
+  s += (sizeof(s), Step(OP_RELEASE_MAPS, 0));
+  return s;
+}
+machine TestPgLeasePruubClobberMain {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Fixed(Scripted(LeasePruubClobberScript()));
+      c.leases = true;
+      c.leaseRealClock = true;
+      c.leaseHbPing = true;
+      c.leasePruub = true;
+      c.fixLeaseResetFromPrimary = true;
+      c.fixLeaseResetWedge = true;
+      c.fixLeaseUpFromCheck = true;
+      c.fixLeaseSentPingUpFrom = true;
+      c.fixLeasePruubMerge = false;
+      c.fixLeaseBootPruub = true;
+      c.fixLeaseDeferClearPruub = true;
+      new Main(c);
+    }
+  }
+}
+machine TestPgLeasePruubClobberFix {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Fixed(Scripted(LeasePruubClobberScript()));
+      c.leases = true;
+      c.leaseRealClock = true;
+      c.leaseHbPing = true;
+      c.leasePruub = true;
+      c.fixLeaseResetFromPrimary = true;
+      c.fixLeaseResetWedge = true;
+      c.fixLeaseUpFromCheck = true;
+      c.fixLeaseSentPingUpFrom = true;
+      c.fixLeasePruubMerge = true;
+      c.fixLeaseBootPruub = true;
+      c.fixLeaseDeferClearPruub = true;
+      new Main(c);
+    }
+  }
+}
+
+// Live main @ 270313dc217 bug (discovered by unscripted chaos):
+// Replica readable_until_ub is RAM-only (never persisted) and init_from_disk_state()
+// initializes prior_readable_until_ub = 0. If the sole surviving replica crashes and
+// restarts faster than readable_interval while the prior primary is partitioned
+// (!prior_readable_down_osds.empty(), not is_dead), it skips PG_STATE_WAIT and
+// becomes writable while the partitioned prior primary holds an unexpired read lease.
+fun LeaseBootWaitScript(): seq[tStep] {
+  var s: seq[tStep];
+  s += (sizeof(s), Step(OP_WAIT_CLEAN, 0));
+  s += (sizeof(s), Step(OP_WAIT_LEASE, 0));
+  s += (sizeof(s), Step(OP_HOLD_MAPS, 0));
+  s += (sizeof(s), Step(OP_CRASH, 1));
+  s += (sizeof(s), Step(OP_FALSE_DOWN, 0));
+  s += (sizeof(s), Step(OP_RESTART, 1));
+  s += (sizeof(s), Step(OP_WAIT_ACTIVE, 0));
+  s += (sizeof(s), Step(OP_RELEASE_MAPS, 0));
+  return s;
+}
+machine TestPgLeaseBootWaitMain {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Fixed(Scripted(LeaseBootWaitScript()));
+      c.leases = true;
+      c.leaseRealClock = true;
+      c.leaseHbPing = true;
+      c.leasePruub = true;
+      c.fixLeaseResetFromPrimary = true;
+      c.fixLeaseResetWedge = true;
+      c.fixLeaseUpFromCheck = true;
+      c.fixLeaseSentPingUpFrom = true;
+      c.fixLeasePruubMerge = true;
+      c.fixLeaseBootPruub = false;
+      c.fixLeaseDeferClearPruub = true;
+      new Main(c);
+    }
+  }
+}
+machine TestPgLeaseBootWaitFix {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Fixed(Scripted(LeaseBootWaitScript()));
+      c.leases = true;
+      c.leaseRealClock = true;
+      c.leaseHbPing = true;
+      c.leasePruub = true;
+      c.fixLeaseResetFromPrimary = true;
+      c.fixLeaseResetWedge = true;
+      c.fixLeaseUpFromCheck = true;
+      c.fixLeaseSentPingUpFrom = true;
+      c.fixLeasePruubMerge = true;
+      c.fixLeaseBootPruub = true;
+      c.fixLeaseDeferClearPruub = true;
+      new Main(c);
+    }
+  }
+}
+
+// Live main @ 270313dc217 bug (discovered by unscripted chaos; incomplete #53326 fix):
+// GetInfo::get_infos (PeeringState.cc:8911) and Peering::react(AdvMap) (line 6164)
+// call check_prior_readable_down_osds() (line 1470) during peering BEFORE probe peers
+// reply. Erasing an already-dead OSD (osd.0) empties prior_readable_down_osds and
+// prematurely calls clear_prior_readable_until_ub(), wiping prior_readable_until_ub to 0
+// while live osd.1 has not answered MQuery. When osd.1 is then marked down (!is_dead),
+// osd.2 re-peers and activates without PG_STATE_WAIT while live osd.1 still holds a lease.
+fun LeaseEarlyClearScript(): seq[tStep] {
+  var s: seq[tStep];
+  s += (sizeof(s), Step(OP_WAIT_CLEAN, 0));
+  s += (sizeof(s), Step(OP_WRITE, 0));
+  s += (sizeof(s), Step(OP_WAIT_ACKED, 0));
+  s += (sizeof(s), Step(OP_BUSY, 1));
+  s += (sizeof(s), Step(OP_CRASH, 0));
+  s += (sizeof(s), Step(OP_WAIT_ACTIVE, 0));
+  s += (sizeof(s), Step(OP_WAIT_LEASE, 0));
+  s += (sizeof(s), Step(OP_WAIT_REP_LEASE, 0));
+  s += (sizeof(s), Step(OP_HOLD_MAPS, 1));
+  s += (sizeof(s), Step(OP_OUT, 1));
+  s += (sizeof(s), WaitState(2, S_GetInfo));
+  s += (sizeof(s), Step(OP_FALSE_DOWN, 1));
+  s += (sizeof(s), Step(OP_WAIT_ACTIVE, 0));
+  s += (sizeof(s), Step(OP_RELEASE_MAPS, 1));
+  return s;
+}
+machine TestPgLeaseEarlyClearMain {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Fixed(Scripted(LeaseEarlyClearScript()));
+      c.nOsds = 4;
+      c.size = 3;
+      c.minSize = 2;
+      c.leases = true;
+      c.leaseRealClock = true;
+      c.leaseHbPing = true;
+      c.leasePruub = true;
+      c.fixLeaseResetFromPrimary = true;
+      c.fixLeaseResetWedge = true;
+      c.fixLeaseUpFromCheck = true;
+      c.fixLeaseSentPingUpFrom = true;
+      c.fixLeasePruubMerge = true;
+      c.fixLeaseBootPruub = true;
+      c.fixLeaseDeferClearPruub = false;
+      new Main(c);
+    }
+  }
+}
+machine TestPgLeaseEarlyClearFix {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Fixed(Scripted(LeaseEarlyClearScript()));
+      c.nOsds = 4;
+      c.size = 3;
+      c.minSize = 2;
+      c.leases = true;
+      c.leaseRealClock = true;
+      c.leaseHbPing = true;
+      c.leasePruub = true;
+      c.fixLeaseResetFromPrimary = true;
+      c.fixLeaseResetWedge = true;
+      c.fixLeaseUpFromCheck = true;
+      c.fixLeaseSentPingUpFrom = true;
+      c.fixLeasePruubMerge = true;
+      c.fixLeaseBootPruub = true;
+      c.fixLeaseDeferClearPruub = true;
+      new Main(c);
+    }
+  }
+}
+
+// ------------------------------------------------ unscripted choose(...) PG read-lease chaos
+
+// Unscripted read-lease chaos (3 OSDs, size 2 / min_size 1):
+// randomly interleaves crashes/restarts (up_from changes), false mark-downs,
+// out/in acting-set swaps, writes, clock ticks/jumps, HeartbeatStamps ping/pong,
+// RenewLease/MLease/MLeaseAck, and delayed/reordered lease & hb messages.
+machine TestPgLeaseChaosAllFixed {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Fixed(Base());
+      c.nOsds = 3;
+      c.size = 2;
+      c.minSize = 1;
+      c.writes = 2;
+      c.chaos = 6;
+      c.crash = true;
+      c.falseDown = true;
+      c.outs = true;
+      c.leases = true;
+      c.leaseRealClock = true;
+      c.leaseHbPing = true;
+      c.leasePruub = true;
+      c.leaseChaos = true;
+      c.fixLeaseResetFromPrimary = true;
+      c.fixLeaseResetWedge = true;
+      c.fixLeaseUpFromCheck = true;
+      c.fixLeaseSentPingUpFrom = true;
+      c.fixLeasePruubMerge = true;
+      c.fixLeaseBootPruub = true;
+      c.fixLeaseDeferClearPruub = true;
+      new Main(c);
+    }
+  }
+}
+
+// Unscripted multi-interval read-lease chaos (4 OSDs, size 3 / min_size 2):
+// adds multi-replica acting sets, backfill/recovery targets, min_size changes,
+// cluster network partitions/heals, and repeated acting-set primary swaps.
+machine TestPgLeaseChaosMultiInterval {
+  start state Init {
+    entry {
+      var c: tCfg;
+      c = Fixed(Base());
+      c.nOsds = 4;
+      c.size = 3;
+      c.minSize = 2;
+      c.writes = 2;
+      c.chaos = 7;
+      c.crash = true;
+      c.falseDown = true;
+      c.outs = true;
+      c.minSizeChange = true;
+      c.partitions = true;
+      c.leases = true;
+      c.leaseRealClock = true;
+      c.leaseHbPing = true;
+      c.leasePruub = true;
+      c.leaseChaos = true;
+      c.fixLeaseResetFromPrimary = true;
+      c.fixLeaseResetWedge = true;
+      c.fixLeaseUpFromCheck = true;
+      c.fixLeaseSentPingUpFrom = true;
+      c.fixLeasePruubMerge = true;
+      c.fixLeaseBootPruub = true;
+      c.fixLeaseDeferClearPruub = true;
       new Main(c);
     }
   }

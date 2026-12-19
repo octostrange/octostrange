@@ -6,20 +6,21 @@ Issues, protocol races, and PR-review defects surfaced by OctoStrange's formal P
 
 | Model | Mainline / Active Findings | PR-Review & Cluster Findings | Details |
 |---|---:|---:|---|
-| [`rgw_overwrite`](../rgw_overwrite/README.md) | 16 | 11 | [RGW Overwrites & Multipart](#rgw-overwrites-copies-multipart-dedup--conditional-requests-rgw_overwrite) |
-| [`rgw_olh`](../rgw_olh/README.md) | 2 | 4 | [RGW OLH & Null-Version Duality](#rgw-olh--null-version-duality-rgw_olh) |
-| [`rgw_iam_sts`](../rgw_iam_sts/README.md) | 11 | 6 | [RGW IAM & STS](#rgw-iam--sts-rgw_iam_sts) |
-| [`pg_peering`](../pg_peering/README.md) & [`pg_statechart`](../pg_statechart/README.md) | 8 | — | [Classic OSD Peering & Statechart](#classic-osd-peering--statechart-pg_peering-pg_statechart) |
-| [`cephfs_rados_fsync`](../cephfs_rados_fsync/README.md) | — | 9 | [CephFS "RADOS fsync"](#cephfs-rados-fsync-pr-review-cephfs_rados_fsync) |
-| [`crimson_seastore_rbm`](../crimson_seastore_rbm/README.md) | 9 *(P-witnessed)* | — | [Crimson SeaStore RBM & CBJ](#crimson-seastore-rbm--cbj-crimson_seastore_rbm) |
+| [`rgw_overwrite`](../rgw_overwrite/README.md) | 18 | 12 | [RGW Overwrites & Multipart](#rgw-overwrites-copies-multipart-dedup--conditional-requests-rgw_overwrite) |
+| [`rgw_olh`](../rgw_olh/README.md) | 3 | 4 | [RGW OLH & Null-Version Duality](#rgw-olh--null-version-duality-rgw_olh) |
+| [`rgw_iam_sts`](../rgw_iam_sts/README.md) | 13 | 6 | [RGW IAM & STS](#rgw-iam--sts-rgw_iam_sts) |
+| [`rgw_multisite_sync`](../rgw_multisite_sync/README.md) | 4 *(P-witnessed chaos)* | — | [RGW Multisite Active-Active Sync](#rgw-multisite-active-active-sync-rgw_multisite_sync) |
+| [`pg_peering`](../pg_peering/README.md) & [`pg_statechart`](../pg_statechart/README.md) | 12 *(+4 live-confirmed chaos)* | — | [Classic OSD Peering & Statechart](#classic-osd-peering--statechart-pg_peering-pg_statechart) |
+| [`cephfs_rados_fsync`](../cephfs_rados_fsync/README.md) | — | 11 | [CephFS "RADOS fsync"](#cephfs-rados-fsync-pr-review-cephfs_rados_fsync) |
+| [`crimson_seastore_rbm`](../crimson_seastore_rbm/README.md) | 10 *(1 live-confirmed + 9 P-witnessed)* | — | [Crimson SeaStore RBM & CBJ](#crimson-seastore-rbm--cbj-crimson_seastore_rbm) |
 | [`crimson_osd_pipeline`](../crimson_osd_pipeline/README.md) | 13 *(all 13 tracked)* | — | [Crimson OSD Seastar Pipeline](#crimson-osd-seastar-pipeline-crimson_osd_pipeline) |
 | [`objecter_client`](../objecter_client/README.md) | 16 *(all 16 filed)* | 7 *(3 open PRs)* | [RADOS Client Objecter](#rados-client-objecter-objecter_client) |
 | [`msgr_v2`](../msgr_v2/README.md) | 29 *(all 29 filed)* | 6 *(3 open PRs)* | [Classic & Crimson Messenger v2](#classic--crimson-messenger-v2-msgr_v2) |
 | [`rbd_layering_snap`](../rbd_layering_snap/README.md) | 16 *(all 16 filed)* | — | [RBD Layering, Snapshots & ObjectMap](#rbd-layering-snapshots-objectmap--deep-copy-rbd_layering_snap) |
 | [`rbd_exclusive_lock`](../rbd_exclusive_lock/README.md) | 12 *(all 12 filed)* | — | [RBD Exclusive Lock, Watcher & ImageState](#rbd-exclusive-lock-watcher--imagestate-rbd_exclusive_lock) |
-| [`rados_percolator`](../rados_percolator/README.md) | 6 *(design / CEGAR)* | — | [Multi-RADOS Percolator](#multi-rados-percolator-protocol--osd-integration-rados_percolator) |
+| [`rados_percolator`](../rados_percolator/README.md) | 6 *(design / CEGAR; 0 bugs in 100k chaos)* | — | [Multi-RADOS Percolator](#multi-rados-percolator-protocol--osd-integration-rados_percolator) |
 | Blinded evaluation controls | 3 *(RGW)* + 2 *(filed above: [#84704](https://tracker.ceph.com/issues/84704), [#84726](https://tracker.ceph.com/issues/84726))* | — | [Unpatched `main` C++ Defects from Blinded Evaluations](#unpatched-main-c-defects-surfaced-in-blinded-evaluations) |
-| **Total** | **141** *(distinct active findings)* | **43** | **85** `tracker.ceph.com` issues filed by `octostrange` (plus 2 updated & prior RGW/OSD trackers) |
+| **Total** | **155** *(distinct active findings)* | **46** | **85** `tracker.ceph.com` issues filed by `octostrange` (plus 2 updated, 5 newly live-confirmed chaos findings ready to file, & prior RGW/OSD trackers) |
 
 > Historical already-fixed upstream regressions modeled specifically for replay and regression gating (50 defects across 10 models, including the 6 multisite bugs in `rgw_multisite_sync`, 7 peering/read-lease bugs in `pg_statechart`, and 9 cross-subsystem/RBD regressions `T36`–`T44`) are listed separately in [Historical Regressions Modeled for Replay](#historical-regressions-modeled-for-replay).
 
@@ -49,6 +50,8 @@ Reproducers and fault-injection workunits for findings 2–7 and 9–14 are coll
 | 14 | Refused conditional `CompleteMultipartUpload` cancels index with `remove_objs`, dropping live parts from bucket index/quota | `CondSemantics`, `BucketStats` | [#80907](https://tracker.ceph.com/issues/80907) | [#72109](https://github.com/ceph/ceph/pull/72109) |
 | 15 | Conditional `DeleteObject` finding no object answers 204 instead of 404 `NoSuchKey` | `S3Answers` | [#80922](https://tracker.ceph.com/issues/80922) | [#72115](https://github.com/ceph/ceph/pull/72115) |
 | 16 | Refused completion GCs earlier parts' `past_prefixes` before head write; subsequent `UploadPart` fails permanently with 409 `BucketAlreadyExists` | `S3Answers` | [#80923](https://tracker.ceph.com/issues/80923) | [#72116](https://github.com/ceph/ceph/pull/72116) |
+| 17 | *(P chaos discovery, C++-audited `rgw_op.cc:7944-7957`)* `CompleteMultipartUpload` replay (`check_previously_completed` & `#72103`/`#75026` recovery) returns `200 OK` without evaluating `If-Match`/`If-None-Match` preconditions (`tcCondCompleteReplayMain`) | `CondSemantics` | — *(pending live)* | — |
+| 18 | *(P chaos discovery, C++-audited `rgw_putobj_processor.cc:620-649`, `cls_rgw.cc:5115-5126`)* Late `UploadPart` against stale completed `meta_obj` hits `-EEXIST` in `rgw_mp_upload_part_info_update` and answers invalid S3 `409 BucketAlreadyExists` (`tcPartUpdateAfterCompleteMain`) | `S3Answers` | — *(pending live)* | — |
 
 ### PR-Review, Cross-PR Cluster & Static Audit Findings (`rgw_overwrite` / `rgw_s3_dispatch`)
 
@@ -64,7 +67,8 @@ Reproducers and fault-injection workunits for findings 2–7 and 9–14 are coll
 | `#72579` dedup self-copy pre-`get_state` window and stale-source retry (`tcB_72579_*`) | `HeadIntact` | [#80901](https://tracker.ceph.com/issues/80901) | [#72579](https://github.com/ceph/ceph/pull/72579) |
 | `#72945` guarded `DeleteObject` without older-head retry is silently dropped by racing `PutObjectTagging`, plus non-atomic delete caller race (`tcB_72945_*`) | `DelNotDroppedByTag`, `NoOrphans` | [#80898](https://tracker.ceph.com/issues/80898) | [#72945](https://github.com/ceph/ceph/pull/72945) |
 | `#72109` non-`*` `If-None-Match:<etag>` lost race missing 409 mapping (`tcB_72109_*`) | `CondSemantics`, `S3Answers` | [#80906](https://tracker.ceph.com/issues/80906) | [#72109](https://github.com/ceph/ceph/pull/72109) |
-| `#72102` `relink_index_entry` omitting category on delete relink (`tcB_72102_*`), plus ETag prefix comparison across storage drivers (`etag_prefix_compare_drivers`) | `BucketStats`, S3 conformance | [#80903](https://tracker.ceph.com/issues/80903), [#80924](https://tracker.ceph.com/issues/80924), [#82230](https://tracker.ceph.com/issues/82230) | [#72102](https://github.com/ceph/ceph/pull/72102), [#72117](https://github.com/ceph/ceph/pull/72117), [#73201](https://github.com/ceph/ceph/pull/73201) |
+| `#72102` `relink_index_entry` omitting category on delete relink (`tcB_72102_*`), plus 3 sibling `Relink()` callsites surfaced by chaos (`copy_itself`, `set_attrs`, `DeleteBypassGc`) and ETag prefix comparison across storage drivers (`etag_prefix_compare_drivers`) | `BucketStats`, S3 conformance | [#80903](https://tracker.ceph.com/issues/80903), [#80924](https://tracker.ceph.com/issues/80924), [#82230](https://tracker.ceph.com/issues/82230) | [#72102](https://github.com/ceph/ceph/pull/72102), [#72117](https://github.com/ceph/ceph/pull/72117), [#73201](https://github.com/ceph/ceph/pull/73201) |
+| *(P chaos discovery)* `#74065 × #72103/#75026 × #72116`: retry after post-head index failure filters `remove_objs` to uncommitted parts only, deleting `meta_obj` while permanently orphaning multipart part bucket-index entries (`tcRecoverMpIndexOrphanMain`) | `NoOrphans` | [#80896](https://tracker.ceph.com/issues/80896), [#80902](https://tracker.ceph.com/issues/80902), [#80923](https://tracker.ceph.com/issues/80923) | [#74065](https://github.com/ceph/ceph/pull/74065), [#72103](https://github.com/ceph/ceph/pull/72103), [#75026](https://github.com/ceph/ceph/pull/75026), [#72116](https://github.com/ceph/ceph/pull/72116) |
 
 ---
 
@@ -78,6 +82,7 @@ Reproducers and fault-injection workunits for findings 2–7 and 9–14 are coll
 | Versioning-suspended `CopyObject` onto itself over non-null current version `v1` falsely enters `copy_itself` and fails with 500 `InternalError` (`tcOlhB_72101_CopySelfSuspV1Main`) | `ValidCondAndCopyStatus` | [#80900](https://tracker.ceph.com/issues/80900) | [#72101](https://github.com/ceph/ceph/pull/72101) *(merged)* → [#75156](https://github.com/ceph/ceph/pull/75156) |
 | `execute_olh_log_operations` executes unguarded `delete_obj(null)` before checking `OLH_VER`/null tag against a concurrent suspended-bucket `PUT` (`tcOlhB_72945_OlhLogDelNullMain`) | `HeadIntact`, `NoClobberedNull` | [#80898](https://tracker.ceph.com/issues/80898) | [#72945](https://github.com/ceph/ceph/pull/72945) |
 | Expired pending-op `relink_index_entry` checks only `olh.present` on a pure OLH head and resurrects a phantom 0-byte null bucket index entry (`tcOlhB_72102_RelinkPureOlhMain`) | `NullIndexMatchesData` | [#80903](https://tracker.ceph.com/issues/80903) | [#72102](https://github.com/ceph/ceph/pull/72102) |
+| *(P chaos discovery, C++-audited `rgw_rados.cc:3499-3501,8048-8061,6803-6810`)* Two concurrent unconditional `PutObject`/`CopyObject` writes over a versioning-suspended pure-OLH head compute `guard = false`, unguardedly wiping the first head and permanently leaking its tails (missed by `#72118`, `tcOlhPureOlhUncondPutMain`, `tcOlhPureOlhCopySelfMain`) | `NoOrphans` | — *(pending live)* | — |
 
 ---
 
@@ -100,6 +105,8 @@ Mainline findings are filed on `tracker.ceph.com` (`#81345`–`#81354`).
 | 9 | `DeleteUser` deletes a user still in groups instead of returning `DeleteConflict` | `DeleteUserNeedsNoGroups` | [#81353](https://tracker.ceph.com/issues/81353) | [#72501](https://github.com/ceph/ceph/pull/72501) |
 | 10 | Read-modify-write ops exhausting 10 retries return `ConcurrentModification`, which inline/attach policy APIs do not list | `IamAnswers` | [#81354](https://tracker.ceph.com/issues/81354) | [#74993](https://github.com/ceph/ceph/pull/74993) *(conformance suite)* |
 | 11 | RGW crash between multi-object RADOS writes leaves IAM indexes permanently inconsistent (e.g., bricked role name) | `IndexesMatch` | *(non-atomic design)* | [#75344](https://github.com/ceph/ceph/pull/75344) *(Percolator)* |
+| 12 | *(P chaos discovery, C++-audited `svc_user_rados.cc:316-326,411-419`)* `PutOperation::complete()` / `remove_old_indexes()` access-key index race under concurrent `UpdateAccessKey(Active)` vs `(Inactive)` either orphans `user_keys_pool/<key>` or deletes an active key (permanent `403 InvalidAccessKeyId` DoS; `tcKeyIndexRaceMain`) | `IndexesMatch` | — *(pending live)* | — |
+| 13 | *(P chaos discovery, C++-audited `rgw_rest_user_policy.cc:215,401,505,619`)* All four user-policy ops (`Put`/`Delete`/`Attach`/`DetachUserPolicy`) omit `old_info` (`nullptr`) in `store_user()`, resurrecting stale `IX_USERS` / `IX_MEMBERS` index entries under concurrent rename or group removal (`tcUserPolicyOldInfoMain`) | `IndexesMatch` | — *(pending live)* | — |
 
 ### In-Flight IAM PR Cluster Findings (`tcC_*`)
 
@@ -111,6 +118,19 @@ Mainline findings are filed on `tracker.ceph.com` (`#81345`–`#81354`).
 | `#75001` stale `already_member` skip racing `RemoveUserFromGroup` leaves group index mismatched (`tcC_75001_AddVsRemoveMain`) | `IndexesMatch` | [#81349](https://tracker.ceph.com/issues/81349) | [#75001](https://github.com/ceph/ceph/pull/75001) |
 | `#75001 × #72511`: `AddUserToGroup` retry racing `UpdateUser` rename leaks old-name member entry (`tcC_75001_72511_AddVsRenameMain`) | `IndexesMatch` | [#81349](https://tracker.ceph.com/issues/81349), [#81350](https://tracker.ceph.com/issues/81350) | [#75001](https://github.com/ceph/ceph/pull/75001), [#72511](https://github.com/ceph/ceph/pull/72511) |
 | `#72511 × DeleteGroup`: sole-member rename remove-before-add window lets `DeleteGroup` delete an occupied group (`tcC_72511_RenameVsDelGrpMain`) | `DeleteNeedsEmpty` | [#81350](https://tracker.ceph.com/issues/81350) | [#72511](https://github.com/ceph/ceph/pull/72511) |
+
+---
+
+## RGW Multisite Active-Active Sync (`rgw_multisite_sync`)
+
+Unscripted 4-strategy P chaos (`tcMsChaosDataSync`, `tcMsChaosMetaIam`, `60,000` schedules) uncovered **4 brand-new versioning-suspended multisite OLH convergence bugs** on upstream `ceph/ceph` `main @ 270313dc217`, each verified line-by-line against `src/cls/rgw/cls_rgw.cc` and `src/rgw/driver/rados/rgw_rados.cc` (live multisite `vstart` confirmation pending).
+
+| # | Finding | Code Site (`main @ 270313dc217`) | Model Scenario | Tracker | PR |
+|---:|---|---|---|---|---|
+| 1 | Stale remote `rgw_bucket_link_olh` on a versioning-suspended bucket runs `if (op.key.instance.empty())` *before* `olh.start_modify()`, unlinking a newer null delete marker and clobbering the null slot with a stale object | `cls_rgw.cc:1905-1925,2011-2026` | `tcMsStaleNullLinkMain` | — *(pending live)* | — |
+| 2 | Stale remote `rgw_bucket_unlink_instance` on a suspended bucket unconditionally executes `obj.unlink_list_entry()` in the `else` branch even after `olh.start_modify()` rejects the stale epoch, erasing a newer null delete marker | `cls_rgw.cc:2168,2206,2276-2294` | `tcMsStaleNullUnlinkMain` | — *(pending live)* | — |
+| 3 | Regression from PR `#67661` (`75c7b8ece796`): local `rgw_bucket_unlink_instance` on a suspended bucket logs `ver.epoch = candidate_epoch` (`now_epoch`) to bilog while leaving `olh.epoch` old/zero, causing permanent cross-zone split-brain | `cls_rgw.cc:2206,2249-2254,2310` | `tcMsNullUnlinkEpochMain` | — *(pending live)* | — |
+| 4 | `rgw_bucket_clear_olh` deletes `BIOLHEntry` (resetting `olh.epoch = 0`) on a suspended bucket, letting superseded older remote null delete markers/objects resurrect as zombies across zones | `rgw_rados.cc:10296-10302`, `cls_rgw.cc:2500` | `tcMsClearOlhResurrectMain` | — *(pending live)* | — |
 
 ---
 
@@ -126,12 +146,16 @@ Mainline findings are filed on `tracker.ceph.com` (`#81345`–`#81354`).
 | `pg_statechart` | `ToDelete::react(ActMap)` reprioritizing while a `DeleteReserved` grant is queued delivers a second grant in `Deleting` → `Crashed` (`tcDeleteRePriority`) | Confirmed in `unittest_peeringstate` (`DeleteReprioritizedWithGrantQueued`) | — | — |
 | `pg_statechart` | `Wait{Local,Remote}RecoveryReserved::react(AdvMap)` handlers are unregistered dead code, and registering them as written crashes the OSD (`tcFixRecWaitLocalFull`, `tcFixRecWaitRemoteFull`) | PChecker witness | [#70670](https://tracker.ceph.com/issues/70670) | [#63296](https://github.com/ceph/ceph/pull/63296) *(merged)* |
 | `pg_statechart` | *(Blind-eval discovery)* `PeeringState::proc_lease` / `HeartbeatStamps::get_peer_clock_delta()` ignores `up_from` across primary OSD restart → stale clock delta violates PG read-lease `LeaseSafety` (`tcPgLeaseStaleDeltaMain`) | Confirmed live against unmodified `OSD.cc` + `PeeringState.cc` (`270313dc217`) | [#84704](https://tracker.ceph.com/issues/84704) | — |
+| `pg_statechart` | *(P chaos discovery)* Stale `HeartbeatStamps::sent_ping(&delta_ub)` omits peer `up_from` check → long-running primary sends stale `-old_lb` to restarted replica under primary's valid `up_from` (bypassing `#84704`), inflating replica `readable_until` by prior uptime (`+1000s` past `readable_until_ub`; `tcPgLeaseSentPingMain`) | **Confirmed live** against unmodified `PeeringState` + `HeartbeatStamps` (`270313dc217`) | — *(ready to file)* | — |
+| `pg_statechart` | *(P chaos discovery, 0 crashes)* `PeeringState::init() -> on_new_interval()` zeroes `info.history.prior_readable_until_ub` while retaining `last_interval_started`, then `pg_history_t::merge()` takes `min(0, pruub) = 0`, wiping `prior_readable_until_ub` across survivors and skipping `PG_STATE_WAIT` (`tcPgLeasePruubClobberMain`) | **Confirmed live** against unmodified `PeeringState` + `osd_types` (`270313dc217`) | — *(ready to file)* | — |
+| `pg_statechart` | *(P chaos discovery)* Fast OSD restart via `PeeringState::init_from_disk_state()` forgets RAM-only `readable_until_ub`, activating writable without `PG_STATE_WAIT` while a partitioned prior primary still holds a live read lease (`tcPgLeaseBootWaitMain`) | **Confirmed live** against unmodified `PeeringState` (`270313dc217`) | — *(ready to file)* | — |
+| `pg_statechart` | *(P chaos discovery, incomplete `#53326` fix)* `GetInfo::get_infos()` (`PeeringState.cc:8911`) and `Peering::react(AdvMap)` (`PeeringState.cc:6164`) call `check_prior_readable_down_osds()` and wipe `prior_readable_until_ub = 0` when a prior-interval dead OSD is pruned *before* `prior_set.probe` peers reply (`tcPgLeaseEarlyClearMain`) | **Confirmed live** (both Variants A & B) against unmodified `PeeringState` (`270313dc217`) | — *(ready to file)* | — |
 
 ---
 
 ## CephFS "RADOS fsync" PR Review (`cephfs_rados_fsync`)
 
-All **9 defects** were surfaced in review of [PR `#70356`](https://github.com/ceph/ceph/pull/70356) (*"RADOS fsync", an fsync which does not require MDS participation*), each backed by paired `Pr70356` vs `Fix` P scenarios.
+All **11 defects** were surfaced in review of [PR `#70356`](https://github.com/ceph/ceph/pull/70356) (*"RADOS fsync", an fsync which does not require MDS participation* — 9 scripted + 2 discovered by unscripted P chaos `tcRfChaosMultiMds`), each backed by paired `Pr70356` vs `Fix` P scenarios.
 
 | # | Finding | Code Site in PR `#70356` | Violated Property | Tracker | PR |
 |---:|---|---|---|---|---|
@@ -144,12 +168,14 @@ All **9 defects** were surfaced in review of [PR `#70356`](https://github.com/ce
 | 7 | `_fsync()` skips `wait_sync_caps` when `dirty_caps == 0` while `dirty_setattr` is still in `flushing_cap_tids` (`tcRfCleanFlushPr70356`) | `Client.cc:13456` | `AuthMetadataDurable` | — | [#70356](https://github.com/ceph/ceph/pull/70356) |
 | 8 | `handle_conf_change()` calls `mds_sessions.at(0)` → `std::out_of_range` crash when rank 0 is absent (`tcRfConfCrashPr70356`) | `Client.cc:19184` | `NoClientCrash` | — | [#70356](https://github.com/ceph/ceph/pull/70356) |
 | 9 | Single global `do_rados_fsync` flag overwritten by last MDS handshake breaks mixed-version multi-MDS upgrades (`tcRfMixedMdsPr70356`) | `Client.cc:2696` | `CattrDurableAndMonotonic` | — | [#70356](https://github.com/ceph/ceph/pull/70356) |
+| 10 | *(P chaos discovery)* Clean-`dirty_caps` `_fsync()` skips waiting on in-flight `CAP_FILE_WR` flushes in `flushing_cap_tids` when `do_rados_fsync == false` (config-disabled or mixed-version MDS) (`tcRfNoRadosBgFlushPr70356`) | `Client.cc:13456` | `CattrDurableAndMonotonic` | — | [#70356](https://github.com/ceph/ceph/pull/70356) |
+| 11 | *(P chaos discovery)* Dynamic `do_rados_fsync` `false -> true` transition (runtime `client_fsync_to_rados` flip or rolling MDS upgrade) skips MDS cap flush and drops `change_attr` for prior dirty writes (`tcRfConfFlipPr70356`) | `Client.cc:2696,13456,19184` | `CattrDurableAndMonotonic` | — | [#70356](https://github.com/ceph/ceph/pull/70356) |
 
 ---
 
 ## Crimson SeaStore RBM & CBJ (`crimson_seastore_rbm`)
 
-All **9 defects** were witnessed on upstream `ceph/ceph` `main` (`270313dc217`) via paired `Main` vs `Fix` PChecker runs (**21 / 21** tests including historical replay pair `T41` `#75598` and combined stress, 20,000 PCT-3 schedules each) and anchored to exact C++ lines (hardware/`dm-flakey` power-cut live reproduction pending).
+All **10 defects** were witnessed on upstream `ceph/ceph` `main` (`270313dc217`) via paired `Main` vs `Fix` PChecker runs (**25 / 25** tests including historical replay pair `T41` `#75598` and `60,000`-schedule unscripted chaos `tcRbmChaosPowerloss` / `tcRbmChaosInplaceDelta`). Defect **#10 (`RBM-BUG-10`)** was discovered by unscripted chaos and **live-confirmed** against unmodified `libcrimson-seastore.a` on both `EphemeralRBMDevice` (100% default config) and file-backed `NVMeBlockDevice` (`io_uring` `O_DSYNC` DMA); defects #1–#9 await hardware/`dm-flakey` power-cut reproduction.
 
 | # | Finding | Config Scope | Code Site (`main @ 270313dc217`) | Tracker | PR |
 |---:|---|---|---|---|---|
@@ -162,6 +188,7 @@ All **9 defects** were witnessed on upstream `ceph/ceph` `main` (`270313dc217`) 
 | 7 | `mark_transaction_conflicted` skips `pre_inplace_rewrite_list`; slow conflicted `TRIM_DIRTY` inplace write races `DELETE` → `CREATE` reusing `P`, causing cross-object corruption (`tcRbmInplaceDelRaceMain`, no powerloss needed) | `seastore_data_delta_based_overwrite > 0` | `cache.cc:1211-1230,2238`, `extent_placement_manager.cc:1296-1319` | — | — |
 | 8 | In-place `TRIM_DIRTY` sets no `io_wait` and does not serialize per `paddr`; slow conflicted `TRIM_DIRTY #1` settles after `MUTATE(v2)` + `TRIM_DIRTY #2`, silently rolling disk data back to `v1` (`tcRbmInplaceMutRaceMain`, no powerloss needed) | `seastore_data_delta_based_overwrite > 0` | `cache.cc:1942-1961`, `extent_placement_manager.cc:1296-1319` | — | — |
 | 9 | `RandomBlockOolWriter::do_write()` pushes `ex->get_bptr()` instead of `bp` on adjacent merge (and `get_modified_region()` spans unjournaled gap blocks without `awupf`) → powerloss tear causes permanent mount CRC abort (`tcRbmInplaceTearMain`) | `seastore_data_delta_based_overwrite > 0` | `extent_placement_manager.cc:1350-1385`, `object_data_handler.h:285-291` | — | — |
+| 10 | *(P chaos discovery — **LIVE-CONFIRMED** on unmodified `EphemeralRBMDevice` & file-backed `NVMeBlockDevice` `io_uring` `O_DSYNC`)* Pipelined record `B` submitted after roll record `A` stamps `committed_to.segment_seq = g` at `(g+1, off > records_start)`; once `dirty_tail`/`alloc_tail` advances to `B`, cold `CircularBoundedJournal::replay()` starts with `cursor.last_committed = JOURNAL_SEQ_NULL`, rejects `B` in `is_record_segment_seq_invalid`, and returns `seastar::now()` with **0 errors and 0 deltas replayed** — silently losing `B` and every subsequent committed write (`tcRbmPostRollTailMain`, **no VWC, no tears, 100% default config**) | **Default RBM+CBJ** | `circular_bounded_journal.cc:121-140,280-327,329-370`, `seastore_types.h:3157-3159` | — *(ready to file)* | — |
 
 ---
 

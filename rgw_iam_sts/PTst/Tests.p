@@ -8,6 +8,7 @@ fun Main(): tCfg {
           groupDeleteChecksOneOnly = false, addChecksFreshBeforeSkip = false,
           addCleansOldNameOnRetry = false, renameAddsBeforeRemoves = false,
           adminAssumeMissingCrashes = false, expiredTokenReturns400 = true,
+          keyIndexReconcilesFresh = false, userPolicyPassesOldInfo = false,
           maxRoles = -1, maxUsers = -1, maxGroups = -1, maxKeys = 2, maxRetries = 10,
           mayCrash = false);
 }
@@ -38,8 +39,14 @@ fun CreateUser(n: int): tReq { return Q(R_CREATE_USER, n, 0, 0, 0); }
 fun DeleteUser(n: int): tReq { return Q(R_DELETE_USER, n, 0, 0, 0); }
 fun RenameUser(n: int, dst: int): tReq { return Q(R_RENAME_USER, n, dst, 0, 0); }
 fun CreateKey(n: int): tReq { return Q(R_CREATE_KEY, n, 0, 0, 0); }
+fun UpdateKey(n: int, key: int, active: bool): tReq {
+  var a: int;
+  if (active) { a = 1; } else { a = 0; }
+  return Q(R_UPDATE_KEY, n, key, a, 0);
+}
 fun DeleteKey(n: int, key: int): tReq { return Q(R_DELETE_KEY, n, key, 0, 0); }
 fun PutUserPolicy(n: int, p: int): tReq { return Q(R_PUT_USER_POLICY, n, p, 0, 0); }
+fun DeleteUserPolicy(n: int, p: int): tReq { return Q(R_DELETE_USER_POLICY, n, p, 0, 0); }
 fun AttachUserPolicy(n: int, p: int): tReq { return Q(R_ATTACH_USER_POLICY, n, p, 0, 0); }
 fun CreateGroup(n: int): tReq { return Q(R_CREATE_GROUP, n, 0, 0, 0); }
 fun DeleteGroup(n: int): tReq { return Q(R_DELETE_GROUP, n, 0, 0, 0); }
@@ -136,7 +143,9 @@ enum tScenario {
   SC_ADD_VS_REMOVE,        // #75001: user already in group, concurrent AddToGroup + RemoveFromGroup, then DeleteGroup
   SC_ADD_VS_RENAME,        // #75001 x #72511: concurrent AddToGroup + RenameUser, then RemoveFromGroup, then DeleteGroup
   SC_RENAME_VS_DEL_GRP,    // #72511 x DeleteGroup x #72501: sole member RenameUser + DeleteGroup, then DeleteUser
-  SC_EXPIRED_TOKEN         // #73441 (PR #23504 -> fix #65847): expired STS token used for S3 request
+  SC_EXPIRED_TOKEN,        // #73441 (PR #23504 -> fix #65847): expired STS token used for S3 request
+  SC_KEY_INDEX_RACE,       // svc_user_rados.cc:316-345,411-419: concurrent UpdateAccessKey(Inactive/Active) races user_keys_pool
+  SC_USER_POLICY_OLD_INFO  // rgw_rest_user_policy.cc:215,401,505,619: user policy op (old_info=nullptr) racing RenameUser resurrects stale name/member indexes
 }
 
 fun Setup(sc: tScenario): (init: tState, script: seq[seq[tReq]]) {
@@ -268,6 +277,13 @@ fun Setup(sc: tScenario): (init: tState, script: seq[seq[tReq]]) {
     s += (0, Two(AssumeRole(1, 1, 1), GetSessionToken(1, 2)));
     s += (1, Two(UseToken(1), UseToken(2)));
     s += (2, Two(UseExpiredToken(1), UseExpiredToken(2)));
+  } else if (sc == SC_KEY_INDEX_RACE) {
+    st = AddUser(st, 20, 1, 50, 0, 0);
+    s += (0, Two(UpdateKey(1, 50, false), UpdateKey(1, 50, true)));
+  } else if (sc == SC_USER_POLICY_OLD_INFO) {
+    st = AddGroup(st, 30, 1);
+    st = AddUser(st, 20, 1, 50, 30, POL_ASSUME());
+    s += (0, Two(DeleteUserPolicy(1, POL_ASSUME()), RenameUser(1, 2)));
   }
   return (init = st, script = s);
 }
@@ -281,5 +297,241 @@ machine Scenario {
       announce eState, (rid = 0, st = x.init);
       new Driver((cfg = p.cfg, init = x.init, script = x.script));
     }
+  }
+}
+
+// ============================================================================
+// Unscripted Nondeterministic P Chaos Exploration Drivers (choose(...))
+// ============================================================================
+
+// All proposed and PR-cluster fixes enabled for unscripted chaos verification
+fun AllFixed(): tCfg {
+  var c: tCfg;
+  c = Fixed();
+  c.userDeleteNeedsNoGroups = true;
+  c.retriesOutServiceFailure = true;
+  c.addChecksFreshBeforeSkip = true;
+  c.addCleansOldNameOnRetry = true;
+  c.renameAddsBeforeRemoves = true;
+  c.adminAssumeMissingCrashes = false;
+  c.expiredTokenReturns400 = true;
+  c.keyIndexReconcilesFresh = true;
+  c.userPolicyPassesOldInfo = true;
+  c.limitAtomicUnconditionalLink = false;
+  c.groupWriteNameRollbackDeletesInfo = false;
+  c.mayFailGroupWriteName = false;
+  c.groupDeleteChecksOneOnly = false;
+  c.maxRoles = 2;
+  c.maxUsers = 2;
+  c.maxGroups = 2;
+  c.maxKeys = 2;
+  c.maxRetries = 10;
+  c.mayCrash = false;
+  return c;
+}
+
+fun ChaosInitState(): tState {
+  var st: tState;
+  st = AddGroup(st, 30, 1);
+  st = AddUser(st, 20, 1, 50, 30, POL_ASSUME());
+  st = AddRole(st, 10, 1, 20, 1);
+  return st;
+}
+
+machine IamChaosDriver {
+  var cfg: tCfg;
+  var store: machine;
+  var includeSts: bool;
+  var phasesLeft: int;
+  var outstanding: int;
+  var nextRid: int;
+  var slots: map[int, tToken];
+  var outSlot: map[int, int];
+  var knownKeys: seq[int];
+
+  fun PickName(): int {
+    return 1 + choose(3);
+  }
+
+  fun PickPolicy(): int {
+    var k: int;
+    k = choose(3);
+    if (k == 0) { return 1; }
+    if (k == 1) { return 2; }
+    return POL_ASSUME();
+  }
+
+  fun PickTrust(): int {
+    var k: int;
+    k = choose(3);
+    if (k == 0) { return TRUST_NONE(); }
+    if (k == 1) { return TRUST_ACCOUNT(); }
+    return 20;
+  }
+
+  fun PickKey(): int {
+    return knownKeys[choose(sizeof(knownKeys))];
+  }
+
+  fun RandEntityReq(): tReq {
+    var k: int;
+    var n: int;
+    var dst: int;
+    k = choose(20);
+    n = PickName();
+    if (k == 0) {
+      return CreateRole(n, PickTrust());
+    } else if (k == 1) {
+      return DeleteRole(n);
+    } else if (k == 2) {
+      return PutRolePolicy(n, 1 + choose(2));
+    } else if (k == 3) {
+      return DeleteRolePolicy(n, 1 + choose(2));
+    } else if (k == 4) {
+      return AttachRolePolicy(n, 1 + choose(2));
+    } else if (k == 5) {
+      return UpdateTrust(n, PickTrust());
+    } else if (k == 6) {
+      return CreateUser(n);
+    } else if (k == 7) {
+      return DeleteUser(n);
+    } else if (k == 8) {
+      dst = PickName();
+      return RenameUser(n, dst);
+    } else if (k == 9) {
+      return CreateKey(n);
+    } else if (k == 10) {
+      return UpdateKey(n, PickKey(), $);
+    } else if (k == 11) {
+      return DeleteKey(n, PickKey());
+    } else if (k == 12) {
+      return PutUserPolicy(n, PickPolicy());
+    } else if (k == 13) {
+      return DeleteUserPolicy(n, PickPolicy());
+    } else if (k == 14) {
+      return AttachUserPolicy(n, 1 + choose(2));
+    } else if (k == 15) {
+      return CreateGroup(n);
+    } else if (k == 16) {
+      return DeleteGroup(n);
+    } else if (k == 17) {
+      dst = PickName();
+      return RenameGroup(n, dst);
+    } else if (k == 18) {
+      return AddToGroup(n, PickName());
+    } else if (k == 19) {
+      if ($) {
+        return RemoveFromGroup(n, PickName());
+      }
+      return PutGroupPolicy(n, 1 + choose(2));
+    }
+    return PutGroupPolicy(n, 1);
+  }
+
+  fun RandStsReq(): tReq {
+    var k: int;
+    var slot: int;
+    k = choose(7);
+    slot = 1 + choose(2);
+    if (k == 0 || k == 1) {
+      return AssumeRole(PickName(), PickName(), slot);
+    } else if (k == 2) {
+      return GetSessionToken(PickName(), slot);
+    } else if (k == 3) {
+      // Negative check: calling GetSessionToken with temporary credentials in slot
+      return Q(R_GET_SESSION_TOKEN, 0, PickName(), slot, slot);
+    } else if (k == 4) {
+      return UseToken(slot);
+    } else if (k == 5) {
+      return UseExpiredToken(slot);
+    } else {
+      return Auth(PickKey());
+    }
+  }
+
+  fun RandReq(): tReq {
+    if (includeSts && $) {
+      return RandStsReq();
+    }
+    return RandEntityReq();
+  }
+
+  fun LaunchPhase() {
+    var nOps: int;
+    var i: int;
+    var r: tReq;
+    var input: tToken;
+    var hasGroupRename: bool;
+    var hasGroupMemOp: bool;
+    nOps = 2 + choose(2); // 2..3 concurrent requests per phase
+    hasGroupRename = false;
+    hasGroupMemOp = false;
+    i = 0;
+    while (i < nOps) {
+      r = RandReq();
+      // Avoid RenameGroup + Add/RemoveUserFromGroup in the exact same phase:
+      // NoLostUpdate resolves GroupByName(st, r.name) at eAnswer time (spec lookup
+      // artifact when a concurrent RenameGroup changes r.name in flight).
+      // Cross-phase RenameGroup <-> Add/RemoveUserFromGroup still executes freely.
+      if (r.kind == R_RENAME_GROUP) {
+        if (hasGroupMemOp) {
+          r = PutGroupPolicy(r.name, 1 + choose(2));
+        } else {
+          hasGroupRename = true;
+        }
+      } else if (r.kind == R_ADD_TO_GROUP || r.kind == R_REMOVE_FROM_GROUP) {
+        if (hasGroupRename) {
+          r = PutGroupPolicy(r.name, 1 + choose(2));
+        } else {
+          hasGroupMemOp = true;
+        }
+      }
+      input = default(tToken);
+      if (InSlot(r) in slots) {
+        input = slots[InSlot(r)];
+      }
+      if (r.kind == R_CREATE_KEY) {
+        knownKeys += (sizeof(knownKeys), nextRid);
+      }
+      outSlot[nextRid] = OutSlot(r);
+      announce eLaunch, (rid = nextRid, req = r, input = input);
+      new Rgw((cfg = cfg, store = store, driver = this, rid = nextRid, req = r, input = input));
+      nextRid = nextRid + 1;
+      outstanding = outstanding + 1;
+      i = i + 1;
+    }
+  }
+
+  start state Run {
+    entry (p: (cfg: tCfg, init: tState, includeSts: bool, phases: int)) {
+      cfg = p.cfg;
+      includeSts = p.includeSts;
+      phasesLeft = p.phases;
+      outstanding = 0;
+      nextRid = FirstRid();
+      knownKeys += (0, 50);
+      announce eConfig, cfg;
+      announce eState, (rid = 0, st = p.init);
+      store = new Store((cfg = cfg, init = p.init));
+      phasesLeft = phasesLeft - 1;
+      LaunchPhase();
+    }
+
+    on eDone do (d: (rid: int, crashed: bool, out: tToken)) {
+      if (!d.crashed && outSlot[d.rid] != 0 && d.out.present) {
+        slots[outSlot[d.rid]] = d.out;
+      }
+      outstanding = outstanding - 1;
+      if (outstanding == 0) {
+        if (phasesLeft > 0) {
+          phasesLeft = phasesLeft - 1;
+          LaunchPhase();
+        } else {
+          send store, eQuiesce, this;
+        }
+      }
+    }
+
+    ignore eQuiesced;
   }
 }

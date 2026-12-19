@@ -1,7 +1,7 @@
 // Test cases for Crimson SeaStore RBM + CBJ powerloss & concurrency model
 // Every test name is strictly non-prefix of every other test name.
 
-module System = { BlockDevice, SeaStoreRbm, Driver, SeqFiber, FiberDriver };
+module System = { BlockDevice, SeaStoreRbm, Driver, SeqFiber, FiberDriver, RbmChaosDriver };
 
 test tcRbmHdrOrderMain [main=TestRbmHdrOrderMain]:
   assert SeastoreRbmSafety in (union System, { TestRbmHdrOrderMain });
@@ -56,3 +56,15 @@ test tcRbmT_75598_Post [main=TestRbmT_75598_Post]:
   assert SeastoreRbmSafety in (union System, { TestRbmT_75598_Post });
 test tcRbmT_75598_Fix [main=TestRbmT_75598_Fix]:
   assert SeastoreRbmSafety in (union System, { TestRbmT_75598_Fix });
+
+// Discovered via chaos: pipelined post-roll (seg, off>0) rejected on replay when tail==(seg, off>0)
+test tcRbmPostRollTailMain [main=TestRbmPostRollTailMain]:
+  assert SeastoreRbmSafety in (union System, { TestRbmPostRollTailMain });
+test tcRbmPostRollTailFix [main=TestRbmPostRollTailFix]:
+  assert SeastoreRbmSafety in (union System, { TestRbmPostRollTailFix });
+
+// Unscripted choose(...) Chaos Tests (AllFixed)
+test tcRbmChaosPowerloss [main=TestRbmChaosPowerloss]:
+  assert SeastoreRbmSafety in (union System, { TestRbmChaosPowerloss });
+test tcRbmChaosInplaceDelta [main=TestRbmChaosInplaceDelta]:
+  assert SeastoreRbmSafety in (union System, { TestRbmChaosInplaceDelta });

@@ -1,7 +1,7 @@
 // Test cases for CephFS "RADOS fsync" (PR #70356)
 // Every test name is non-prefix of every other test name.
 
-module System = { RadosOsds, Mds, Client, DirectWriteWorker, Driver };
+module System = { RadosOsds, Mds, Client, DirectWriteWorker, Driver, MdsAsyncCommitter, RfChaosDriver };
 
 test tcRfOffByOnePr70356 [main=TestRfOffByOnePr70356]:
   assert RadosFsyncInvariants in (union System, { TestRfOffByOnePr70356 });
@@ -48,7 +48,23 @@ test tcRfMixedMdsPr70356 [main=TestRfMixedMdsPr70356]:
 test tcRfMixedMdsFix [main=TestRfMixedMdsFix]:
   assert RadosFsyncInvariants in (union System, { TestRfMixedMdsFix });
 
+test tcRfNoRadosBgFlushPr70356 [main=TestRfNoRadosBgFlushPr70356]:
+  assert RadosFsyncInvariants in (union System, { TestRfNoRadosBgFlushPr70356 });
+test tcRfNoRadosBgFlushFix [main=TestRfNoRadosBgFlushFix]:
+  assert RadosFsyncInvariants in (union System, { TestRfNoRadosBgFlushFix });
+
+test tcRfConfFlipPr70356 [main=TestRfConfFlipPr70356]:
+  assert RadosFsyncInvariants in (union System, { TestRfConfFlipPr70356 });
+test tcRfConfFlipFix [main=TestRfConfFlipFix]:
+  assert RadosFsyncInvariants in (union System, { TestRfConfFlipFix });
+
 test tcRfFullPr70356 [main=TestRfFullPr70356]:
   assert RadosFsyncInvariants in (union System, { TestRfFullPr70356 });
 test tcRfAllFixedStress [main=TestRfAllFixedStress]:
   assert RadosFsyncInvariants in (union System, { TestRfAllFixedStress });
+
+// Unscripted nondeterministic chaos suites (AllFixed configuration)
+test tcRfChaosClientCrash [main=TestRfChaosClientCrash]:
+  assert RadosFsyncInvariants in (union System, { TestRfChaosClientCrash });
+test tcRfChaosMultiMds [main=TestRfChaosMultiMds]:
+  assert RadosFsyncInvariants in (union System, { TestRfChaosMultiMds });

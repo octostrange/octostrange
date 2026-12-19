@@ -103,6 +103,16 @@ machine Mds {
       }
     }
 
+    on eMdsFlushPending do {
+      if (!crashed && sizeof(pendingFlushTid) > 0 && $) {
+        ApplyOnePendingFlush();
+      }
+    }
+
+    on eMdsUpgradeRadosFsync do {
+      authSupportsRadosFsync = true;
+    }
+
     on eMdsClientCrash do (reply: machine) {
       // Client crashed! Any unacked pending cap flushes from the crashed client are dropped
       // (or may have failed to reach MDS before crash).
@@ -128,6 +138,7 @@ machine Mds {
     on eMdsCapFlush do (p: (reply: machine, tid: int, capsMask: int, size: int, mtime: int, cattr: int, mode: int)) {
       // Crashed client's late messages ignored
     }
+    ignore eMdsFlushPending, eMdsUpgradeRadosFsync;
 
     on eOsdProbeDone do (res: (size: int, mtime: int, cattr: int)) {
       // Models Locker::check_inode_max_size(in, true, 0, size, mtime, change_attr)
@@ -177,5 +188,6 @@ machine Mds {
 
   state Recovered {
     on eMdsCapFlush do (p: (reply: machine, tid: int, capsMask: int, size: int, mtime: int, cattr: int, mode: int)) {}
+    ignore eMdsFlushPending, eMdsUpgradeRadosFsync;
   }
 }

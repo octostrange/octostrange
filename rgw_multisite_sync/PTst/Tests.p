@@ -352,6 +352,143 @@ machine TestMs71098Fix {
 }
 
 // =========================================================================
+// 6b. Chaos-discovered upstream cls_rgw.cc suspended-bucket null-slot bugs
+// =========================================================================
+
+// Bug A (cls_rgw.cc:1905-1925, 2012): suspended bucket stale remote link_olh
+// clobbers newer null delete marker on destination zone.
+fun ScriptStaleNullLink(): seq[seq[tReq]] {
+  var sc: seq[seq[tReq]];
+  sc += (sizeof(sc), One(ReqZ(O_PAUSE_SYNC, Z_A())));
+  sc += (sizeof(sc), One(ReqZ(O_PUT_VER, Z_A())));  // t1: null object on Zone A
+  sc += (sizeof(sc), One(ReqZ(O_DEL_OBJ, Z_B())));  // t2 > t1: null delete marker on Zone B
+  sc += (sizeof(sc), One(ReqZ(O_RESUME_SYNC, Z_A())));
+  return sc;
+}
+
+machine TestMsStaleNullLinkMain {
+  start state S {
+    entry {
+      var c: tCfg;
+      c = DefaultCfg();
+      c.staleNullLinkPreservesNewer = false;
+      new Driver((cfg = c, init = InitSuspendedNull(), script = ScriptStaleNullLink()));
+    }
+  }
+}
+
+machine TestMsStaleNullLinkFix {
+  start state S {
+    entry {
+      var c: tCfg;
+      c = DefaultCfg();
+      new Driver((cfg = c, init = InitSuspendedNull(), script = ScriptStaleNullLink()));
+    }
+  }
+}
+
+// Bug B (cls_rgw.cc:2206-2295): suspended bucket stale remote unlink_instance
+// unlinks newer null delete marker sharing the null instance slot.
+fun ScriptStaleNullUnlink(): seq[seq[tReq]] {
+  var sc: seq[seq[tReq]];
+  sc += (sizeof(sc), One(ReqZ(O_PAUSE_SYNC, Z_A())));
+  sc += (sizeof(sc), One(ReqArg(O_UNLINK_INST, Z_A(), 0, 0))); // t1: unlink old null on Zone A
+  sc += (sizeof(sc), One(ReqZ(O_DEL_OBJ, Z_B())));             // t2 > t1: new null delete marker on Zone B
+  sc += (sizeof(sc), One(ReqZ(O_RESUME_SYNC, Z_A())));
+  return sc;
+}
+
+machine TestMsStaleNullUnlinkMain {
+  start state S {
+    entry {
+      var c: tCfg;
+      c = DefaultCfg();
+      c.staleNullUnlinkPreservesNewer = false;
+      new Driver((cfg = c, init = InitSuspendedNull(), script = ScriptStaleNullUnlink()));
+    }
+  }
+}
+
+machine TestMsStaleNullUnlinkFix {
+  start state S {
+    entry {
+      var c: tCfg;
+      c = DefaultCfg();
+      new Driver((cfg = c, init = InitSuspendedNull(), script = ScriptStaleNullUnlink()));
+    }
+  }
+}
+
+// Bug C (cls_rgw.cc:2249,2310, PR #67661 regression): local unlink of last null
+// delete marker leaves olh.epoch at t1 while logging bilog ver.epoch = t3 > t2,
+// deleting Zone A's newer t2 null delete marker while Zone B resurrects t2.
+fun ScriptNullUnlinkEpoch(): seq[seq[tReq]] {
+  var sc: seq[seq[tReq]];
+  sc += (sizeof(sc), One(ReqZ(O_PAUSE_SYNC, Z_A())));
+  sc += (sizeof(sc), One(ReqZ(O_DEL_OBJ, Z_B())));             // t1: null DM on Zone B
+  sc += (sizeof(sc), One(ReqZ(O_DEL_OBJ, Z_A())));             // t2 > t1: null DM on Zone A
+  sc += (sizeof(sc), One(ReqArg(O_UNLINK_INST, Z_B(), 0, 0))); // t3 > t2: unlink null DM on Zone B
+  sc += (sizeof(sc), One(ReqZ(O_RESUME_SYNC, Z_A())));
+  return sc;
+}
+
+machine TestMsNullUnlinkEpochMain {
+  start state S {
+    entry {
+      var c: tCfg;
+      c = DefaultCfg();
+      c.nullUnlinkLogsEntryEpoch = false;
+      new Driver((cfg = c, init = InitSuspendedNull(), script = ScriptNullUnlinkEpoch()));
+    }
+  }
+}
+
+machine TestMsNullUnlinkEpochFix {
+  start state S {
+    entry {
+      var c: tCfg;
+      c = DefaultCfg();
+      new Driver((cfg = c, init = InitSuspendedNull(), script = ScriptNullUnlinkEpoch()));
+    }
+  }
+}
+
+// Bug D (cls_rgw.cc:2500 rgw_bucket_clear_olh): on a versioning-suspended bucket,
+// clear_olh deletes BIOLHEntry and resets olh.epoch=0 after unlinking the newer t2
+// null delete marker on Zone B, allowing Zone A's stale t1 null delete marker to
+// resurrect as a zombie on Zone B while Zone A converges to empty.
+fun ScriptClearOlhResurrect(): seq[seq[tReq]] {
+  var sc: seq[seq[tReq]];
+  sc += (sizeof(sc), One(ReqZ(O_PAUSE_SYNC, Z_A())));
+  sc += (sizeof(sc), One(ReqZ(O_DEL_OBJ, Z_A())));             // t1: null DM on Zone A
+  sc += (sizeof(sc), One(ReqZ(O_DEL_OBJ, Z_B())));             // t2 > t1: null DM on Zone B
+  sc += (sizeof(sc), One(ReqArg(O_UNLINK_INST, Z_B(), 0, 0))); // t3 > t2: unlink t2 DM -> clear_olh
+  sc += (sizeof(sc), One(ReqZ(O_RESUME_SYNC, Z_A())));
+  return sc;
+}
+
+machine TestMsClearOlhResurrectMain {
+  start state S {
+    entry {
+      var c: tCfg;
+      c = DefaultCfg();
+      c.clearOlhPreservesSuspendedEpoch = false;
+      new Driver((cfg = c, init = InitSuspendedNull(), script = ScriptClearOlhResurrect()));
+    }
+  }
+}
+
+machine TestMsClearOlhResurrectFix {
+  start state S {
+    entry {
+      var c: tCfg;
+      c = DefaultCfg();
+      new Driver((cfg = c, init = InitSuspendedNull(), script = ScriptClearOlhResurrect()));
+    }
+  }
+}
+
+// =========================================================================
 // 7. Combined end-to-end & active-active stress tests (all fixes enabled)
 // =========================================================================
 
@@ -391,6 +528,252 @@ machine TestMsActiveActiveStress {
       // Forwarded STS CreateBucket + spoofed STS attempt + forwarded DeleteRole(role 2 -> 409 DeleteConflict)
       sc += (sizeof(sc), Three(ReqIn(O_STS_CREATE_BUCKET, Z_B(), 20, 1), ReqIn(O_STS_SPOOF_BUCKET, Z_A(), 21, 1), ReqArg(O_DELETE_ROLE, Z_B(), 2, 0)));
       new Driver((cfg = c, init = InitAllCluster(false, true), script = sc));
+    }
+  }
+}
+
+// =========================================================================
+// 8. Unscripted Nondeterministic P Chaos Exploration Drivers (choose(...))
+// =========================================================================
+
+machine MsChaosDriver {
+  var cfg: tCfg;
+  var store: machine;
+  var mode: int; // 0 = data sync focus, 1 = meta/IAM/STS + active-active writes
+  var phasesLeft: int;
+  var outstanding: int;
+  var nextRid: int;
+  var syncPaused: bool;
+  var slots: map[int, tOut];
+  var outSlot: map[int, int];
+  var knownInsts: seq[int];
+
+  fun PickZone(): int {
+    if ($) {
+      return Z_A();
+    }
+    return Z_B();
+  }
+
+  fun PickInst(): int {
+    if (sizeof(knownInsts) == 0) {
+      return choose(4);
+    }
+    return knownInsts[choose(sizeof(knownInsts))];
+  }
+
+  fun RandDataReq(): tReq {
+    var k: int;
+    var z: int;
+    z = PickZone();
+    k = choose(8);
+    if (k == 0 || k == 1) {
+      return ReqZ(O_PUT_VER, z);
+    } else if (k == 2 || k == 3) {
+      return ReqZ(O_DEL_OBJ, z);
+    } else if (k == 4 || k == 5) {
+      return ReqArg(O_UNLINK_INST, z, PickInst(), 0);
+    } else if (k == 6) {
+      if (!syncPaused) {
+        syncPaused = true;
+        return ReqZ(O_PAUSE_SYNC, z);
+      } else {
+        syncPaused = false;
+        return ReqZ(O_RESUME_SYNC, z);
+      }
+    } else {
+      if (syncPaused) {
+        syncPaused = false;
+        return ReqZ(O_RESUME_SYNC, z);
+      }
+      return ReqZ(O_WAIT_SYNC, z);
+    }
+  }
+
+  fun RandMetaIamReq(): tReq {
+    var k: int;
+    var z: int;
+    var id: int;
+    z = PickZone();
+    k = choose(11);
+    if (k == 0) {
+      id = 1 + choose(3);
+      return ReqArg(O_CREATE_OIDC, z, id, 100 + choose(3));
+    } else if (k == 1) {
+      id = 1 + choose(3);
+      return ReqArg(O_DELETE_OIDC, z, id, 0);
+    } else if (k == 2) {
+      // Role 1 is the persistent STS-authorized role; roles 2..3 undergo full lifecycle churn
+      id = 2 + choose(2);
+      return ReqArg(O_CREATE_ROLE, z, id, choose(4));
+    } else if (k == 3) {
+      id = 2 + choose(2);
+      return ReqArg(O_ATTACH_ROLE_POLICY, z, id, 0);
+    } else if (k == 4) {
+      id = 2 + choose(2);
+      return ReqArg(O_DETACH_ROLE_POLICY, z, id, 0);
+    } else if (k == 5) {
+      // DeleteRole on role 1 (seeded with hasPolicies=true) exercises 409 DeleteConflict
+      // forwarding (#71098) while never removing role 1; roles 2..3 delete freely.
+      id = 1 + choose(3);
+      return ReqArg(O_DELETE_ROLE, z, id, 0);
+    } else if (k == 6) {
+      if ($) {
+        return ReqOut(O_ASSUME_ROLE, z, 1, 1);
+      }
+      // Exercise AssumeRole on dynamic/missing roles 2..3 without overwriting slot 1
+      return ReqOut(O_ASSUME_ROLE, z, 2 + choose(2), 0);
+    } else if (k == 7) {
+      if (1 in slots && slots[1].valid) {
+        return ReqIn(O_STS_CREATE_BUCKET, z, 10 + choose(3), 1);
+      }
+      return ReqOut(O_ASSUME_ROLE, z, 1, 1);
+    } else if (k == 8) {
+      if (1 in slots && slots[1].valid) {
+        return ReqIn(O_STS_SPOOF_BUCKET, Z_A(), 20 + choose(2), 1);
+      }
+      return ReqArg(O_PUT_BAD_BUCKET_POLICY, z, 10 + choose(3), 0);
+    } else if (k == 9) {
+      return ReqArg(O_PUT_BAD_BUCKET_POLICY, z, 10 + choose(3), 0);
+    } else {
+      return RandDataReq();
+    }
+  }
+
+  fun RandReq(): tReq {
+    if (mode == 0) {
+      return RandDataReq();
+    }
+    if ($) {
+      return RandMetaIamReq();
+    }
+    return RandDataReq();
+  }
+
+  fun LaunchPhase() {
+    var nOps: int;
+    var i: int;
+    var r: tReq;
+    var input: tOut;
+    var hasSyncCtrl: bool;
+
+    nOps = 2 + choose(2); // 2..3 concurrent ops per chaos phase
+    hasSyncCtrl = false;
+    i = 0;
+    while (i < nOps) {
+      r = RandReq();
+      // Emit at most one sync-control op (O_PAUSE_SYNC / O_RESUME_SYNC / O_WAIT_SYNC)
+      // per phase so MsChaosDriver.syncPaused stays synchronized with Store.syncPaused
+      // and O_WAIT_SYNC can never deadlock behind a concurrent O_PAUSE_SYNC.
+      if (r.op == O_PAUSE_SYNC || r.op == O_RESUME_SYNC || r.op == O_WAIT_SYNC) {
+        if (hasSyncCtrl) {
+          // Undo any speculative flip done by RandDataReq()
+          if (r.op == O_PAUSE_SYNC) {
+            syncPaused = false;
+          } else if (r.op == O_RESUME_SYNC) {
+            syncPaused = true;
+          }
+          r = ReqZ(O_PUT_VER, PickZone());
+        } else {
+          hasSyncCtrl = true;
+        }
+      }
+      input = default(tOut);
+      if (InSlot(r) in slots) {
+        input = slots[InSlot(r)];
+      }
+      outSlot[nextRid] = OutSlot(r);
+      announce eLaunch, (rid = nextRid, req = r, input = input);
+      new Rgw((cfg = cfg, store = store, driver = this, rid = nextRid, req = r, input = input));
+      nextRid = nextRid + 1;
+      outstanding = outstanding + 1;
+      i = i + 1;
+    }
+  }
+
+  start state Run {
+    entry (p: (cfg: tCfg, init: tInit, mode: int, phases: int)) {
+      cfg = p.cfg;
+      mode = p.mode;
+      phasesLeft = p.phases;
+      outstanding = 0;
+      nextRid = FirstRid();
+      syncPaused = false;
+
+      if (p.init.initVersions == 1) {
+        knownInsts += (sizeof(knownInsts), 0);
+      } else if (p.init.initVersions == 3) {
+        knownInsts += (sizeof(knownInsts), 1);
+        knownInsts += (sizeof(knownInsts), 2);
+        knownInsts += (sizeof(knownInsts), 3);
+      }
+
+      store = new Store((cfg = cfg, init = p.init));
+      phasesLeft = phasesLeft - 1;
+      LaunchPhase();
+    }
+
+    on eDone do (d: (rid: int, crashed: bool, out: tOut)) {
+      if (!d.crashed) {
+        if (outSlot[d.rid] != 0 && d.out.valid) {
+          slots[outSlot[d.rid]] = d.out;
+        }
+        if (d.out.valid && d.out.inst >= 0 && !(d.out.inst in knownInsts)) {
+          knownInsts += (sizeof(knownInsts), d.out.inst);
+        }
+      }
+      outstanding = outstanding - 1;
+      if (outstanding == 0) {
+        if (phasesLeft > 0) {
+          phasesLeft = phasesLeft - 1;
+          LaunchPhase();
+        } else {
+          send store, eQuiesce, this;
+        }
+      }
+    }
+
+    ignore eQuiesced;
+  }
+}
+
+machine TestMsChaosDataSync {
+  start state S {
+    entry {
+      var c: tCfg;
+      var init: tInit;
+      c = DefaultCfg();
+      if ($) {
+        if ($) {
+          init = InitThreeVers();
+        } else {
+          init = InitEmptyVer();
+        }
+      } else {
+        init = InitSuspendedNull();
+        if ($) {
+          init.initVersions = 0;
+        }
+      }
+      new MsChaosDriver((cfg = c, init = init, mode = 0, phases = 4));
+    }
+  }
+}
+
+machine TestMsChaosMetaIam {
+  start state S {
+    entry {
+      var c: tCfg;
+      var init: tInit;
+      c = DefaultCfg();
+      // Role 1 is seeded with hasPolicies=true & allowsCreateBucket=true so DeleteRole(1)
+      // tests 409 DeleteConflict forwarding while role 1 stays live for STS CreateBucket.
+      init = InitAllCluster(true, $);
+      if ($) {
+        init.verStatus = VS_SUSPENDED;
+        init.initVersions = 1;
+      }
+      new MsChaosDriver((cfg = c, init = init, mode = 1, phases = 4));
     }
   }
 }

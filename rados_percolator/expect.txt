@@ -28,3 +28,6 @@ tcPercFixedRestartStaleReader   holds
 tcPercFixedAbaFailoverStaleRam  holds
 tcPercFixedEnoentReadBypass     holds
 tcPercFixedPartialAsyncFallback holds
+# Unscripted P chaos suites (AllFixed sound protocol)
+tcPercChaosMultiTxn             holds
+tcPercChaosFailover             holds

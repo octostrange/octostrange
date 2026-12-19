@@ -20,3 +20,7 @@ tcRbmInplaceTearFix                holds
 tcRbmAllFixedStress                holds
 tcRbmT_75598_Post                  violated Secondary segmented device out of space
 tcRbmT_75598_Fix                   holds
+tcRbmPostRollTailMain              violated Post-powerloss
+tcRbmPostRollTailFix               holds
+tcRbmChaosPowerloss                holds
+tcRbmChaosInplaceDelta             holds

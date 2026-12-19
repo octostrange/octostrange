@@ -49,6 +49,7 @@ machine Store {
         nullDataExists = init.hasNull,
         nullIdTag = 100,
         nullDataObj = 1,
+        nullPayloadOrigin = 1,
         nullStorageClass = 0,
         isOlh = init.hasOlh,
         olhTag = 200,
@@ -60,6 +61,7 @@ machine Store {
       if (!init.hasNull) {
         olh.nullIdTag = 0;
         olh.nullDataObj = 0;
+        olh.nullPayloadOrigin = 0;
       }
       if (init.hasOlh && init.initDeleteMarker) {
         olh.olhTargetInst = -1;
@@ -216,8 +218,13 @@ machine Store {
       olh.nullDataExists = true;
       olh.nullIdTag = p.newIdTag;
       olh.nullDataObj = p.newDataObj;
+      olh.nullPayloadOrigin = p.sourceDataObj;
       olh.nullStorageClass = p.newStorageClass;
       nullIdxListed = true;
+      if (!olh.isOlh) {
+        RemoveBiInst(0);
+        biList += (0, (entryId = 0, inst = 0, isDm = false, isVer = false));
+      }
 
       // Stale OLH xattr writeback (PR #74758 bug when erase_olh_attrs() is missing)
       if (p.writeStaleOlhAll) {
@@ -246,8 +253,8 @@ machine Store {
         );
       }
 
-      if (p.op == O_SUSP_PUT) {
-        announce eSpecSuspPutCommitted, (rid = p.rid, dataObj = p.newDataObj);
+      if (p.op == O_SUSP_PUT || p.op == O_COND_SUSP_PUT || p.op == O_COPY_SELF_SUSP) {
+        announce eSpecSuspPutCommitted, (rid = p.rid, dataObj = p.sourceDataObj);
       }
 
       announce eSpecNullWritten, (
@@ -286,6 +293,7 @@ machine Store {
       olh.nullDataExists = false;
       olh.nullIdTag = 0;
       olh.nullDataObj = 0;
+      olh.nullPayloadOrigin = 0;
       olh.nullStorageClass = 0;
       nullIdxListed = false;
       RemoveBiNullObj();
@@ -441,6 +449,7 @@ machine Store {
         olh.nullDataExists = false;
         olh.nullIdTag = 0;
         olh.nullDataObj = 0;
+        olh.nullPayloadOrigin = 0;
         olh.nullStorageClass = 0;
         nullIdxListed = false;
         RemoveBiNullObj();

@@ -304,3 +304,86 @@ spec PgLeaseAdvances observes mMap, mPrimaryLeaseRu, mSettled {
     }
   }
 }
+
+// Replica read-lease safety: whenever an acting replica holds a live read
+// lease (readable_until > mnow, serving BALANCE_READS / LOCALIZE_READS via
+// PrimaryLogPG::check_laggy), its real-time readable_until must never exceed
+// its own real-time readable_until_ub in that interval (which is the upper
+// bound on any acting OSD's readable_until in this interval, PeeringState.h:1727).
+spec ReplicaLeaseSafety observes mReplicaLeaseUb, mReplicaLeaseRu {
+  var repRuubBySis: map[(osd: int, sis: int), int];
+
+  start state Watch {
+    on mReplicaLeaseUb do (u: (osd: int, sis: int, realRuub: int)) {
+      var k: (osd: int, sis: int);
+      k = (osd = u.osd, sis = u.sis);
+      if (!(k in repRuubBySis) || u.realRuub > repRuubBySis[k]) {
+        repRuubBySis[k] = u.realRuub;
+      }
+    }
+    on mReplicaLeaseRu do (r: (osd: int, sis: int, realRu: int, mnowReal: int)) {
+      var k: (osd: int, sis: int);
+      var rUb: int;
+      if (r.realRu > r.mnowReal) {
+        k = (osd = r.osd, sis = r.sis);
+        rUb = 0;
+        if (k in repRuubBySis) {
+          rUb = repRuubBySis[k];
+        }
+        assert r.realRu <= rUb,
+          format("replica read-lease safety violated in interval {0}: replica osd.{1} holds readable_until={2} (mnow={3}) > its own readable_until_ub={4} (real time)",
+                 r.sis, r.osd, r.realRu, r.mnowReal, rUb);
+      }
+    }
+  }
+}
+
+// Cross-interval read-lease safety: no newer PG interval may become writable
+// (clear PG_STATE_WAIT / activate without waiting) at realTime while any still-
+// live OSD remaining in an older interval still holds an unexpired read lease
+// (realRu > realTime).
+spec PriorLeaseSafety observes mActiveLease, mIntervalWritable, mOsdCrashed, mOsdLeftInterval {
+  var curSis: map[int, int];
+  var curRu: map[int, int];
+  var deadInc: map[int, int];
+
+  start state Watch {
+    on mOsdCrashed do (c: (osd: int, inc: int)) {
+      if (!(c.osd in deadInc) || c.inc > deadInc[c.osd]) {
+        deadInc[c.osd] = c.inc;
+      }
+      if (c.osd in curRu) {
+        curRu -= (c.osd);
+      }
+    }
+    on mOsdLeftInterval do (l: (osd: int, sis: int)) {
+      if (!(l.osd in curSis) || l.sis > curSis[l.osd]) {
+        curSis[l.osd] = l.sis;
+        curRu[l.osd] = 0;
+      }
+    }
+    on mActiveLease do (a: (osd: int, inc: int, sis: int, realRu: int)) {
+      if (a.osd in deadInc && a.inc <= deadInc[a.osd]) {
+        return;
+      }
+      if (!(a.osd in curSis) || a.sis > curSis[a.osd]) {
+        curSis[a.osd] = a.sis;
+        curRu[a.osd] = a.realRu;
+      } else if (a.sis == curSis[a.osd]) {
+        if (!(a.osd in curRu) || a.realRu > curRu[a.osd]) {
+          curRu[a.osd] = a.realRu;
+        }
+      }
+    }
+    on mIntervalWritable do (w: (osd: int, sis: int, realTime: int, acting: seq[int])) {
+      var o: int;
+      foreach (o in keys(curRu)) {
+        if (o != w.osd && o in curSis && curSis[o] < w.sis && curRu[o] > 0) {
+          assert w.realTime >= curRu[o],
+            format("cross-interval read-lease safety violated: interval {0} writable on osd.{1} at realTime={2} while live osd.{3} in prior interval {4} holds read lease until {5}",
+                   w.sis, w.osd, w.realTime, o, curSis[o], curRu[o]);
+        }
+      }
+    }
+  }
+}

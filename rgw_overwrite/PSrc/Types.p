@@ -112,6 +112,15 @@ type tCfg = (
                                      // o.assert_exists() and cls_rgw_guard_bucket_resharding
   biListUsesTypeOrder: bool,         // #74207 (PR #42404 -> fix #66623): rgw_bi_list_op compares markers with
                                      // bi_entry_gt (type order) instead of lexical order, looping on High plain
+  completeReplayChecksCond: bool,    // Chaos-discovered bug (rgw_op.cc:7949, 8145): CompleteMultipartUpload
+                                     // check_previously_completed() skips conditional If-Match/If-None-Match checks
+  recoverRemovesAllParts: bool,      // Chaos-discovered cross-PR bug (#74065 x #72103/#75026 x #72116):
+                                     // completion recovery must pass ALL upload parts (incl. committed) in
+                                     // MetaDelete remove_objs so skipped complete_remove_objs doesn't orphan mpIndex
+  partUpdateChecksMark: bool,        // Chaos-discovered bug (rgw_putobj_processor.cc:620-649, cls_rgw.cc:5121):
+                                     // UploadPart must guard on empty RGW_ATTR_MP_COMPLETION_TAG (rejecting
+                                     // already-completed/aborted uploads with 404 NoSuchUpload instead of
+                                     // leaking 409 BucketAlreadyExists after head overwrite + GC)
   lateCompleteRelinks: bool,   // a writer whose index completion finds its pending op gone
                                // runs a fresh index transaction for its key: prepare, read
                                // the head, complete from it

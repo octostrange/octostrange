@@ -60,6 +60,7 @@ fun CfgOnly(
     preserveTailOnOlhFail = false,
     cleanupRefusedInst = true,
     guardPureOlhEmptyTag = true,
+    guardPureOlhUncondWrite = true,
     copySelfGuardsSource = true,
     copySelfChecksResolvedObj = true,
     setOlhMisbindsNullVerid = false,
@@ -100,6 +101,7 @@ fun CfgBugScrub(
     preserveTailOnOlhFail = preserveTail,
     cleanupRefusedInst = cleanupRefused,
     guardPureOlhEmptyTag = guardPureOlh,
+    guardPureOlhUncondWrite = true,
     copySelfGuardsSource = true,
     copySelfChecksResolvedObj = copySelfResolved,
     setOlhMisbindsNullVerid = false,
@@ -738,6 +740,301 @@ machine TestOlhT_83208_Fix {
       sc += (0, One(Req(O_SUSP_PUT)));
       sc += (1, One(Req(O_VER_PUT)));
       sc += (2, One(Req(O_LIST_VERSIONS_PAGED)));
+      new Driver((cfg = c, init = InitPureOlhSuspV1(), script = sc));
+    }
+  }
+}
+
+// ============================================================================
+// Unscripted Nondeterministic P Chaos Drivers (choose(...))
+// ============================================================================
+machine OlhChaosDriver {
+  var cfg: tCfg;
+  var suspended: bool;
+  var store: machine;
+  var phasesLeft: int;
+  var outstanding: int;
+  var nextRid: int;
+  var listedDone: bool;
+  var dmInst: int;
+  var ridOp: map[int, tOp];
+  var everHadSuspPut: bool;
+  var phaseAllowsDelNull: bool;
+
+  fun RandInit(isSusp: bool): tInit {
+    var k: int;
+    if (!isSusp) {
+      k = choose(5);
+      if (k == 0) {
+        return InitEmptyVer();
+      } else if (k == 1) {
+        return InitNoncurrentNull();
+      } else if (k == 2) {
+        return InitCurrentNullOlh();
+      } else if (k == 3) {
+        return InitPureOlhV1();
+      } else {
+        return (
+          hasNull = true,
+          hasOlh = true,
+          nullIsCurrent = false,
+          suspended = false,
+          initDeleteMarker = false,
+          initPendingNullDel = true
+        );
+      }
+    }
+    k = choose(7);
+    if (k == 0) {
+      return InitSuspendedNull();
+    } else if (k == 1) {
+      return InitPureOlhSuspDm();
+    } else if (k == 2) {
+      return InitSuspPendingNullDel();
+    } else if (k == 3) {
+      return InitPureOlhSuspV1();
+    } else if (k == 4) {
+      return (
+        hasNull = true,
+        hasOlh = true,
+        nullIsCurrent = true,
+        suspended = true,
+        initDeleteMarker = false,
+        initPendingNullDel = false
+      );
+    } else if (k == 5) {
+      return (
+        hasNull = true,
+        hasOlh = true,
+        nullIsCurrent = false,
+        suspended = true,
+        initDeleteMarker = false,
+        initPendingNullDel = true
+      );
+    } else {
+      return (
+        hasNull = false,
+        hasOlh = false,
+        nullIsCurrent = false,
+        suspended = true,
+        initDeleteMarker = false,
+        initPendingNullDel = false
+      );
+    }
+  }
+
+  fun RandOp(): tOp {
+    var k: int;
+    if (!suspended) {
+      k = choose(14);
+      if (k == 0) { return O_VER_PUT; }
+      else if (k == 1) { return O_VER_DEL; }
+      else if (k == 2) { return O_DEL_NULL; }
+      else if (k == 3) { return O_COPY_NULL_TO_VER; }
+      else if (k == 4) { return O_COND_VER_PUT; }
+      else if (k == 5) { return O_TRANSITION_NULL; }
+      else if (k == 6) { return O_CLOUD_TIER_NULL; }
+      else if (k == 7) { return O_RESTORE_NULL; }
+      else if (k == 8) { return O_EXPIRY_NULL; }
+      else if (k == 9) { return O_REWRITE_NULL; }
+      else if (k == 10) { return O_OLH_LOG_DEL_NULL; }
+      else if (k == 11) { return O_RELINK_NULL; }
+      else if (k == 12) { return O_OLH_CANCEL_ROLLBACK; }
+      else {
+        if (dmInst > 0 && $) {
+          return O_GET_VERSION_DM;
+        }
+        return O_RESTORE_NONCURR_FAIL;
+      }
+    }
+    if (phaseAllowsDelNull) {
+      k = choose(10);
+      if (k == 0) { return O_DEL_NULL; }
+      else if (k == 1) { return O_VER_DEL; }
+      else if (k == 2) { return O_COPY_SUSP_TO_UNVER; }
+      else if (k == 3) { return O_TRANSITION_NULL; }
+      else if (k == 4) { return O_CLOUD_TIER_NULL; }
+      else if (k == 5) { return O_RESTORE_NULL; }
+      else if (k == 6) { return O_EXPIRY_NULL; }
+      else if (k == 7) { return O_REWRITE_NULL; }
+      else if (k == 8) { return O_OLH_LOG_DEL_NULL; }
+      else {
+        if ($) {
+          return O_RELINK_NULL;
+        }
+        return O_OLH_CANCEL_ROLLBACK;
+      }
+    }
+    k = choose(12);
+    if (k == 0) { everHadSuspPut = true; return O_SUSP_PUT; }
+    else if (k == 1) { return O_VER_DEL; }
+    else if (k == 2) { everHadSuspPut = true; return O_COPY_SELF_SUSP; }
+    else if (k == 3) { return O_COPY_SUSP_TO_UNVER; }
+    else if (k == 4) { everHadSuspPut = true; return O_COND_SUSP_PUT; }
+    else if (k == 5) { return O_TRANSITION_NULL; }
+    else if (k == 6) { return O_CLOUD_TIER_NULL; }
+    else if (k == 7) { return O_RESTORE_NULL; }
+    else if (k == 8) { return O_EXPIRY_NULL; }
+    else if (k == 9) { return O_REWRITE_NULL; }
+    else if (k == 10) { return O_OLH_LOG_DEL_NULL; }
+    else {
+      if ($) {
+        return O_RELINK_NULL;
+      }
+      return O_OLH_CANCEL_ROLLBACK;
+    }
+  }
+
+  fun SpawnOne(op: tOp, inp: tOut) {
+    var r: tReq;
+    r = Req(op);
+    ridOp[nextRid] = op;
+    announce eLaunch, (rid = nextRid, req = r, input = inp);
+    new Rgw((cfg = cfg, store = store, driver = this, rid = nextRid, req = r, input = inp));
+    nextRid = nextRid + 1;
+    outstanding = outstanding + 1;
+  }
+
+  fun LaunchNextPhase() {
+    var nOps: int;
+    var i: int;
+    var op: tOp;
+    var inp: tOut;
+
+    if (phasesLeft > 0) {
+      phasesLeft = phasesLeft - 1;
+      phaseAllowsDelNull = suspended && !everHadSuspPut && $;
+      nOps = 2 + choose(2); // 2..3 concurrent ops per phase
+      i = 0;
+      while (i < nOps) {
+        op = RandOp();
+        inp = default(tOut);
+        if (op == O_GET_VERSION_DM) {
+          inp = (inst = dmInst, rc = OK);
+        }
+        SpawnOne(op, inp);
+        i = i + 1;
+      }
+      return;
+    }
+
+    if (!listedDone) {
+      listedDone = true;
+      if ($) {
+        SpawnOne(O_LC_LIST_VERSIONS_PAGED, default(tOut));
+      } else {
+        SpawnOne(O_LIST_VERSIONS_PAGED, default(tOut));
+      }
+      return;
+    }
+
+    send store, eQuiesce, this;
+  }
+
+  start state Run {
+    entry (p: (cfg: tCfg, suspended: bool)) {
+      var init: tInit;
+      cfg = p.cfg;
+      suspended = p.suspended;
+      nextRid = FirstRid();
+      phasesLeft = 3 + choose(3); // 3..5 concurrent chaos phases
+      listedDone = false;
+      dmInst = 0;
+      init = RandInit(suspended);
+      if (init.hasOlh && init.initDeleteMarker && !suspended) {
+        dmInst = 2;
+      }
+      store = new Store((cfg = cfg, init = init));
+      LaunchNextPhase();
+    }
+
+    on eDone do (d: (rid: int, crashed: bool, out: tOut)) {
+      if (!d.crashed && d.rid in ridOp) {
+        if (ridOp[d.rid] == O_VER_DEL && !suspended && d.out.rc == OK && d.out.inst > 0) {
+          dmInst = d.out.inst;
+        }
+      }
+      outstanding = outstanding - 1;
+      if (outstanding == 0) {
+        LaunchNextPhase();
+      }
+    }
+
+    ignore eQuiesced;
+  }
+}
+
+machine TestOlhChaosVersioned {
+  start state S {
+    entry {
+      var c: tCfg;
+      c = FixedAllCfg();
+      c.olhLinkMayFail = $;
+      new OlhChaosDriver((cfg = c, suspended = false));
+    }
+  }
+}
+
+machine TestOlhChaosSuspended {
+  start state S {
+    entry {
+      var c: tCfg;
+      c = FixedAllCfg();
+      new OlhChaosDriver((cfg = c, suspended = true));
+    }
+  }
+}
+
+// --- Chaos-discovered upstream bug: unguarded unconditional writes over pure OLH head ---
+// (src/rgw/driver/rados/rgw_rados.cc:3499-3501, 8048-8061, 6803-6810)
+
+machine TestOlhPureOlhUncondPutMain {
+  start state S {
+    entry {
+      var sc: seq[seq[tReq]];
+      var c: tCfg;
+      c = FixedAllCfg();
+      c.guardPureOlhUncondWrite = false;
+      sc += (0, Two(Req(O_SUSP_PUT), Req(O_SUSP_PUT)));
+      new Driver((cfg = c, init = InitPureOlhSuspV1(), script = sc));
+    }
+  }
+}
+
+machine TestOlhPureOlhUncondPutFix {
+  start state S {
+    entry {
+      var sc: seq[seq[tReq]];
+      var c: tCfg;
+      c = FixedAllCfg();
+      c.guardPureOlhUncondWrite = true;
+      sc += (0, Two(Req(O_SUSP_PUT), Req(O_SUSP_PUT)));
+      new Driver((cfg = c, init = InitPureOlhSuspV1(), script = sc));
+    }
+  }
+}
+
+machine TestOlhPureOlhCopySelfMain {
+  start state S {
+    entry {
+      var sc: seq[seq[tReq]];
+      var c: tCfg;
+      c = FixedAllCfg();
+      c.guardPureOlhUncondWrite = false;
+      sc += (0, Two(Req(O_COPY_SELF_SUSP), Req(O_COPY_SELF_SUSP)));
+      new Driver((cfg = c, init = InitPureOlhSuspV1(), script = sc));
+    }
+  }
+}
+
+machine TestOlhPureOlhCopySelfFix {
+  start state S {
+    entry {
+      var sc: seq[seq[tReq]];
+      var c: tCfg;
+      c = FixedAllCfg();
+      c.guardPureOlhUncondWrite = true;
+      sc += (0, Two(Req(O_COPY_SELF_SUSP), Req(O_COPY_SELF_SUSP)));
       new Driver((cfg = c, init = InitPureOlhSuspV1(), script = sc));
     }
   }

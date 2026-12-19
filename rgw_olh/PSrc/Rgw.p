@@ -266,6 +266,8 @@ machine Rgw {
     var wrc: (rc: tRc, headWritten: bool);
     var orc: (rc: tRc, olhVer: int);
     var emptyPending: set[int];
+    var useGuard: bool;
+    var useGuardTag: int;
 
     dataObj = 200 + rid;
     WriteData(dataObj);
@@ -273,14 +275,22 @@ machine Rgw {
     // First read current head under CTX_EMPTY (atomic overwrite)
     st = ReadOlhCached(0);
 
-    // Write null head (guarded by ID tag if null version existed; note if pure OLH
-    // exists with no null data, guard is false because state->obj_tag is empty!)
+    // Write null head (guarded by ID tag if null version existed; on main, if pure OLH
+    // exists with no null data, guard is false because state->obj_tag is empty and
+    // manifest is null -> unguarded overwrite leaks concurrent writer's tail!)
+    useGuard = st.nullDataExists;
+    useGuardTag = st.nullIdTag;
+    if (cfg.guardPureOlhUncondWrite && st.present && !st.nullDataExists) {
+      useGuard = true;
+      useGuardTag = 0;
+    }
+
     send store, eWriteNullHead, (
       reply = this,
       rid = rid,
       op = req.op,
-      guarded = st.nullDataExists,
-      guardIdTag = st.nullIdTag,
+      guarded = useGuard,
+      guardIdTag = useGuardTag,
       exclCreate = !st.present,
       newIdTag = 500 + rid,
       newDataObj = dataObj,
@@ -305,19 +315,25 @@ machine Rgw {
       return;
     }
 
-    // Link null version as current in OLH
-    send store, eSetOlh, (
-      reply = this,
-      rid = rid,
-      targetInst = 0,
-      isDeleteMarker = false,
-      mayFail = false,
-      condNoCurrent = false
-    );
-    receive {
-      case eSetOlhRc: (r: (rc: tRc, olhVer: int)) { orc = r; }
+    // Link null version as current in OLH (rgw_rados.cc:3643, 3718: in a
+    // versioning-suspended bucket, versioned_op = (versioning_enabled() || is_olh || ...),
+    // so set_olh() is only called if the key already has OLH xattrs!)
+    if (st.isOlh) {
+      send store, eSetOlh, (
+        reply = this,
+        rid = rid,
+        targetInst = 0,
+        isDeleteMarker = false,
+        mayFail = false,
+        condNoCurrent = false
+      );
+      receive {
+        case eSetOlhRc: (r: (rc: tRc, olhVer: int)) { orc = r; }
+      }
+      Finish(orc.rc, 0);
+      return;
     }
-    Finish(orc.rc, 0);
+    Finish(OK, 0);
   }
 
   // Background head rewriter for the null version:
@@ -374,7 +390,7 @@ machine Rgw {
       exclCreate = !writeSt.present,
       newIdTag = 600 + rid,
       newDataObj = newDataObj,
-      sourceDataObj = readSt.nullDataObj,
+      sourceDataObj = readSt.nullPayloadOrigin,
       newStorageClass = newSc,
       writeStaleOlhAll = readSt.isOlh && !eraseOlh,
       writeStaleOlhTag = writeSt.isOlh && !cfg.skipOlhTagOnReset,
@@ -576,22 +592,24 @@ machine Rgw {
       return;
     }
 
-    send store, eSetOlh, (
-      reply = this,
-      rid = rid,
-      targetInst = 0,
-      isDeleteMarker = false,
-      mayFail = false,
-      condNoCurrent = true
-    );
-    receive {
-      case eSetOlhRc: (r: (rc: tRc, olhVer: int)) { orc = r; }
-    }
+    if (st.isOlh) {
+      send store, eSetOlh, (
+        reply = this,
+        rid = rid,
+        targetInst = 0,
+        isDeleteMarker = false,
+        mayFail = false,
+        condNoCurrent = true
+      );
+      receive {
+        case eSetOlhRc: (r: (rc: tRc, olhVer: int)) { orc = r; }
+      }
 
-    if (orc.rc != OK) {
-      DeleteData(dataObj);
-      Finish(orc.rc, 0);
-      return;
+      if (orc.rc != OK) {
+        DeleteData(dataObj);
+        Finish(orc.rc, 0);
+        return;
+      }
     }
 
     Finish(OK, 0);
@@ -608,6 +626,8 @@ machine Rgw {
     var wrc: (rc: tRc, headWritten: bool);
     var orc: (rc: tRc, olhVer: int);
     var emptyPending: set[int];
+    var useGuard: bool;
+    var useGuardTag: int;
 
     olhSt = ReadOlhCached(0);
     if (!HasCurrentVersion(olhSt)) {
@@ -719,16 +739,23 @@ machine Rgw {
       return;
     }
 
-    // Fixed path: copies v1 to null head key[""] with proper null-head guard and OLH link
+    // Fixed path: copies current version (v1 or null) to null head key[""] with proper null-head guard and OLH link
     dataObj = 800 + rid;
     WriteData(dataObj);
+
+    useGuard = olhSt.nullDataExists;
+    useGuardTag = olhSt.nullIdTag;
+    if (cfg.guardPureOlhUncondWrite && olhSt.present && !olhSt.nullDataExists) {
+      useGuard = true;
+      useGuardTag = 0;
+    }
 
     send store, eWriteNullHead, (
       reply = this,
       rid = rid,
       op = req.op,
-      guarded = olhSt.nullDataExists,
-      guardIdTag = olhSt.nullIdTag,
+      guarded = useGuard,
+      guardIdTag = useGuardTag,
       exclCreate = !olhSt.present,
       newIdTag = 900 + rid,
       newDataObj = dataObj,
@@ -753,18 +780,22 @@ machine Rgw {
       return;
     }
 
-    send store, eSetOlh, (
-      reply = this,
-      rid = rid,
-      targetInst = 0,
-      isDeleteMarker = false,
-      mayFail = false,
-      condNoCurrent = false
-    );
-    receive {
-      case eSetOlhRc: (r: (rc: tRc, olhVer: int)) { orc = r; }
+    if (olhSt.isOlh) {
+      send store, eSetOlh, (
+        reply = this,
+        rid = rid,
+        targetInst = 0,
+        isDeleteMarker = false,
+        mayFail = false,
+        condNoCurrent = false
+      );
+      receive {
+        case eSetOlhRc: (r: (rc: tRc, olhVer: int)) { orc = r; }
+      }
+      Finish(orc.rc, 0);
+      return;
     }
-    Finish(orc.rc, 0);
+    Finish(OK, 0);
   }
 
   // Async execute_olh_log_operations REMOVE_INSTANCE(null) (#72945)
@@ -1007,7 +1038,7 @@ machine Rgw {
     markerKind = MK_NONE;
     markerInst = 0;
     pages = 0;
-    maxPages = 8;
+    maxPages = 24;
     done = false;
 
     while (!done && pages < maxPages) {

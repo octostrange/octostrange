@@ -122,6 +122,13 @@ type tCfg = (
   // Merge uses bp (not ex->get_bptr()), never overwrites unjournaled unmodified blocks in-place
   fixInplaceSafeWrites: bool,
 
+  // Bug 9 (discovered via unscripted chaos): circular_bounded_journal.cc:121-132,280-327 +
+  // record_submitter.cc:319-349 + seastore_types.h:1008,3112,3157-3159
+  // Wait for first post-roll record at (seg, 0) to advance committed_to.segment_seq == seg before
+  // submitting (seg, off > 0), preventing is_record_segment_seq_invalid() from rejecting the first
+  // live record at min(dirty_tail, alloc_tail) == (seg, off > 0) when cursor.last_committed == NULL!
+  fixPostRollCommittedTo: bool,
+
   // Historical #75598 (0e0aa500 / fix PR #69153 dc2cf00e89):
   // make_transaction_manager() drops secondary SEGMENTED sms and instantiates RBMCleaner
   fixSecondarySegCleaner: bool,

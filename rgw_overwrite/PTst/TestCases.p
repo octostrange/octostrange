@@ -1320,3 +1320,47 @@ test tcT_74207_Post [main=TestT_74207_Post]:
 
 test tcT_74207_Fix [main=TestT_74207_Fix]:
   assert HeadIntact, NoOrphans, IndexMatchesHead, BucketStats, AllAnswered, BiListMonotonic in (union System, { TestT_74207_Fix });
+
+// Unscripted nondeterministic P chaos tests (choose(...))
+test tcChaosRgwCore [main=TestChaosRgwCore]:
+  assert HeadIntact, NoOrphans, IndexMatchesHead, BucketStats, AllAnswered, CompletionEtag,
+         CondSemantics, S3Answers, DelNotDroppedByTag,
+         MtimePreserved, PartReadSpec, BiListMonotonic
+  in { RgwChaosDriver, Store, Rgw, TestChaosRgwCore };
+
+test tcChaosRgwMpuReshard [main=TestChaosRgwMpuReshard]:
+  assert HeadIntact, NoOrphans, IndexMatchesHead, BucketStats, AllAnswered, CompletionEtag,
+         CondSemantics, S3Answers, DelNotDroppedByTag,
+         MtimePreserved, PartReadSpec, BiListMonotonic
+  in { RgwChaosDriver, Store, Rgw, TestChaosRgwMpuReshard };
+
+// Chaos-discovered upstream bug: CompleteMultipartUpload check_previously_completed()
+// bypasses If-Match / If-None-Match preconditions (rgw_op.cc:7949, 8145)
+test tcCondCompleteReplayMain [main=TestCondCompleteReplayMain]:
+  assert HeadIntact, NoOrphans, IndexMatchesHead, BucketStats, AllAnswered, CompletionEtag,
+         CondSemantics, S3Answers
+  in (union System, { TestCondCompleteReplayMain });
+
+test tcCondCompleteReplayFix [main=TestCondCompleteReplayFix]:
+  assert HeadIntact, NoOrphans, IndexMatchesHead, BucketStats, AllAnswered, CompletionEtag,
+         CondSemantics, S3Answers
+  in (union System, { TestCondCompleteReplayFix });
+
+// Chaos-discovered cross-PR bug (#74065 x #72103/#75026 x #72116):
+// completion recovery after #74065 skipped complete_remove_objs orphans mpIndex entries
+test tcRecoverMpIndexOrphanMain [main=TestRecoverMpIndexOrphanMain]:
+  assert HeadIntact, NoOrphans, IndexMatchesHead, BucketStats, AllAnswered, CompletionEtag
+  in (union System, { TestRecoverMpIndexOrphanMain });
+
+test tcRecoverMpIndexOrphanFix [main=TestRecoverMpIndexOrphanFix]:
+  assert HeadIntact, NoOrphans, IndexMatchesHead, BucketStats, AllAnswered, CompletionEtag
+  in (union System, { TestRecoverMpIndexOrphanFix });
+
+// Chaos-discovered upstream bug: UploadPart after crashed/failed Complete + Put + GC returns 409 BucketAlreadyExists
+test tcPartUpdateAfterCompleteMain [main=TestPartUpdateAfterCompleteMain]:
+  assert HeadIntact, NoOrphans, IndexMatchesHead, BucketStats, AllAnswered, S3Answers
+  in (union System, { TestPartUpdateAfterCompleteMain });
+
+test tcPartUpdateAfterCompleteFix [main=TestPartUpdateAfterCompleteFix]:
+  assert HeadIntact, NoOrphans, IndexMatchesHead, BucketStats, AllAnswered, S3Answers
+  in (union System, { TestPartUpdateAfterCompleteFix });

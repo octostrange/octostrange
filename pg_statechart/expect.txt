@@ -90,3 +90,15 @@ tcPgT_54932_WedgePost      violated hot state 'NoLease'
 tcPgT_54932_WedgeFix       holds
 tcPgLeaseStaleDeltaMain    violated read-lease safety violated
 tcPgLeaseStaleDeltaFix     holds
+# newly-discovered live main @ 270313dc217 read-lease bugs (found by unscripted chaos)
+tcPgLeaseSentPingMain       violated replica read-lease safety violated
+tcPgLeaseSentPingFix        holds
+tcPgLeasePruubClobberMain   violated cross-interval read-lease safety violated
+tcPgLeasePruubClobberFix    holds
+tcPgLeaseBootWaitMain       violated cross-interval read-lease safety violated
+tcPgLeaseBootWaitFix        holds
+tcPgLeaseEarlyClearMain     violated cross-interval read-lease safety violated
+tcPgLeaseEarlyClearFix      holds
+# unscripted choose(...) PG read-lease chaos
+tcPgLeaseChaosAllFixed      holds
+tcPgLeaseChaosMultiInterval holds

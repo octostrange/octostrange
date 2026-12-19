@@ -65,7 +65,9 @@ type tAsyncFiber = (
   omapGotEmptyKey: bool,
   omapGotCount: int,
   pushVersion: int,
-  pushVal: int
+  pushVal: int,
+  // Scrub chunk reserved log version (scrub_events.cc:165-190 + pg_scrubber.cc:1278-1304)
+  scrubTargetVer: int
 );
 
 fun EmptyObc(): tObc {
@@ -168,9 +170,69 @@ machine CrimsonCluster {
   var bfWriteLockOwner: int;
   var bfWriteWaiters: seq[int];
   var bfRecoverWaiting: bool;
+  var bfRecoverWaitingOid: int;
   var bfRecoverHoldingReadLock: bool;
   var bfRecoverObjRunning: map[int, bool];
   var bfProjectedPresent: seq[bool];    // PG::projected_log
+
+  // PGScrubber state (per shard 0=primary, 1=replica)
+  // @ceph-anchor src/crimson/osd/scrub/pg_scrubber.cc:150-163,190-230,1278-1304
+  // @ceph-anchor src/crimson/osd/osd_operations/scrub_events.cc:141-237,467-589
+  var scrubberPending0: map[int, bool];
+  var scrubberPending1: map[int, bool];
+  var scrubberDurable: seq[int];
+  var lastObjLogVer: seq[int]; // per shard*3 + oid
+
+  fun ScrubberOnSubmitted(shard: int, v: int) {
+    if (v <= 0) {
+      return;
+    }
+    if (shard == 0) {
+      scrubberPending0[v] = true;
+    } else {
+      scrubberPending1[v] = true;
+    }
+  }
+
+  fun ScrubberOnLogUpdate(shard: int, v: int) {
+    if (shard == 0 && (v in scrubberPending0)) {
+      scrubberPending0 -= (v);
+    }
+    if (shard == 1 && (v in scrubberPending1)) {
+      scrubberPending1 -= (v);
+    }
+    if (v > scrubberDurable[shard]) {
+      scrubberDurable[shard] = v;
+    }
+    if (lastComplete[shard] > scrubberDurable[shard]) {
+      scrubberDurable[shard] = lastComplete[shard];
+    }
+  }
+
+  fun ScrubberAwaitUpdateReady(shard: int, targetVer: int): bool {
+    var ks: seq[int];
+    var i: int;
+    // @ceph-anchor src/crimson/osd/scrub/pg_scrubber.cc:1293-1301
+    if (lastComplete[shard] > scrubberDurable[shard]) {
+      scrubberDurable[shard] = lastComplete[shard];
+    }
+    if (targetVer > scrubberDurable[shard]) {
+      return false;
+    }
+    if (shard == 0) {
+      ks = keys(scrubberPending0);
+    } else {
+      ks = keys(scrubberPending1);
+    }
+    i = 0;
+    while (i < sizeof(ks)) {
+      if (ks[i] <= targetVer) {
+        return false;
+      }
+      i = i + 1;
+    }
+    return true;
+  }
 
   fun PgShouldSendOp(oid: int): bool {
     // @ceph-anchor src/crimson/osd/pg.cc:should_send_op
@@ -274,6 +336,9 @@ machine CrimsonCluster {
   fun BackfillReleaseWriteLock() {
     var nextFid: int;
     bfWriteLockOwner = -1;
+    if (bfRecoverHoldingReadLock || obc[Idx(0, 0)].readers > 0) {
+      return;
+    }
     if (sizeof(bfWriteWaiters) > 0) {
       nextFid = bfWriteWaiters[0];
       bfWriteWaiters -= (0);
@@ -283,7 +348,7 @@ machine CrimsonCluster {
     }
     if (bfRecoverWaiting) {
       bfRecoverWaiting = false;
-      send this, eBackfillRecoverObj, 0;
+      send this, eBackfillRecoverObj, bfRecoverWaitingOid;
     }
   }
 
@@ -467,7 +532,7 @@ machine CrimsonCluster {
     var replyLcod: int;
     var retVer: int;
 
-    if (op.applyData) {
+    if (op.applyData && !op.isErrorLog) {
       dIdx = Idx(op.shard, op.oid);
       if (op.isDelete) {
         diskObj[dIdx] = (present = false, version = op.atVersion, val = 0, omapEmptyKey = false, omapKeyCount = 0);
@@ -487,6 +552,10 @@ machine CrimsonCluster {
     }
 
     if (op.isReplicaRepop) {
+      // @ceph-anchor src/crimson/osd/pg.cc:1561-1563 (interruptible continuation)
+      if (op.epoch >= lastPeeringReset) {
+        ScrubberOnLogUpdate(op.shard, op.atVersion);
+      }
       if (replicaRepopInFlight[op.oid] > 0) {
         replicaRepopInFlight[op.oid] = replicaRepopInFlight[op.oid] - 1;
       }
@@ -573,6 +642,10 @@ machine CrimsonCluster {
 
     // Primary local commit of a ReplicatedBackend write
     if (op.shard == 0 && (op.tid in pendingTrans)) {
+      // @ceph-anchor src/crimson/osd/replicated_backend.cc:234 (interruptible continuation)
+      if (op.epoch >= lastPeeringReset) {
+        ScrubberOnLogUpdate(0, op.atVersion);
+      }
       p = pendingTrans[op.tid];
       p.pending = p.pending - 1;
       if (p.pending == 0) {
@@ -622,17 +695,39 @@ machine CrimsonCluster {
       return;
     }
 
+    // @ceph-anchor src/crimson/osd/pg_interval_interrupt_condition.h:53-57:
+    // Non-requeued interruptible operations abort cleanly on interval change!
+    if (f.epochStarted < lastPeeringReset) {
+      send f.reply, eOsdOpDone, (opId = f.opId, ok = false, rval = 0, version = 0, val = 0, outCount = 0);
+      fibers -= (fid);
+      return;
+    }
+
     // -------------------------------------------------------------------------
     // 1. OSD_OP_BALANCE_READ on Replica (OSD BUG-2 — CONFIRMED LIVE: permanent stale OBC + -EILSEQ)
-    // @ceph-anchor client_request.cc:261-290,458,490 + pg.cc:1545-1567,1623,1642
+    // @ceph-anchor client_request.cc:261-290,458,483-504 + pg.cc:1545-1567,1623,1642
     // -------------------------------------------------------------------------
     if (f.kind == OSD_OP_BALANCE_READ) {
       idx = Idx(1, f.oid);
       if (f.step == 0) {
+        // Objecter never directs BALANCE_READS to a non-acting backfill target (PrimaryLogPG.cc:2222)
+        if (hasBackfillState) {
+          send f.reply, eOsdOpDone, (opId = f.opId, ok = true, rval = -11, version = 0, val = 0, outCount = 0);
+          fibers -= (fid);
+          return;
+        }
         // Step 0 (in CommonPGPipeline::get_obc): check can_serve_read(oid)
         if (cfg.fixReplicaReadObcRace &&
-            (replicaRepopInFlight[f.oid] > 0 || diskObj[idx].version > pgCommittedTo[1])) {
-          // FIX-2: Wait until in-flight replica repop finishes and pg_committed_to covers disk version
+            (replicaRepopInFlight[f.oid] > 0 || diskObj[idx].version > pgCommittedTo[1] || missing[idx] || obc[idx].excl)) {
+          // @ceph-anchor src/crimson/osd/osd_operations/client_request.cc:260-275
+          // Wait briefly for in-flight repop/PCT or bounce -EAGAIN to primary
+          f.chunkNum = f.chunkNum + 1;
+          if (f.chunkNum > 4) {
+            send f.reply, eOsdOpDone, (opId = f.opId, ok = true, rval = -11, version = 0, val = 0, outCount = 0);
+            fibers -= (fid);
+            return;
+          }
+          fibers[fid] = f;
           send this, eAsyncResume, fid;
           return;
         }
@@ -643,9 +738,17 @@ machine CrimsonCluster {
         return;
       }
       if (f.step == 1) {
-        // Step 1 (load_and_lock on replica): loads OBC from disk if not cached!
+        // Step 1 (load_and_lock on replica): loads OBC from disk if not cached & acquires RWREAD!
         if (cfg.fixReplicaReadObcRace &&
-            (replicaRepopInFlight[f.oid] > 0 || diskObj[idx].version > pgCommittedTo[1])) {
+            (hasBackfillState || replicaRepopInFlight[f.oid] > 0 || diskObj[idx].version > pgCommittedTo[1] ||
+             missing[idx] || obc[idx].excl || obc[idx].writers > 0)) {
+          f.chunkNum = f.chunkNum + 1;
+          if (f.chunkNum > 4) {
+            send f.reply, eOsdOpDone, (opId = f.opId, ok = true, rval = -11, version = 0, val = 0, outCount = 0);
+            fibers -= (fid);
+            return;
+          }
+          fibers[fid] = f;
           send this, eAsyncResume, fid;
           return;
         }
@@ -658,8 +761,12 @@ machine CrimsonCluster {
           o.version = d.version;
           o.val = d.val;
           o.present = d.present;
-          obc[idx] = o;
         }
+        if (cfg.fixReplicaReadObcRace) {
+          // @ceph-anchor client_request.cc:483-504: hold RWREAD on obc across _read
+          o.readers = o.readers + 1;
+        }
+        obc[idx] = o;
         f.snapObcVer = o.version;
         f.snapObcVal = o.val;
         // Yield before _read from disk
@@ -671,22 +778,36 @@ machine CrimsonCluster {
       if (f.step == 2) {
         // Step 2: _read from disk and compare against cached OBC metadata
         if (cfg.fixReplicaReadObcRace &&
-            (replicaRepopInFlight[f.oid] > 0 || diskObj[idx].version > pgCommittedTo[1])) {
-          // FIX-2: Re-load under OBC lock / serialized against repop so no torn read occurs
+            (hasBackfillState || replicaRepopInFlight[f.oid] > 0 || diskObj[idx].version > pgCommittedTo[1] || missing[idx])) {
+          // FIX-2: Re-load under OBC lock / serialized against repop or bounce -EAGAIN
+          f.chunkNum = f.chunkNum + 1;
+          if (f.chunkNum > 4) {
+            o = obc[idx];
+            if (o.readers > 0) {
+              o.readers = o.readers - 1;
+              obc[idx] = o;
+            }
+            send f.reply, eOsdOpDone, (opId = f.opId, ok = true, rval = -11, version = 0, val = 0, outCount = 0);
+            fibers -= (fid);
+            return;
+          }
+          fibers[fid] = f;
           send this, eAsyncResume, fid;
           return;
         }
         d = diskObj[idx];
         o = obc[idx];
-        if (cfg.fixReplicaReadObcRace && !o.inCache) {
-          // Reload fresh OBC after repop cleared it
-          o.inCache = true;
-          o.loadingStarted = true;
-          o.fullyLoaded = true;
-          o.version = d.version;
-          o.val = d.val;
-          o.present = d.present;
-          obc[idx] = o;
+        if (cfg.fixReplicaReadObcRace) {
+          // Reload fresh OBC after repop cleared it (all serialized readers see post-repop OBC)
+          if (!o.inCache) {
+            o.inCache = true;
+            o.loadingStarted = true;
+            o.fullyLoaded = true;
+            o.version = d.version;
+            o.val = d.val;
+            o.present = d.present;
+            obc[idx] = o;
+          }
           f.snapObcVer = o.version;
           f.snapObcVal = o.val;
         }
@@ -707,6 +828,10 @@ machine CrimsonCluster {
           announce eOsdSpecObcStale,
             format("Replica read observed uncommitted write on oid {0}: disk.ver={1} > pg_committed_to={2}",
                    f.oid, d.version, pgCommittedTo[1]);
+        }
+        if (cfg.fixReplicaReadObcRace && o.readers > 0) {
+          o.readers = o.readers - 1;
+          obc[idx] = o;
         }
         send f.reply, eOsdOpDone, (
           opId = f.opId, ok = true, rval = 0, version = f.snapObcVer, val = d.val, outCount = 1
@@ -829,6 +954,10 @@ machine CrimsonCluster {
         o.readers = o.readers - 1;
         obc[hIdx] = ho;
         obc[cIdx] = o;
+        if (ho.readers == 0 && bfWriteLockOwner == -1 && !bfRecoverHoldingReadLock &&
+            (sizeof(bfWriteWaiters) > 0 || bfRecoverWaiting)) {
+          BackfillReleaseWriteLock();
+        }
         send f.reply, eOsdOpDone, (opId = f.opId, ok = true, rval = 0, version = o.version, val = o.val, outCount = 1);
         fibers -= (fid);
         return;
@@ -896,10 +1025,27 @@ machine CrimsonCluster {
     // 5. OSD_OP_RECOVERY_OMAP (OSD BUG-5: read_omap_for_push_op infinite loop & empty-key loss)
     // f.val == 0: 2 normal keys + empty key (triggers multi-chunk infinite loop!)
     // f.val == 1: ONLY empty key "" (single chunk -> isolates UPPER_BOUND empty-key loss!)
-    // @ceph-anchor src/crimson/osd/replicated_recovery_backend.cc:764-837
+    // @ceph-anchor src/crimson/osd/replicated_recovery_backend.cc:44-75,764-837
     // -------------------------------------------------------------------------
     if (f.kind == OSD_OP_RECOVERY_OMAP) {
-      d = diskObj[Idx(0, f.oid)];
+      idx = Idx(0, f.oid);
+      if (f.step == 0) {
+        // @ceph-anchor replicated_recovery_backend.cc:44-46 (with_obc<RWREAD> + !obs.exists abort)
+        if ((f.oid == 0 && bfWriteLockOwner != -1) || obc[idx].writers > 0 || obc[idx].excl) {
+          send this, eAsyncResume, fid;
+          return;
+        }
+        if (!diskObj[idx].present) {
+          send f.reply, eOsdOpDone, (opId = f.opId, ok = true, rval = 0, version = 0, val = 0, outCount = 0);
+          fibers -= (fid);
+          return;
+        }
+        o = obc[idx];
+        o.readers = o.readers + 1;
+        obc[idx] = o;
+        f.step = 1;
+      }
+      d = diskObj[idx];
       if (f.val == 1) {
         d.omapEmptyKey = true;
         d.omapKeyCount = 0;
@@ -909,6 +1055,15 @@ machine CrimsonCluster {
       if (f.chunkNum > 6) {
         announce eOsdSpecRecoveryViolation,
           "read_omap_for_push_op infinite loop: omap_recovered_to never updated on chunk STOP";
+        o = obc[idx];
+        if (o.readers > 0) {
+          o.readers = o.readers - 1;
+          obc[idx] = o;
+        }
+        if (f.oid == 0 && obc[idx].readers == 0 && bfWriteLockOwner == -1 && !bfRecoverHoldingReadLock &&
+            (sizeof(bfWriteWaiters) > 0 || bfRecoverWaiting)) {
+          BackfillReleaseWriteLock();
+        }
         send f.reply, eOsdOpDone, (opId = f.opId, ok = false, rval = 0, version = 0, val = 0, outCount = 0);
         fibers -= (fid);
         return;
@@ -965,6 +1120,15 @@ machine CrimsonCluster {
           format("read_omap_for_push_op lost OMAP keys: got={0}, expected={1}",
                  f.omapGotCount, d.omapKeyCount);
       }
+      o = obc[idx];
+      if (o.readers > 0) {
+        o.readers = o.readers - 1;
+        obc[idx] = o;
+      }
+      if (f.oid == 0 && obc[idx].readers == 0 && bfWriteLockOwner == -1 && !bfRecoverHoldingReadLock &&
+          (sizeof(bfWriteWaiters) > 0 || bfRecoverWaiting)) {
+        BackfillReleaseWriteLock();
+      }
       send f.reply, eOsdOpDone, (opId = f.opId, ok = true, rval = 0, version = 0, val = 0, outCount = f.omapGotCount);
       fibers -= (fid);
       return;
@@ -982,22 +1146,39 @@ machine CrimsonCluster {
     if (f.kind == OSD_OP_RECOVERY_PUSH) {
       idx = Idx(1, f.oid);
       if (f.step == 0) {
+        o = obc[idx];
+        if (cfg.fixUnloadedAndPushLockExcl) {
+          // Wait for any active RWREAD/RWWRITE/excl/repop BEFORE mutating obc or missing
+          if (o.readers > 0 || o.writers > 0 || o.excl || replicaRepopInFlight[f.oid] > 0) {
+            f.chunkNum = f.chunkNum + 1;
+            if (f.chunkNum > 8) {
+              send f.reply, eOsdOpDone, (opId = f.opId, ok = false, rval = 0, version = 0, val = 0, outCount = 0);
+              fibers -= (fid);
+              return;
+            }
+            fibers[fid] = f;
+            send this, eAsyncResume, fid;
+            return;
+          }
+          o.excl = true; // hold exclusive lock across multi-chunk push
+        }
+        // Refresh authoritative version from primary/replica (never regress disk version)
+        if (diskObj[Idx(0, f.oid)].version > f.pushVersion) {
+          f.pushVersion = diskObj[Idx(0, f.oid)].version;
+          f.pushVal = diskObj[Idx(0, f.oid)].val;
+        }
+        if (diskObj[idx].version > f.pushVersion) {
+          f.pushVersion = diskObj[idx].version;
+          f.pushVal = diskObj[idx].val;
+        }
         // Chunk 1: object is in local_missing until final chunk calls on_local_recover
         missing[idx] = true;
-        o = obc[idx];
         o.inCache = true;
         o.loadingStarted = true;
         o.fullyLoaded = true;
         o.version = f.pushVersion;
         o.val = f.pushVal;
         o.present = true;
-        if (cfg.fixUnloadedAndPushLockExcl) {
-          if (o.readers > 0 || o.writers > 0 || o.excl) {
-            send this, eAsyncResume, fid;
-            return;
-          }
-          o.excl = true; // hold exclusive lock across multi-chunk push
-        }
         obc[idx] = o;
         // Yield between Chunk 1 and Final Chunk (readers skip because missing[idx] == true!)
         f.step = 1;
@@ -1014,7 +1195,17 @@ machine CrimsonCluster {
             return;
           }
         }
-        // on_local_recover clears local_missing; release excl lock and finish
+        // @ceph-anchor replicated_recovery_backend.cc:1150-1187 (handle_push -> submit_push_data -> on_local_recover)
+        // Persist pushed object on disk before clearing local_missing & releasing excl lock
+        diskObj[idx] = (
+          present = true,
+          version = f.pushVersion,
+          val = f.pushVal,
+          omapEmptyKey = false,
+          omapKeyCount = 0
+        );
+        lastObjLogVer[idx] = f.pushVersion;
+        ScrubberOnLogUpdate(1, f.pushVersion);
         missing[idx] = false;
         o = obc[idx];
         o.excl = false;
@@ -1107,11 +1298,12 @@ machine CrimsonCluster {
     }
 
     // -------------------------------------------------------------------------
-    // 9. OSD_OP_BACKFILL_DELETE & OSD_OP_BACKFILL_RECREATE (#70501)
+    // 9. OSD_OP_BACKFILL_DELETE, OSD_OP_BACKFILL_RECREATE & active-backfill OSD_OP_CLONE_WRITE (#70501)
     // -------------------------------------------------------------------------
-    if (f.kind == OSD_OP_BACKFILL_DELETE || f.kind == OSD_OP_BACKFILL_RECREATE) {
+    if (f.kind == OSD_OP_BACKFILL_DELETE || f.kind == OSD_OP_BACKFILL_RECREATE || f.kind == OSD_OP_CLONE_WRITE) {
       if (f.step == 0) {
-        if (bfWriteLockOwner != -1 || bfRecoverHoldingReadLock) {
+        if (bfWriteLockOwner != -1 || bfRecoverHoldingReadLock ||
+            (f.oid == 0 && obc[Idx(0, 0)].readers > 0)) {
           bfWriteWaiters += (sizeof(bfWriteWaiters), fid);
           f.step = 1;
           fibers[fid] = f;
@@ -1132,15 +1324,25 @@ machine CrimsonCluster {
         lastUpdate[0] = atVer;
         lastComplete[0] = atVer;
         projectedLastUpdate = atVer;
+        lastObjLogVer[Idx(0, f.oid)] = atVer;
+        if (f.kind == OSD_OP_CLONE_WRITE) {
+          lastObjLogVer[Idx(0, 1)] = atVer;
+        }
+        ScrubberOnSubmitted(0, atVer);
+        if (f.reqId > 0) {
+          reqIdToVersion[f.reqId] = atVer;
+        }
 
-        sendOpToReplica = PgShouldSendOp(f.oid);
+        // @ceph-anchor replicated_backend.cc:172-173
+        sendOpToReplica = PgShouldSendOp(f.oid) &&
+                          !(f.kind == OSD_OP_CLONE_WRITE && bfPeerMissing[f.oid]);
         pendingTrans[tid] = (
           tid = tid,
           atVersion = atVer,
           pending = 2,
           oid = f.oid,
-          cloneOid = -1,
-          hasClone = false,
+          cloneOid = 1,
+          hasClone = (f.kind == OSD_OP_CLONE_WRITE),
           isDelete = (f.kind == OSD_OP_BACKFILL_DELETE),
           toPushDelete = (!sendOpToReplica && bfPeerMissing[f.oid] && (f.kind == OSD_OP_BACKFILL_DELETE)),
           ownerFiberId = fid,
@@ -1153,8 +1355,8 @@ machine CrimsonCluster {
           epoch = mapEpoch,
           tid = tid,
           oid = f.oid,
-          cloneOid = -1,
-          hasClone = false,
+          cloneOid = 1,
+          hasClone = (f.kind == OSD_OP_CLONE_WRITE),
           atVersion = atVer,
           val = f.val,
           sendOp = sendOpToReplica,
@@ -1166,12 +1368,129 @@ machine CrimsonCluster {
         cid = nextCommitId;
         SubmitStoreTxn((
           commitId = cid, shard = 0, epoch = mapEpoch, tid = tid,
-          oid = f.oid, cloneOid = -1, hasClone = false,
+          oid = f.oid, cloneOid = 1, hasClone = (f.kind == OSD_OP_CLONE_WRITE),
           atVersion = atVer, val = f.val, applyData = true,
           isDelete = (f.kind == OSD_OP_BACKFILL_DELETE), isReplicaRepop = false,
           isErrorLog = false, lcodAtSubmit = lastComplete[0]
         ));
 
+        fibers -= (fid);
+        return;
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. OSD_OP_SCRUB_CHUNK (ScrubReserveRange + PGScrubber::await_update + ScrubScan)
+    // @ceph-anchor src/crimson/osd/osd_operations/scrub_events.cc:141-237
+    // @ceph-anchor src/crimson/osd/scrub/pg_scrubber.cc:150-163,190-230,1278-1304
+    // @ceph-anchor src/crimson/osd/pg.cc:597-603 (scrub only runs when active+clean)
+    // -------------------------------------------------------------------------
+    if (f.kind == OSD_OP_SCRUB_CHUNK) {
+      if (f.epochStarted < lastPeeringReset || hasBackfillState) {
+        // PGScrubber only scrubs active+clean PGs and aborts on interval change
+        send f.reply, eOsdOpDone, (opId = f.opId, ok = false, rval = 0, version = 0, val = 0, outCount = 0);
+        fibers -= (fid);
+        return;
+      }
+      idx = Idx(f.targetShard, f.oid);
+      if (f.step == 0) {
+        // ScrubReserveRange searches projected_log / pg_log for latest version on oid
+        f.scrubTargetVer = lastObjLogVer[idx];
+        if (!ScrubberAwaitUpdateReady(f.targetShard, f.scrubTargetVer)) {
+          f.chunkNum = f.chunkNum + 1;
+          if (f.chunkNum > 20) {
+            send f.reply, eOsdOpDone, (opId = f.opId, ok = false, rval = 0, version = 0, val = 0, outCount = 0);
+            fibers -= (fid);
+            return;
+          }
+          fibers[fid] = f;
+          send this, eAsyncResume, fid;
+          return;
+        }
+        f.step = 1;
+        fibers[fid] = f;
+        send this, eAsyncResume, fid;
+        return;
+      }
+      if (f.step == 1) {
+        d = diskObj[idx];
+        if (!missing[idx] && f.scrubTargetVer > 0 && d.version < f.scrubTargetVer) {
+          announce eOsdSpecObcStale,
+            format("ScrubScan on shard {0} oid {1} observed uncommitted disk version v{2} < reserved log version v{3} (SHARD_MISSING / false inconsistent scrub)",
+                   f.targetShard, f.oid, d.version, f.scrubTargetVer);
+        }
+        send f.reply, eOsdOpDone, (opId = f.opId, ok = true, rval = 0, version = d.version, val = d.val, outCount = 0);
+        fibers -= (fid);
+        return;
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // 11. OSD_OP_SCRUB_DIGEST (ScrubDigestUpdate::run taking RWWRITE on head/clone)
+    // @ceph-anchor src/crimson/osd/osd_operations/scrub_events.cc:467-589
+    // -------------------------------------------------------------------------
+    if (f.kind == OSD_OP_SCRUB_DIGEST) {
+      if (f.epochStarted < lastPeeringReset || (f.step == 0 && hasBackfillState)) {
+        send f.reply, eOsdOpDone, (opId = f.opId, ok = false, rval = 0, version = 0, val = 0, outCount = 0);
+        fibers -= (fid);
+        return;
+      }
+      hIdx = Idx(0, 0);
+      cIdx = Idx(0, f.oid);
+      if (f.step == 0) {
+        ho = obc[hIdx];
+        o = obc[cIdx];
+        if (f.oid == 1 && !cfg.fixCloneLockType) {
+          if (ho.writers > 0 || ho.excl || o.writers > 0 || o.excl) {
+            send this, eAsyncResume, fid;
+            return;
+          }
+          ho.readers = ho.readers + 1;
+          o.readers = o.readers + 1;
+        } else {
+          if (o.readers > 0 || o.excl || (f.oid == 1 && (ho.readers > 0 || ho.excl))) {
+            send this, eAsyncResume, fid;
+            return;
+          }
+          o.writers = o.writers + 1;
+          if (f.oid == 1) {
+            ho.writers = ho.writers + 1;
+          }
+        }
+        o.mutating = true;
+        if (f.oid == 1) {
+          ho.mutating = true;
+          obc[hIdx] = ho;
+        }
+        obc[cIdx] = o;
+        if (f.oid == 1 && !cfg.fixCloneLockType && (ho.readers > 1 || o.readers > 1)) {
+          announce eOsdSpecLockViolation,
+            "ScrubDigestUpdate load_and_lock_clone downgraded RWWRITE to RWREAD concurrently with RWREAD reader";
+        }
+        f.step = 1;
+        fibers[fid] = f;
+        send this, eAsyncResume, fid;
+        return;
+      }
+      if (f.step == 1) {
+        ho = obc[hIdx];
+        o = obc[cIdx];
+        o.mutating = false;
+        if (f.oid == 1) {
+          ho.mutating = false;
+          if (!cfg.fixCloneLockType) {
+            ho.readers = ho.readers - 1;
+            o.readers = o.readers - 1;
+          } else {
+            ho.writers = ho.writers - 1;
+            o.writers = o.writers - 1;
+          }
+          obc[hIdx] = ho;
+        } else {
+          o.writers = o.writers - 1;
+        }
+        obc[cIdx] = o;
+        send f.reply, eOsdOpDone, (opId = f.opId, ok = true, rval = 0, version = o.version, val = o.val, outCount = 0);
         fibers -= (fid);
         return;
       }
@@ -1287,8 +1606,25 @@ machine CrimsonCluster {
       bfWriteLockOwner = -1;
       bfWriteWaiters = default(seq[int]);
       bfRecoverWaiting = false;
+      bfRecoverWaitingOid = 0;
       bfRecoverHoldingReadLock = false;
       bfRecoverObjRunning = default(map[int, bool]);
+
+      scrubberPending0 = default(map[int, bool]);
+      scrubberPending1 = default(map[int, bool]);
+      scrubberDurable = default(seq[int]);
+      scrubberDurable += (0, 1);
+      scrubberDurable += (1, 1);
+      lastObjLogVer = default(seq[int]);
+      i = 0;
+      while (i < 6) {
+        if ((i % 3) == 0 || (i % 3) == 1) {
+          lastObjLogVer += (i, 1);
+        } else {
+          lastObjLogVer += (i, 0);
+        }
+        i = i + 1;
+      }
     }
 
     on eOsdRunOp do (ev: (reply: machine, opId: int, req: tOsdReq)) {
@@ -1311,6 +1647,64 @@ machine CrimsonCluster {
 
       // 1. Regular WRITE or CLONE_WRITE on Primary
       if (ev.req.kind == OSD_OP_WRITE || ev.req.kind == OSD_OP_CLONE_WRITE) {
+        // When BackfillState is active on oid 0 or 2, serialize with recover_object RWREAD lock
+        // and use PgShouldSendOp(oid) just like real ClientRequest (client_request.cc:483, pg.cc:1998)
+        if (hasBackfillState && (ev.req.oid == 0 || ev.req.oid == 2)) {
+          nextFiberId = nextFiberId + 1;
+          fid = nextFiberId;
+          fibers[fid] = (
+            fiberId = fid,
+            kind = ev.req.kind,
+            step = 0,
+            opId = ev.opId,
+            reply = ev.reply,
+            oid = ev.req.oid,
+            val = ev.req.val,
+            reqId = ev.req.reqId,
+            targetShard = ev.req.targetShard,
+            epochStarted = mapEpoch,
+            indataLen = 64,
+            expectedLen = 64,
+            outdataCount = 0,
+            snapObcVer = 0,
+            snapObcVal = 0,
+            chunkNum = 0,
+            omapCursor = -1,
+            omapGotEmptyKey = false,
+            omapGotCount = 0,
+            pushVersion = 1,
+            pushVal = 0,
+            scrubTargetVer = 0
+          );
+          if (ev.req.kind == OSD_OP_WRITE) {
+            fibers[fid] = (
+              fiberId = fid,
+              kind = OSD_OP_BACKFILL_RECREATE,
+              step = 0,
+              opId = ev.opId,
+              reply = ev.reply,
+              oid = ev.req.oid,
+              val = ev.req.val,
+              reqId = ev.req.reqId,
+              targetShard = ev.req.targetShard,
+              epochStarted = mapEpoch,
+              indataLen = 64,
+              expectedLen = 64,
+              outdataCount = 0,
+              snapObcVer = 0,
+              snapObcVal = 0,
+              chunkNum = 0,
+              omapCursor = -1,
+              omapGotEmptyKey = false,
+              omapGotCount = 0,
+              pushVersion = 1,
+              pushVal = 0,
+              scrubTargetVer = 0
+            );
+          }
+          StepFiber(fid);
+          return;
+        }
         nextVersion = nextVersion + 1;
         atVer = nextVersion;
         nextTid = nextTid + 1;
@@ -1320,6 +1714,11 @@ machine CrimsonCluster {
         lastUpdate[0] = atVer;
         lastComplete[0] = atVer;
         projectedLastUpdate = atVer;
+        lastObjLogVer[Idx(0, ev.req.oid)] = atVer;
+        if (hasClone) {
+          lastObjLogVer[Idx(0, 1)] = atVer;
+        }
+        ScrubberOnSubmitted(0, atVer);
         if (ev.req.reqId > 0) {
           reqIdToVersion[ev.req.reqId] = atVer;
         }
@@ -1339,9 +1738,13 @@ machine CrimsonCluster {
           opId = ev.opId
         );
 
-        // @ceph-anchor replicated_backend.cc:178-192:
-        // Send empty txn (sendOp = false) to backfill target when creating a clone or past last_backfill
-        sendOp = !(cfg.replicaIsBackfillTarget && hasClone);
+        // @ceph-anchor replicated_backend.cc:172-192 + pg.cc:1998-2021:
+        // Send empty txn (sendOp = false) to backfill target when creating a clone or past last_backfill,
+        // or when peer is missing head on a clone op (!(_new_clone && is_missing_on_peer)).
+        // Once backfill completes (bfDone == true), peer is active+clean and receives full ops.
+        sendOp = !(!hasBackfillState && cfg.replicaIsBackfillTarget && !bfDone && hasClone) &&
+                 !(hasClone && missing[Idx(1, ev.req.oid)]) &&
+                 (!hasBackfillState || PgShouldSendOp(ev.req.oid));
 
         send this, eNetRepOp, (
           epoch = mapEpoch,
@@ -1538,10 +1941,30 @@ machine CrimsonCluster {
         mapEpoch = mapEpoch + 1;
         lastPeeringReset = mapEpoch;
         // PG::on_change clears log_entry_update_waiting_on & pending_trans!
+        // @ceph-anchor src/crimson/osd/replicated_backend.cc:268-276 (on_actingset_changed)
+        ks = keys(pendingTrans);
+        i = 0;
+        while (i < sizeof(ks)) {
+          tid = ks[i];
+          p = pendingTrans[tid];
+          committedVersions[p.atVersion] = true;
+          // Unreplicated primary write from cancelled interval leaves replica missing until peered/recovered
+          if (diskObj[Idx(1, p.oid)].version < p.atVersion) {
+            missing[Idx(1, p.oid)] = true;
+          }
+          if (p.hasClone && diskObj[Idx(1, p.cloneOid)].version < p.atVersion) {
+            missing[Idx(1, p.cloneOid)] = true;
+          }
+          send p.reply, eOsdOpDone, (opId = p.opId, ok = false, rval = 0, version = 0, val = 0, outCount = 0);
+          i = i + 1;
+        }
+        pendingTrans = default(map[int, tPendingTxn]);
+
         ks = keys(errorLogWaiting);
         i = 0;
         while (i < sizeof(ks)) {
           tid = ks[i];
+          committedVersions[errorLogWaiting[tid]] = true;
           send errorLogReplies[tid], eOsdOpDone, (opId = errorLogOpIds[tid], ok = false, rval = 0, version = 0, val = 0, outCount = 0);
           i = i + 1;
         }
@@ -1554,6 +1977,7 @@ machine CrimsonCluster {
         i = 0;
         while (i < sizeof(ks)) {
           tid = ks[i];
+          committedVersions[errLogInserted[tid]] = true;
           if (!cfg.fixErrorLogInterruptible) {
             if (tid in errLogAwaitingShared) {
               announce eOsdSpecAbort,
@@ -1581,6 +2005,49 @@ machine CrimsonCluster {
         errLogCapturedVer = default(map[int, int]);
         errLogCapturedLc = default(map[int, int]);
 
+        // @ceph-anchor src/crimson/osd/pg.cc:1901 (obc_registry.invalidate_on_interval_change)
+        i = 0;
+        while (i < 6) {
+          obc[i] = EmptyObc();
+          i = i + 1;
+        }
+        // @ceph-anchor src/crimson/osd/pg.cc:1884 (recovery_backend->on_peering_interval_change)
+        // @ceph-anchor src/osd/PeeringState.cc:1080 (clear_primary_state -> peer_missing.clear())
+        i = 0;
+        while (i < 3) {
+          recoveringMap[i] = false;
+          bfPeerMissing[i] = false;
+          i = i + 1;
+        }
+        // @ceph-anchor src/crimson/osd/pg.cc:1911 (recovery_handler->cancel_backfill)
+        hasBackfillState = false;
+        bfProgressTracker = default(map[int, int]);
+        bfDropRequests = default(seq[int]);
+        bfRecoverObjRunning = default(map[int, bool]);
+        bfWriteLockOwner = -1;
+        i = 0;
+        while (i < sizeof(bfWriteWaiters)) {
+          send this, eAsyncResume, bfWriteWaiters[i];
+          i = i + 1;
+        }
+        bfWriteWaiters = default(seq[int]);
+        bfRecoverWaiting = false;
+        bfRecoverHoldingReadLock = false;
+        if (bfStartReplyPending) {
+          bfStartReplyPending = false;
+          send bfStartReply, eOsdOpDone, (opId = bfStartOpId, ok = false, rval = 0, version = 0, val = 0, outCount = 0);
+        }
+
+        // PG::on_change -> scrubber.on_interval_change() (pg.cc:1900, pg_scrubber.cc:150-163)
+        scrubberPending0 = default(map[int, bool]);
+        scrubberPending1 = default(map[int, bool]);
+        if (lastComplete[0] > scrubberDurable[0]) {
+          scrubberDurable[0] = lastComplete[0];
+        }
+        if (lastComplete[1] > scrubberDurable[1]) {
+          scrubberDurable[1] = lastComplete[1];
+        }
+
         send ev.reply, eOsdOpDone, (opId = ev.opId, ok = true, rval = 0, version = 0, val = 0, outCount = 0);
         return;
       }
@@ -1591,7 +2058,8 @@ machine CrimsonCluster {
         while (i < 2) {
           if (ackedPresent[i] && lastComplete[1] >= ackedVer[i] && !missing[Idx(1, i)]) {
             repD = diskObj[Idx(1, i)];
-            if (!repD.present || repD.version < ackedVer[i] || repD.val != ackedVal[i]) {
+            if (repD.version < ackedVer[i] ||
+                (repD.version == ackedVer[i] && (!repD.present || repD.val != ackedVal[i]))) {
               announce eOsdSpecDataLoss,
                 format("Primary failover data loss on oid {0}: replica claims last_complete=v{1} & not missing, but disk has (present={2}, ver={3}, val={4}) vs acked (ver={5}, val={6})",
                        i, lastComplete[1], repD.present, repD.version, repD.val, ackedVer[i], ackedVal[i]);
@@ -1614,10 +2082,15 @@ machine CrimsonCluster {
         bfFinishSent = false;
         bfDone = false;
         diskObj[Idx(1, 0)] = (present = true, version = 0, val = 50, omapEmptyKey = false, omapKeyCount = 0);
+        lastObjLogVer[Idx(1, 0)] = 0;
+        missing[Idx(1, 0)] = true;
         bfProjectedPresent[0] = true;
         if (bfHasMoreChunks) {
           diskObj[Idx(0, 2)] = (present = true, version = 1, val = 777, omapEmptyKey = false, omapKeyCount = 0);
           diskObj[Idx(1, 2)] = (present = false, version = 0, val = 0, omapEmptyKey = false, omapKeyCount = 0);
+          lastObjLogVer[Idx(0, 2)] = 1;
+          lastObjLogVer[Idx(1, 2)] = 0;
+          missing[Idx(1, 2)] = true;
           bfProjectedPresent[2] = true;
         }
         send ev.reply, eOsdOpDone, (opId = ev.opId, ok = true, rval = 0, version = 0, val = 0, outCount = 0);
@@ -1626,6 +2099,10 @@ machine CrimsonCluster {
 
       // 7c. BACKFILL_START: trigger BackfillState::Initial -> Enqueuing
       if (ev.req.kind == OSD_OP_BACKFILL_START) {
+        if (!hasBackfillState) {
+          send ev.reply, eOsdOpDone, (opId = ev.opId, ok = false, rval = 0, version = 0, val = 0, outCount = 0);
+          return;
+        }
         bfStartReply = ev.reply;
         bfStartOpId = ev.opId;
         bfStartReplyPending = true;
@@ -1674,6 +2151,11 @@ machine CrimsonCluster {
       // 8. Spawn async Seastar fiber for multi-step operations
       nextFiberId = nextFiberId + 1;
       fid = nextFiberId;
+      // For OSD_OP_RECOVERY_PUSH, push authoritative version from primary (never regress below existing disk version)
+      targetVer = diskObj[Idx(0, ev.req.oid)].version;
+      if (targetVer < 1) {
+        targetVer = 1;
+      }
       fibers[fid] = (
         fiberId = fid,
         kind = ev.req.kind,
@@ -1694,8 +2176,9 @@ machine CrimsonCluster {
         omapCursor = -1,
         omapGotEmptyKey = false,
         omapGotCount = 0,
-        pushVersion = 2,
-        pushVal = 200
+        pushVersion = targetVer,
+        pushVal = diskObj[Idx(0, ev.req.oid)].val,
+        scrubTargetVer = 0
       );
       StepFiber(fid);
     }
@@ -1750,8 +2233,10 @@ machine CrimsonCluster {
       if (transactionApplied) {
         // Marks objects as NOT missing and advances last_complete!
         missing[Idx(1, msg.oid)] = false;
+        lastObjLogVer[Idx(1, msg.oid)] = msg.atVersion;
         if (msg.hasClone) {
           missing[Idx(1, msg.cloneOid)] = false;
+          lastObjLogVer[Idx(1, msg.cloneOid)] = msg.atVersion;
         }
         lastComplete[1] = msg.atVersion;
       } else {
@@ -1761,6 +2246,9 @@ machine CrimsonCluster {
           missing[Idx(1, msg.cloneOid)] = true;
         }
       }
+
+      // @ceph-anchor src/crimson/osd/pg.cc:1552
+      ScrubberOnSubmitted(1, msg.atVersion);
 
       // BUG-13: pg.cc:1589-1590 updates last_complete_ondisk SYNCHRONOUSLY BEFORE do_transaction commits!
       if (!cfg.fixStaleEpochAndLcod) {
@@ -1898,11 +2386,37 @@ machine CrimsonCluster {
     on eStoreCommit do (ev: (shard: int, commitId: int)) {
       var pick: int;
       var op: tStoreOp;
+      var eligible: seq[int];
+      var i: int;
+      var j: int;
+      var blocked: bool;
       if (sizeof(storeQueue) == 0) {
         return;
       }
-      // Nondeterministically settle any pending SeaStore commit across shards/ops
-      pick = choose(sizeof(storeQueue));
+      // Nondeterministically settle any pending SeaStore commit across shards/objects,
+      // preserving per-(shard, oid) write order enforced by RWWRITE OBC lock & SeaStore conflict
+      // serialization (@ceph-anchor client_request.cc:500-632, replicated_request.cc:82-121).
+      eligible = default(seq[int]);
+      i = 0;
+      while (i < sizeof(storeQueue)) {
+        blocked = false;
+        if (storeQueue[i].applyData && !storeQueue[i].isErrorLog) {
+          j = 0;
+          while (j < i) {
+            if (storeQueue[j].applyData && !storeQueue[j].isErrorLog &&
+                storeQueue[j].shard == storeQueue[i].shard &&
+                storeQueue[j].oid == storeQueue[i].oid) {
+              blocked = true;
+            }
+            j = j + 1;
+          }
+        }
+        if (!blocked) {
+          eligible += (sizeof(eligible), i);
+        }
+        i = i + 1;
+      }
+      pick = eligible[choose(sizeof(eligible))];
       op = storeQueue[pick];
       storeQueue -= (pick);
       ApplyStoreCommit(op);
@@ -1920,8 +2434,9 @@ machine CrimsonCluster {
       if (!(oid in bfRecoverObjRunning)) {
         return;
       }
-      if (oid == 0 && (bfWriteLockOwner != -1 || sizeof(bfWriteWaiters) > 0)) {
+      if (bfWriteLockOwner != -1 || sizeof(bfWriteWaiters) > 0) {
         bfRecoverWaiting = true;
+        bfRecoverWaitingOid = oid;
         return;
       }
       bfRecoverWaiting = false;
@@ -1935,9 +2450,7 @@ machine CrimsonCluster {
         send this, eBackfillObjectPushed, oid;
         return;
       }
-      if (oid == 0) {
-        bfRecoverHoldingReadLock = true;
-      }
+      bfRecoverHoldingReadLock = true;
       send this, eNetBackfillPush, (epoch = mapEpoch, oid = oid, version = pd.version, val = pd.val);
     }
 
@@ -1946,6 +2459,8 @@ machine CrimsonCluster {
         return;
       }
       diskObj[Idx(1, msg.oid)] = (present = false, version = 0, val = 0, omapEmptyKey = false, omapKeyCount = 0);
+      lastObjLogVer[Idx(1, msg.oid)] = 0;
+      missing[Idx(1, msg.oid)] = false;
     }
 
     on eNetBackfillPush do (msg: (epoch: int, oid: int, version: int, val: int)) {
@@ -1953,6 +2468,9 @@ machine CrimsonCluster {
         return;
       }
       diskObj[Idx(1, msg.oid)] = (present = true, version = msg.version, val = msg.val, omapEmptyKey = false, omapKeyCount = 0);
+      lastObjLogVer[Idx(1, msg.oid)] = msg.version;
+      missing[Idx(1, msg.oid)] = false;
+      ScrubberOnLogUpdate(1, msg.version);
       send this, eNetBackfillPushReply, (epoch = msg.epoch, oid = msg.oid);
     }
 
@@ -1965,14 +2483,16 @@ machine CrimsonCluster {
       if (rep.oid in bfRecoverObjRunning) {
         bfRecoverObjRunning -= (rep.oid);
       }
-      if (rep.oid == 0) {
-        bfRecoverHoldingReadLock = false;
-        BackfillReleaseWriteLock();
-      }
+      bfRecoverHoldingReadLock = false;
+      BackfillReleaseWriteLock();
       send this, eBackfillObjectPushed, rep.oid;
     }
 
     on eBackfillObjectPushed do (oid: int) {
+      // @ceph-anchor src/crimson/osd/pg_recovery.cc:638 (.then_interruptible aborts on interval change)
+      if (!hasBackfillState) {
+        return;
+      }
       ProgressTrackerCompleteTo(oid);
       BackfillEnqueuingStep();
     }

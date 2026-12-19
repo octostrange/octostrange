@@ -9,6 +9,10 @@
 // @ceph-anchor src/rgw/driver/rados/group.cc:rgwrados::group
 // @ceph-anchor src/rgw/driver/rados/role.cc:rgwrados::role
 // @ceph-anchor src/rgw/driver/rados/rgw_user.cc:RGWSI_User_RADOS
+// @ceph-anchor src/rgw/services/svc_user_rados.cc:RGWSI_User_RADOS::PutOperation::complete
+// @ceph-anchor src/rgw/services/svc_user_rados.cc:RGWSI_User_RADOS::PutOperation::remove_old_indexes
+// @ceph-anchor src/rgw/rgw_rest_user_policy.cc:RGWPutUserPolicy::execute
+// @ceph-anchor src/rgw/rgw_rest_user_policy.cc:RGWDeleteUserPolicy::execute
 // @ceph-anchor src/rgw/rgw_rest_iam.cc:RGWAddUserToGroup
 // @ceph-anchor src/rgw/rgw_rest_iam.cc:RGWRemoveUserFromGroup
 // @ceph-anchor src/rgw/rgw_rest_iam.cc:RGWDeleteGroup
@@ -306,6 +310,52 @@ machine Rgw {
     return k in i.akeys && i.akeys[k];
   }
 
+  // Reconcile OK_KEY(keyId) against the latest OK_USER(userId) using versioned CAS
+  // on OK_KEY so concurrent UpdateAccessKey/DeleteAccessKey/CreateAccessKey completions
+  // cannot orphan a deactivated/deleted key or delete an active key from user_keys_pool
+  // (src/rgw/services/svc_user_rados.cc:316-345, 411-419).
+  fun ReconcileKey(userId: int, keyId: int) {
+    var u: tLoaded;
+    var kObj: (present: bool, obj: tObj);
+    var wantActive: bool;
+    var rc: tRc;
+    var tries: int;
+    tries = 0;
+    while (!dead && tries < 6) {
+      kObj = Get((k = OK_KEY, id = keyId));
+      u = LoadById(OK_USER, userId);
+      if (dead) {
+        return;
+      }
+      wantActive = (u.code == E_OK && KeyActive(u.info, keyId));
+      if (wantActive && kObj.present && kObj.obj.ref == userId) {
+        return;
+      }
+      if (!wantActive && !kObj.present) {
+        return;
+      }
+      if (wantActive) {
+        if (kObj.present) {
+          rc = Put((k = OK_KEY, id = keyId), false, kObj.obj.ver, userId, NoInfo());
+        } else {
+          rc = Put((k = OK_KEY, id = keyId), true, 0, userId, NoInfo());
+        }
+      } else {
+        if (kObj.obj.ref != userId) {
+          return;
+        }
+        rc = Rm((k = OK_KEY, id = keyId), kObj.obj.ver, 0);
+      }
+      if (rc == OK) {
+        u = LoadById(OK_USER, userId);
+        if (dead || ((u.code == E_OK && KeyActive(u.info, keyId)) == wantActive)) {
+          return;
+        }
+      }
+      tries = tries + 1;
+    }
+  }
+
   // RGWSI_User_RADOS PutOperation: prepare (a read of the name's entry),
   // put (the user object, exclusive or version-checked), complete (the
   // access key index, the old indexes, the account entry, the group member
@@ -351,7 +401,11 @@ machine Rgw {
     // complete
     foreach (k in keys(info.akeys)) {
       if (info.akeys[k] && (excl || (hasOld && !KeyActive(old, k)))) {
-        Put((k = OK_KEY, id = k), excl, 0, info.id, NoInfo());
+        if (cfg.keyIndexReconcilesFresh) {
+          ReconcileKey(info.id, k);
+        } else {
+          Put((k = OK_KEY, id = k), excl, 0, info.id, NoInfo());
+        }
       }
     }
     if (cfg.renameAddsBeforeRemoves) {
@@ -364,7 +418,11 @@ machine Rgw {
     if (hasOld) {
       foreach (k in keys(old.akeys)) {
         if (old.akeys[k] && !KeyActive(info, k)) {
-          Rm((k = OK_KEY, id = k), 0, 0);
+          if (cfg.keyIndexReconcilesFresh) {
+            ReconcileKey(info.id, k);
+          } else {
+            Rm((k = OK_KEY, id = k), 0, 0);
+          }
         }
       }
       if (old.name != info.name) {
@@ -481,7 +539,12 @@ machine Rgw {
       info.groups -= (group);
       return StoreUser(info, l.ver, false, true, l.info);
     }
-    // user policy ops store the updated user object under version check
+    // user policy ops store the updated user object under version check.
+    // Upstream bug (src/rgw/rgw_rest_user_policy.cc:215,401,505,619): all four user
+    // policy handlers call user->store_user(..., false) with old_info=nullptr, causing
+    // PutOperation::complete() to re-write IX_USERS, IX_MEMBERS, and user_keys_pool
+    // with stale pre-rename / pre-remove / pre-delete values when racing UpdateUser,
+    // RemoveUserFromGroup, DeleteAccessKey, or DeleteUser.
     if (k == R_PUT_USER_POLICY) {
       info.policies += (req.arg);
     } else if (k == R_DELETE_USER_POLICY) {
@@ -491,6 +554,9 @@ machine Rgw {
       info.policies -= (req.arg);
     } else {
       info.managed += (req.arg);
+    }
+    if (cfg.userPolicyPassesOldInfo) {
+      return StoreUser(info, l.ver, false, true, l.info);
     }
     return StoreUser(info, l.ver, false, false, NoInfo());
   }
